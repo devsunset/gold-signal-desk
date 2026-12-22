@@ -341,6 +341,7 @@ p { margin: 0; }
 table.tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 560px; }
 table.tbl th { text-align: left; font-size: 11px; font-weight: 700; color: var(--muted); padding: 8px 10px; border-bottom: 1px solid var(--hair-strong); background: var(--surface-2); white-space: nowrap; letter-spacing: 0.01em; }
 table.tbl td { padding: 8px 10px; border-bottom: 1px solid var(--hair); vertical-align: top; }
+table.tbl td:first-child b { white-space: nowrap; }
 table.tbl tr:last-child td { border-bottom: none; }
 table.tbl td.r, table.tbl th.r { text-align: right; }
 table.tbl td.c, table.tbl th.c { text-align: center; }

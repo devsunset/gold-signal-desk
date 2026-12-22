@@ -1,0 +1,70 @@
+name: gold-signal-desk daily pipeline
+
+# 평일 KST 4단계 타임라인 (GitHub Actions cron 은 UTC 기준)
+#   08:23 KST (23:23 UTC 전날)  premarket  — 08:30 장전 리서치·예측 확정 저장
+#   09:40 KST (00:40 UTC)       open_check — 개장 40분 후 진정 체크 (±1.5% 급변 시 추격매수 보류)
+#   15:08 KST (06:08 UTC)       trade      — 15:10 마감 20분 전 최종 판단·체결 (마감 15:30 전, 슬리피지 반영)
+#   15:43 KST (06:43 UTC)       settle     — 15:45 장마감 종가 정산 · 예측 적중 정산
+# cron 은 Best-effort 로 수 분 지연될 수 있어 앞 단계들을 몇 분 앞당겨 둡니다.
+on:
+  schedule:
+    - cron: '23 23 * * 0-4'   # 월~금 08:23 KST (장전 예측)
+    - cron: '40 0 * * 1-5'    # 월~금 09:40 KST (개장 40분 진정 체크)
+    - cron: '8 6 * * 1-5'     # 월~금 15:08 KST (최종 판단·체결 — 마감 15:30 전)
+    - cron: '43 6 * * 1-5'    # 월~금 15:43 KST (장마감 종가 정산)
+  workflow_dispatch:
+    inputs:
+      job:
+        description: '실행 단계 (auto 는 현재 KST 시각으로 자동 선택)'
+        type: choice
+        default: auto
+        options:
+          - auto
+          - premarket
+          - open_check
+          - trade
+          - settle
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gold-signal-desk-pipeline
+  cancel-in-progress: false
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run gold pipeline
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          JOB="${{ github.event.inputs.job }}"
+          case "${{ github.event.schedule }}" in
+            "23 23 * * 0-4") JOB="premarket" ;;
+            "40 0 * * 1-5")  JOB="open_check" ;;
+            "8 6 * * 1-5")   JOB="trade" ;;
+            "43 6 * * 1-5")  JOB="settle" ;;
+          esac
+          if [ -z "$JOB" ] || [ "$JOB" = "auto" ]; then
+            JOB=$(python3 -c "import sys; sys.path.insert(0,'scripts'); import collect_and_predict as m; print(m.pick_auto_job())")
+          fi
+          echo "KST now: $(TZ=Asia/Seoul date '+%Y-%m-%d %H:%M:%S') / JOB=$JOB"
+          python3 scripts/collect_and_predict.py --job "$JOB"

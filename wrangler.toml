@@ -1,0 +1,10 @@
+name = "gold-signal-desk"
+compatibility_date = "2026-01-01"
+pages_build_output_dir = "public"
+
+# Cloudflare D1 — gold-signal-desk-db
+[[d1_databases]]
+binding = "DB"
+database_name = "gold-signal-desk-db"
+database_id = "1ef97744-1797-4f8e-b032-f264d6eb0a91"
+migrations_dir = "db/migrations"

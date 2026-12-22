@@ -1,0 +1,233 @@
+// gold-signal-desk — Pages Functions 공용 도메인 규칙 (Cloudflare Pages Functions)
+// 1g 정수 · 10원 호가 · 수수료 0.22%/0.22% · 슬리피지 0.05%(최소 10원) · 하루 최대 1회
+
+export const VERSION = '1.0.0';
+
+export const TICK = 10;
+export const FEE_RATE = 0.0022;
+export const FEE_PCT = 0.22;
+export const ROUNDTRIP_PCT = 0.44;
+export const TAX_PCT = 0.0;
+export const DEFAULT_SLIPPAGE_ENABLED = true;
+export const DEFAULT_SLIPPAGE_PCT = 0.05;
+export const DEFAULT_SLIPPAGE_MIN_KRW = 10;
+export const DEFAULT_OPEN_GAP_GUARD_PCT = 1.5;
+export const DEFAULT_INITIAL_CAPITAL = 10000000;
+
+export function roundTick(x) {
+  return Math.round(Number(x) / TICK) * TICK;
+}
+export function ceilTick(x) {
+  return Math.ceil(Number(x) / TICK - 1e-9) * TICK;
+}
+export function floorTick(x) {
+  return Math.floor(Number(x) / TICK + 1e-9) * TICK;
+}
+
+/** 수수료 0.22% (원 단위 반올림, 정수 연산) */
+export function calcFee(gross) {
+  const g = Math.trunc(Number(gross) || 0);
+  return Math.floor((g * 22 + 5000) / 10000);
+}
+
+/** 슬리피지 반영 체결가: 매수 ceil(ref+max(ref*pct%, min)), 매도 floor(ref-max(...)) */
+export function slippageAdjust(refPrice, side, enabled = true, pct = DEFAULT_SLIPPAGE_PCT, minKrw = DEFAULT_SLIPPAGE_MIN_KRW) {
+  const ref = Math.trunc(Number(refPrice) || 0);
+  if (!enabled) return { fill: ref, slip: 0 };
+  const p = Math.max(0, Number(pct) || 0);
+  const mn = Math.max(0, Number(minKrw) || 0);
+  const adj = Math.max(ref * p / 100, mn);
+  let fill;
+  if (side === 'buy') {
+    fill = ceilTick(ref + adj);
+    if (fill <= ref) fill = ref + TICK;
+  } else {
+    fill = floorTick(ref - adj);
+    if (fill >= ref) fill = Math.max(TICK, ref - TICK);
+    if (fill <= 0) fill = TICK;
+  }
+  return { fill, slip: Math.abs(fill - ref) };
+}
+
+/** 가용 현금으로 수수료까지 감안해 매수 가능한 최대 1g 정수 수량 (Python 과 동일 정수식) */
+export function maxBuyGrams(cash, fillPrice) {
+  const c = Math.trunc(Number(cash) || 0);
+  const p = Math.trunc(Number(fillPrice) || 0);
+  if (c <= 0 || p <= 0) return 0;
+  return Math.floor((c * 10000) / (p * 10022));
+}
+
+export function buyCost(grams, fillPrice) {
+  const gross = Math.trunc(grams) * Math.trunc(fillPrice);
+  const fee = calcFee(gross);
+  return { gross, fee, total: gross + fee };
+}
+
+export function sellProceeds(grams, fillPrice) {
+  const gross = Math.trunc(grams) * Math.trunc(fillPrice);
+  const fee = calcFee(gross);
+  return { gross, fee, proceeds: gross - fee };
+}
+
+/** 수수료 왕복 + 슬리피지 왕복(%) 근사 */
+export function frictionPct(slippagePct = DEFAULT_SLIPPAGE_PCT, slippageEnabled = true) {
+  return ROUNDTRIP_PCT + (slippageEnabled ? Number(slippagePct) * 2 : 0);
+}
+
+// ---------------------------------------------------------------------------
+// KST 시간 · 장 상태 (KST = UTC+9, DST 없음)
+// ---------------------------------------------------------------------------
+export function kstParts(date = new Date()) {
+  const d = new Date(date.getTime() + 9 * 3600 * 1000);
+  return {
+    y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(),
+    hh: d.getUTCHours(), mm: d.getUTCMinutes(), ss: d.getUTCSeconds(), dow: d.getUTCDay(),
+  };
+}
+const pad = (n) => String(n).padStart(2, '0');
+export function kstDateStr(date = new Date()) {
+  const p = kstParts(date);
+  return `${p.y}-${pad(p.m)}-${pad(p.d)}`;
+}
+export function kstHm(date = new Date()) {
+  const p = kstParts(date);
+  return `${pad(p.hh)}:${pad(p.mm)}`;
+}
+export function kstIso(date = new Date()) {
+  const p = kstParts(date);
+  return `${p.y}-${pad(p.m)}-${pad(p.d)}T${pad(p.hh)}:${pad(p.mm)}:${pad(p.ss)}+09:00`;
+}
+
+export function marketStatus(date = new Date()) {
+  const p = kstParts(date);
+  const mins = p.hh * 60 + p.mm;
+  const weekend = p.dow === 0 || p.dow === 6;
+  let open = false, phase, label;
+  if (weekend) {
+    phase = 'weekend'; label = '주말 휴장';
+  } else if (mins < 9 * 60) {
+    phase = 'preopen'; label = '장 개장 전 (09:00 개장)';
+  } else if (mins <= 15 * 60 + 30) {
+    open = true; phase = 'open';
+    label = mins >= 15 * 60 + 20 ? '장중 · 종가 동시호가 (15:20~15:30)' : '장중 (09:00~15:30)';
+  } else {
+    phase = 'closed'; label = '장 마감 (15:30) · 장외';
+  }
+  return {
+    open, phase, label,
+    kstNow: kstIso(date), kstDate: kstDateStr(date), kstTime: kstHm(date), weekday: p.dow,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// HTTP 응답 헬퍼
+// ---------------------------------------------------------------------------
+export function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*',
+    },
+  });
+}
+
+export function errorResponse(code, message, status = 400, extra = {}) {
+  return jsonResponse({ ok: false, code, message, ...extra }, status);
+}
+
+// ---------------------------------------------------------------------------
+// 설정 (app_settings)
+// ---------------------------------------------------------------------------
+export const DEFAULT_SETTINGS = {
+  slippage_enabled: true,
+  slippage_pct: DEFAULT_SLIPPAGE_PCT,
+  slippage_min_krw: DEFAULT_SLIPPAGE_MIN_KRW,
+  open_check_gap_pct: DEFAULT_OPEN_GAP_GUARD_PCT,
+};
+
+export async function readSettings(env) {
+  const s = { ...DEFAULT_SETTINGS };
+  try {
+    const { results } = await env.DB.prepare('SELECT key, value FROM app_settings').all();
+    for (const r of results || []) {
+      const k = r.key, v = r.value;
+      if (k === 'slippage_enabled') s[k] = !(v === '0' || v === 'false' || v === '');
+      else if (k === 'slippage_pct' || k === 'open_check_gap_pct') s[k] = Number(v) || 0;
+      else if (k === 'slippage_min_krw') s[k] = Math.trunc(Number(v) || 0);
+    }
+  } catch (e) { /* 테이블이 없으면 기본값 */ }
+  return s;
+}
+
+// 포워드 스케줄 (규칙 시각 / GitHub cron 실행 시각 — cron 은 지연 대비 오프셋)
+export const SCHEDULE = [
+  { key: 'premarket', label: '장전 리서치·예측 확정', ruleTime: '08:30', cronTime: '08:23', desc: '밤사이 뉴스·지표 수집 → 오늘의 신호를 미리 저장 (룩어헤드 차단)' },
+  { key: 'open_check', label: '개장 40분 진정 체크', ruleTime: '09:40', cronTime: '09:40', desc: '08:30 기준가 대비 ±1.5% 이상 급등락이면 추격매수 보류(관망)' },
+  { key: 'trade', label: '최종 판단·체결', ruleTime: '15:10', cronTime: '15:08', desc: '마감 15:30 전 · 하루 최대 1회 (애매하면 관망·매매 없음) · 슬리피지 반영' },
+  { key: 'settle', label: '장마감 종가 정산', ruleTime: '15:45', cronTime: '15:43', desc: '종가 기준 자산 스냅샷 · 08:30 예측 적중 여부 정산' },
+];
+
+export const STRATEGY_META = {
+  buy_hold: { name: '단순 보유 · 기준선', badge: '기준선', tagline: '첫 거래일에 전량 매수 후 그대로 보유', riskManaged: false },
+  ai_signal: { name: '단순 AI 신호 봇', badge: '공격형', tagline: '복합 스코어 양수면 매수, 음수면 매도', riskManaged: true },
+  fee_guard: { name: '수수료 방어형 봇', badge: '핵심 추천', tagline: '왕복 수수료+안전마진 이상 기대될 때만 진입·청산', riskManaged: true },
+  momentum_dca: { name: '분할·모멘텀 봇', badge: '분할형', tagline: '하락 구간 4분할 매수 + 익절/손절/쿨다운', riskManaged: true },
+};
+export const STRATEGY_IDS = ['buy_hold', 'ai_signal', 'fee_guard', 'momentum_dca'];
+export const MANAGED_IDS = ['ai_signal', 'fee_guard', 'momentum_dca'];
+
+export const STATUS_LABELS = {
+  NORMAL: '정상 가동', COOLDOWN: '쿨다운', DEFENSIVE: '방어 모드', PAUSED: '자동매매 정지',
+};
+
+export const DEFAULT_RISK_RULES = {
+  enabled: 1,
+  max_consecutive_stops: 2,
+  cooldown_days: 3,
+  defensive_loss_pct: 3.0,
+  defensive_size_cut_pct: 50.0,
+  circuit_loss_pct: 5.0,
+  circuit_mdd_pct: 7.0,
+  fee_window_days: 20,
+  fee_brake_pct: 1.5,
+  fee_brake_score_boost: 10.0,
+  liquidate_on_pause: 0,
+};
+
+export function mddPct(series) {
+  if (!series || !series.length) return 0;
+  let peak = series[0], worst = 0;
+  for (const e of series) {
+    if (e > peak) peak = e;
+    if (peak > 0) {
+      const dd = (e - peak) / peak * 100;
+      if (dd < worst) worst = dd;
+    }
+  }
+  return Math.round((-worst) * 100) / 100;
+}
+
+/** 리스크 기준 한 줄 요약 (기본값과 다르면 표시용) */
+export function normalizeRules(row) {
+  const r = row || {};
+  return {
+    enabled: r.enabled === undefined ? 1 : Number(r.enabled),
+    max_consecutive_stops: numOr(r.max_consecutive_stops, 2),
+    cooldown_days: numOr(r.cooldown_days, 3),
+    defensive_loss_pct: numOr(r.defensive_loss_pct, 3.0),
+    defensive_size_cut_pct: numOr(r.defensive_size_cut_pct, 50.0),
+    circuit_loss_pct: numOr(r.circuit_loss_pct, 5.0),
+    circuit_mdd_pct: numOr(r.circuit_mdd_pct, 7.0),
+    fee_window_days: numOr(r.fee_window_days, 20),
+    fee_brake_pct: numOr(r.fee_brake_pct, 1.5),
+    fee_brake_score_boost: numOr(r.fee_brake_score_boost, 10.0),
+    liquidate_on_pause: r.liquidate_on_pause === undefined ? 0 : Number(r.liquidate_on_pause),
+  };
+}
+function numOr(v, d) {
+  if (v === null || v === undefined || v === '') return d;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : d;
+}

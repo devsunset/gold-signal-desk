@@ -1,0 +1,10 @@
+.env
+node_modules/
+.wrangler/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+data/
+*.sqlite
+*.sqlite3

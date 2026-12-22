@@ -1,0 +1,1014 @@
+#!/usr/bin/env python3
+"""gold-signal-desk 일일 파이프라인 (실제 무료 시세 + 뉴스 RSS → 신호 → 포워드 테스트).
+
+실행 모드 (--job):
+  init       : 배포 개시 — 1년 일봉·뉴스 수집, 기준 시드, 개시일 기준 스냅샷(D+0)
+  premarket  : 08:30 KST 장전 예측 — 뉴스·지표 수집 → 오늘의 신호 미리 확정 저장 (look-ahead 차단)
+  open_check : 09:40 KST 개장 40분 후 진정 체크 — ±1.5% 이상 급변 시 추격매수 보류
+  trade      : 15:10 KST 장중 체결 — 08:30 예측대로 4대 봇 하루 최대 1회 가상 체결 (슬리피지 반영)
+  settle     : 15:45 KST 장마감 정산 — 종가 스냅샷 + 08:30 예측 적중 여부 정산
+  auto       : 현재 KST 시각으로 모드 자동 선택
+
+시크릿은 환경변수에서만 읽고 절대 출력하지 않는다.
+  CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, D1_DATABASE_ID
+  (선택) GEMINI_API_KEY / GROQ_API_KEY — 있으면 뉴스 요약·감성을 LLM으로 보강, 없으면 키워드 휴리스틱
+  GSD_LOCAL_SQLITE=경로 — D1 대신 로컬 SQLite 파일에 기록 (테스트용)
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import gold_core as gc  # noqa: E402
+from db import Store  # noqa: E402
+
+KST = ZoneInfo("Asia/Seoul")
+DATA_DIR = ROOT / "data" / "latest"
+YAHOO_SYMBOLS = {
+    "gold_usd": "GC=F",
+    "usdkrw": "KRW=X",
+    "dxy": "DX-Y.NYB",
+    "us10y": "^TNX",
+    "vix": "^VIX",
+}
+
+NEWS_QUERIES = [
+    ("ko", "금값 전망 when:7d"),
+    ("ko", "KRX 금시장 when:7d"),
+    ("ko", "국제 금 가격 when:7d"),
+    ("ko", "FOMC 금리 달러 when:7d"),
+    ("ko", "원달러 환율 전망 when:7d"),
+    ("en", "gold price forecast when:7d"),
+    ("en", "gold price Federal Reserve when:7d"),
+    ("en", "dollar index gold price when:7d"),
+]
+
+MAX_NEWS_ITEMS = 80
+MAX_NEWS_PER_QUERY = 12
+
+
+# ---------------------------------------------------------------------------
+# 시간·HTTP 유틸
+# ---------------------------------------------------------------------------
+def now_kst() -> dt.datetime:
+    return dt.datetime.now(KST)
+
+
+def now_iso() -> str:
+    return now_kst().isoformat(timespec="seconds")
+
+
+def kst_today_str() -> str:
+    return now_kst().strftime("%Y-%m-%d")
+
+
+def curl_json(url: str, retries: int = 3, timeout: int = 25, sleep_s: float = 2.0) -> dict:
+    """Yahoo Finance 는 UA 'Mozilla/5.0' 인 curl 요청만 통과시키는 경우가 있어 curl 우선."""
+    last_err = None
+    cmd = ["curl", "-s", "-m", str(timeout), "-A", "Mozilla/5.0", "-H", "Accept: application/json", url]
+    for attempt in range(retries):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 10)
+            if proc.returncode == 0 and proc.stdout.strip():
+                return json.loads(proc.stdout)
+            last_err = f"curl rc={proc.returncode} body={proc.stdout[:120]!r}"
+        except Exception as e:  # noqa: BLE001
+            last_err = str(e)
+        time.sleep(sleep_s * (attempt + 1))
+    raise RuntimeError(f"curl_json failed: {last_err}")
+
+
+def http_get_bytes(url: str, retries: int = 3, timeout: int = 25, sleep_s: float = 2.0) -> bytes:
+    last_err = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except Exception as e:  # noqa: BLE001
+            last_err = str(e)
+            time.sleep(sleep_s * (attempt + 1))
+    # curl 폴백
+    try:
+        proc = subprocess.run(["curl", "-s", "-m", str(timeout), "-A", "Mozilla/5.0", url],
+                              capture_output=True, timeout=timeout + 10)
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    except Exception as e:  # noqa: BLE001
+        last_err = f"{last_err} / curl: {e}"
+    raise RuntimeError(f"http_get failed: {last_err}")
+
+
+# ---------------------------------------------------------------------------
+# 시세 수집 (Yahoo Finance 공개 chart API)
+# ---------------------------------------------------------------------------
+def fetch_yahoo_daily(symbol: str, range_: str = "2y") -> dict:
+    """일봉 종가 dict {date(date): close(float)}. 거래소 시간대 기준 날짜로 정규화."""
+    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol, safe='')}"
+           f"?range={range_}&interval=1d")
+    j = curl_json(url)
+    res = (j.get("chart") or {}).get("result") or []
+    if not res:
+        raise RuntimeError(f"Yahoo chart empty: {symbol}")
+    r0 = res[0]
+    meta = r0.get("meta") or {}
+    tz_name = meta.get("exchangeTimezoneName") or "UTC"
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:  # noqa: BLE001
+        tz = ZoneInfo("UTC")
+    ts = r0.get("timestamp") or []
+    q = ((r0.get("indicators") or {}).get("quote") or [{}])[0]
+    closes = q.get("close") or []
+    out: dict[dt.date, float] = {}
+    for i, t in enumerate(ts):
+        if i >= len(closes):
+            break
+        c = closes[i]
+        if c is None:
+            continue
+        d = dt.datetime.fromtimestamp(t, tz).date()
+        if d.weekday() >= 5:      # 주말 바 제외
+            continue
+        out[d] = float(c)
+    return out
+
+
+def fetch_intraday_last(symbol: str) -> dict | None:
+    """장중 최신 체결가 (5분봉 마지막 종가 / regularMarketPrice)."""
+    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol, safe='')}"
+           f"?range=1d&interval=5m")
+    try:
+        j = curl_json(url, retries=2, timeout=20)
+    except Exception:  # noqa: BLE001
+        return None
+    res = (j.get("chart") or {}).get("result") or []
+    if not res:
+        return None
+    r0 = res[0]
+    meta = r0.get("meta") or {}
+    price = meta.get("regularMarketPrice")
+    ts = meta.get("regularMarketTime")
+    if price is None:
+        q = ((r0.get("indicators") or {}).get("quote") or [{}])[0]
+        closes = q.get("close") or []
+        stamps = r0.get("timestamp") or []
+        for i in range(len(closes) - 1, -1, -1):
+            if closes[i] is not None:
+                price = closes[i]
+                ts = stamps[i] if i < len(stamps) else None
+                break
+    if price is None:
+        return None
+    return {"symbol": symbol, "price": float(price), "ts": int(ts) if ts else int(time.time())}
+
+
+def fetch_live_quote(store: Store | None = None) -> dict:
+    """장중 기준가(이론 환산가, 10원 호가 반올림). 실패 시 최근 일봉 종가로 폴백."""
+    g = fetch_intraday_last("GC=F")
+    k = fetch_intraday_last("KRW=X")
+    if g and k:
+        price = gc.theory_price_krw(g["price"], k["price"])
+        ts = max(g["ts"], k["ts"])
+        t_kst = dt.datetime.fromtimestamp(ts, KST)
+        return {
+            "price": price, "gold_usd": g["price"], "usdkrw": k["price"],
+            "quote_time": t_kst.isoformat(timespec="seconds"),
+            "quote_hm": t_kst.strftime("%H:%M"),
+            "source": "theoretical_live",
+            "source_label": "이론 환산가 (장중 실시간 스냅샷)",
+            "fetched_at": now_iso(),
+        }
+    if store is not None:
+        row = store.query("SELECT trade_date, gold_krw FROM daily_prices ORDER BY trade_date DESC LIMIT 1")
+        if row:
+            return {
+                "price": int(row[0]["gold_krw"]), "gold_usd": None, "usdkrw": None,
+                "quote_time": now_iso(), "quote_hm": now_kst().strftime("%H:%M"),
+                "source": "daily_close_fallback",
+                "source_label": f"직전 일봉 종가 ({row[0]['trade_date']}) 폴백",
+                "fetched_at": now_iso(),
+            }
+    raise RuntimeError("실시간 시세를 가져오지 못했고 폴백 데이터도 없습니다.")
+
+
+# ---------------------------------------------------------------------------
+# 일봉 병합 + 지표 + 정량 스코어
+# ---------------------------------------------------------------------------
+def build_daily_rows() -> list[dict]:
+    """최근 2년 일봉 수집 → 지표 계산 → 최근 1년(약 251거래일) 반환."""
+    raw = {k: fetch_yahoo_daily(sym, "2y") for k, sym in YAHOO_SYMBOLS.items()}
+    base_dates = sorted(raw["gold_usd"])
+    aligned = []
+    for d in base_dates:
+        if d not in raw["usdkrw"]:
+            continue
+        row = {
+            "trade_date": d.isoformat(),
+            "gold_usd": round(float(raw["gold_usd"][d]), 4),
+            "usdkrw": round(float(raw["usdkrw"][d]), 4),
+        }
+        for k in ("dxy", "us10y", "vix"):
+            prior = [x for x in raw[k] if x <= d]
+            row[k] = round(float(raw[k][max(prior)]), 4) if prior else None
+        row["gold_krw"] = gc.theory_price_krw(row["gold_usd"], row["usdkrw"])
+        row["gold_krw_krx"] = None
+        row["premium_pct"] = None
+        row["price_source"] = "theoretical"
+        aligned.append(row)
+
+    # 지표 (룩어헤드 없음: 각 행은 그날까지의 데이터만 사용)
+    for i, r in enumerate(aligned):
+        r["mom5_pct"] = round((r["gold_krw"] / aligned[i - 5]["gold_krw"] - 1) * 100, 4) if i >= 5 else None
+        r["mom20_pct"] = round((r["gold_krw"] / aligned[i - 20]["gold_krw"] - 1) * 100, 4) if i >= 20 else None
+        r["fx10_pct"] = round((r["usdkrw"] / aligned[i - 10]["usdkrw"] - 1) * 100, 4) if i >= 10 else None
+        r["dxy10_pct"] = (round((r["dxy"] / aligned[i - 10]["dxy"] - 1) * 100, 4)
+                          if i >= 10 and r["dxy"] is not None and aligned[i - 10]["dxy"] else None)
+        r["us10y_bp"] = (round((r["us10y"] - aligned[i - 10]["us10y"]) * 100, 4)
+                         if i >= 10 and r["us10y"] is not None and aligned[i - 10]["us10y"] is not None else None)
+        rets = []
+        for k in range(max(1, i - 19), i + 1):
+            prev = aligned[k - 1]["gold_krw"]
+            if prev:
+                rets.append((aligned[k]["gold_krw"] / prev - 1) * 100)
+        r["vol20_pct"] = round(_pstdev(rets), 4) if len(rets) >= 10 else None
+        q, _parts = gc.compute_quant_score({**r, "premium_pct": None})
+        r["quant_score"] = q
+
+    last_date = dt.date.fromisoformat(aligned[-1]["trade_date"])
+    cutoff = (last_date - dt.timedelta(days=365)).isoformat()
+    return [r for r in aligned if r["trade_date"] > cutoff]
+
+
+def _pstdev(vals: list[float]) -> float:
+    if not vals:
+        return 0.0
+    m = sum(vals) / len(vals)
+    return (sum((v - m) ** 2 for v in vals) / len(vals)) ** 0.5
+
+
+def upsert_daily_prices(store: Store, rows: list[dict], now: str) -> int:
+    cols = ["trade_date", "gold_usd", "usdkrw", "dxy", "us10y", "vix", "gold_krw", "gold_krw_krx",
+            "premium_pct", "price_source", "mom5_pct", "mom20_pct", "fx10_pct", "dxy10_pct",
+            "us10y_bp", "vol20_pct", "quant_score", "updated_at"]
+    data = [[r.get(c) for c in cols[:-1]] + [now] for r in rows]
+    return store.multi_insert("daily_prices", cols, data, chunk=40)
+
+
+# ---------------------------------------------------------------------------
+# 뉴스 수집 (Google News RSS) + 감성
+# ---------------------------------------------------------------------------
+def _strip_html(s: str) -> str:
+    s = re.sub(r"<[^>]+>", " ", s or "")
+    s = html.unescape(s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def collect_news() -> list[dict]:
+    import feedparser  # 지연 임포트
+    items_by_hash: dict[str, dict] = {}
+    collected_at = now_iso()
+    for lang, q in NEWS_QUERIES:
+        if lang == "ko":
+            url = ("https://news.google.com/rss/search?q=" + urllib.parse.quote(q)
+                   + "&hl=ko&gl=KR&ceid=KR:ko")
+        else:
+            url = ("https://news.google.com/rss/search?q=" + urllib.parse.quote(q)
+                   + "&hl=en-US&gl=US&ceid=US:en")
+        try:
+            raw = http_get_bytes(url, retries=2, timeout=25)
+            feed = feedparser.parse(raw)
+        except Exception as e:  # noqa: BLE001
+            print(f"[news] query 실패: {q} ({e})", file=sys.stderr)
+            continue
+        count = 0
+        for e in feed.entries:
+            link = (e.get("link") or "").strip()
+            title = _strip_html(e.get("title") or "")
+            if not link or not title:
+                continue
+            src = ""
+            src_obj = e.get("source")
+            if isinstance(src_obj, dict):
+                src = src_obj.get("title") or ""
+            if src and title.endswith(" - " + src):
+                title = title[: -(len(src) + 3)].strip()
+            pp = e.get("published_parsed") or e.get("updated_parsed")
+            if pp:
+                pub = dt.datetime(*pp[:6], tzinfo=dt.timezone.utc).astimezone(KST)
+                published_at = pub.isoformat(timespec="seconds")
+            else:
+                pub = None
+                published_at = None
+            # 14일보다 오래된 기사는 제외
+            if pub and (now_kst() - pub).days > 14:
+                continue
+            url_hash = hashlib.sha256(link.encode("utf-8")).hexdigest()[:16]
+            if url_hash in items_by_hash:
+                continue
+            score, kws, label = gc.score_text_sentiment(title)
+            items_by_hash[url_hash] = {
+                "url_hash": url_hash, "title": title, "link": link, "source": src,
+                "published_at": published_at, "query": q, "lang": lang,
+                "summary": _heuristic_summary(label, kws),
+                "sentiment_score": score, "sentiment_label": label,
+                "keywords": json.dumps(kws, ensure_ascii=False),
+                "collected_at": collected_at,
+            }
+            count += 1
+            if count >= MAX_NEWS_PER_QUERY:
+                break
+        time.sleep(0.4)
+
+    items = list(items_by_hash.values())
+    items.sort(key=lambda x: x.get("published_at") or "", reverse=True)
+    items = items[:MAX_NEWS_ITEMS]
+
+    # 선택: LLM(Gemini/Groq)으로 상위 20건 요약·감성 보강 (실패해도 휴리스틱 유지)
+    try:
+        enrich_with_llm(items[:20])
+    except Exception as e:  # noqa: BLE001
+        print(f"[news] LLM 보강 건너뜀: {e}", file=sys.stderr)
+    return items
+
+
+def _heuristic_summary(label: str, kws: list[str]) -> str:
+    if kws:
+        cleaned = [k[1:] if k[0] in "+-" else k for k in kws[:4]]
+        tone = {"호재": "긍정 신호", "악재": "부정 신호", "중립": "혼조 신호"}[label]
+        return f"헤드라인 키워드({', '.join(cleaned)}) 기준 {tone}"
+    return "뚜렷한 방향성 키워드 없음 · 중립"
+
+
+def enrich_with_llm(items: list[dict]) -> None:
+    """GEMINI_API_KEY 또는 GROQ_API_KEY 가 있을 때만 동작. JSON 배열로 요약·점수 보강."""
+    gemini = os.environ.get("GEMINI_API_KEY", "").strip()
+    groq = os.environ.get("GROQ_API_KEY", "").strip()
+    if not items or (not gemini and not groq):
+        return
+    import httpx
+    headlines = [{"i": i, "t": it["title"][:180]} for i, it in enumerate(items)]
+    prompt = (
+        "You are a gold & macro market news analyst. For each headline return a JSON array of objects "
+        "{\"i\": index, \"score\": number -100..100 (positive = bullish for gold price, negative = bearish), "
+        "\"label\": \"호재\"|\"악재\"|\"중립\", \"summary\": one short Korean sentence (<=60 chars)}. "
+        "Return ONLY JSON.\nHEADLINES=" + json.dumps(headlines, ensure_ascii=False)
+    )
+    text = ""
+    if gemini:
+        r = httpx.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini}",
+            json={"contents": [{"parts": [{"text": prompt}]}],
+                  "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1}},
+            timeout=30)
+        r.raise_for_status()
+        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+    else:
+        r = httpx.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {groq}"},
+            json={"model": "openai/gpt-oss-120b", "temperature": 0.1,
+                  "response_format": {"type": "json_object"},
+                  "messages": [{"role": "user", "content": prompt}]},
+            timeout=30)
+        r.raise_for_status()
+        text = r.json()["choices"][0]["message"]["content"]
+    m = re.search(r"\[.*\]", text, re.S)
+    arr = json.loads(m.group(0) if m else text)
+    if isinstance(arr, dict):
+        arr = arr.get("items") or arr.get("results") or []
+    for row in arr:
+        try:
+            idx = int(row.get("i"))
+            if 0 <= idx < len(items):
+                sc = float(row.get("score"))
+                items[idx]["sentiment_score"] = round(gc.clamp(sc), 1)
+                lab = row.get("label")
+                items[idx]["sentiment_label"] = lab if lab in ("호재", "악재", "중립") else (
+                    "호재" if sc >= 15 else "악재" if sc <= -15 else "중립")
+                if row.get("summary"):
+                    items[idx]["summary"] = str(row["summary"])[:140]
+        except Exception:  # noqa: BLE001
+            continue
+
+
+def upsert_news(store: Store, items: list[dict]) -> int:
+    if not items:
+        return 0
+    cols = ["url_hash", "title", "link", "source", "published_at", "query", "lang", "summary",
+            "sentiment_score", "sentiment_label", "keywords", "collected_at"]
+    return store.multi_insert("news", cols, [[it.get(c) for c in cols] for it in items], chunk=20)
+
+
+# ---------------------------------------------------------------------------
+# 신호 생성
+# ---------------------------------------------------------------------------
+def build_signal(latest: dict, news_score: float, news_count: int, news_items: list[dict],
+                 now: str, settings: dict) -> dict:
+    quant = float(latest["quant_score"])
+    comp = gc.composite_score(quant, news_score)
+    code, label = gc.classify_signal(comp)
+    vol = latest.get("vol20_pct")
+    e = gc.expected_move_pct(comp, vol)
+    signed, low, high = gc.expected_range_pct(comp, vol)
+    ind = {**latest, "premium_pct": latest.get("premium_pct")}
+    _q, parts = gc.compute_quant_score(ind)
+    slip_on = settings["slippage_enabled"]
+    slip_pct = settings["slippage_pct"]
+    friction = round(gc.friction_pct(slip_pct, slip_on), 2)
+    fee_edge = round(e - gc.FEE_ROUNDTRIP_PCT, 2)
+    reasons = gc.build_reasons(comp, quant, news_score, parts, ind, code, e,
+                               slip_pct, slip_on, news_count)
+    return {
+        "as_of_date": latest["trade_date"],
+        "generated_at": now,
+        "price_basis": int(latest["gold_krw"]),
+        "price_source": latest.get("price_source") or "theoretical",
+        "composite_score": comp,
+        "quant_score": round(quant, 2),
+        "news_score": round(news_score, 2),
+        "signal": code,
+        "signal_label": label,
+        "expected_move_pct": round(e, 2),
+        "expected_signed_pct": signed,
+        "expected_low_pct": low,
+        "expected_high_pct": high,
+        "fee_roundtrip_pct": gc.FEE_ROUNDTRIP_PCT,
+        "fee_edge_pct": fee_edge,
+        "friction_pct": friction,
+        "passes_fee": 1 if e > gc.FEE_ROUNDTRIP_PCT else 0,
+        "passes_friction": 1 if e > friction else 0,
+        "confidence": round(min(100.0, abs(comp)), 1),
+        "vol20_pct": vol,
+        "reason1": reasons[0], "reason2": reasons[1], "reason3": reasons[2],
+        "quant_json": json.dumps(parts, ensure_ascii=False),
+        "news_meta_json": json.dumps({
+            "count": news_count,
+            "score": round(news_score, 2),
+            "pos": sum(1 for x in news_items if (x.get("sentiment_score") or 0) >= 15),
+            "neg": sum(1 for x in news_items if (x.get("sentiment_score") or 0) <= -15),
+            "neu": sum(1 for x in news_items if -15 < (x.get("sentiment_score") or 0) < 15),
+        }, ensure_ascii=False),
+    }
+
+
+def upsert_market_signal(store: Store, sig: dict) -> None:
+    cols = ["id", "as_of_date", "generated_at", "price_basis", "price_source", "composite_score",
+            "quant_score", "news_score", "signal", "signal_label", "expected_move_pct",
+            "expected_signed_pct", "expected_low_pct", "expected_high_pct", "fee_roundtrip_pct",
+            "fee_edge_pct", "friction_pct", "passes_fee", "passes_friction", "confidence",
+            "vol20_pct", "reason1", "reason2", "reason3", "quant_json", "news_meta_json"]
+    row = [1] + [sig.get(c) for c in cols[1:]]
+    store.execute(
+        f"INSERT OR REPLACE INTO market_signal ({', '.join(cols)}) VALUES ({', '.join(['?'] * len(cols))})",
+        row)
+
+
+# ---------------------------------------------------------------------------
+# 설정·계좌·기준
+# ---------------------------------------------------------------------------
+DEFAULT_SETTINGS = {
+    "slippage_enabled": True,
+    "slippage_pct": gc.DEFAULT_SLIPPAGE_PCT,
+    "slippage_min_krw": gc.DEFAULT_SLIPPAGE_MIN_KRW,
+    "open_check_gap_pct": gc.DEFAULT_OPEN_GAP_GUARD_PCT,
+}
+
+
+def get_settings(store: Store) -> dict:
+    s = dict(DEFAULT_SETTINGS)
+    try:
+        rows = store.query("SELECT key, value FROM app_settings")
+    except Exception:  # noqa: BLE001
+        rows = []
+    for r in rows:
+        k, v = r["key"], r["value"]
+        if k in ("slippage_enabled",):
+            s[k] = str(v) not in ("0", "false", "False", "")
+        elif k in ("slippage_pct", "open_check_gap_pct"):
+            try:
+                s[k] = float(v)
+            except Exception:  # noqa: BLE001
+                pass
+        elif k == "slippage_min_krw":
+            try:
+                s[k] = int(float(v))
+            except Exception:  # noqa: BLE001
+                pass
+    return s
+
+
+def ensure_forward_accounts(store: Store, start_date: str, initial: int = gc.DEFAULT_INITIAL_CAPITAL,
+                            now: str | None = None) -> None:
+    now = now or now_iso()
+    for st in gc.STRATEGIES:
+        store.execute(
+            """INSERT OR IGNORE INTO forward_accounts
+               (strategy_id, name, start_date, initial_capital, cash_krw, peak_equity, status, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'NORMAL', ?)""",
+            (st["id"], st["name"], start_date, initial, initial, initial, now))
+
+
+def ensure_risk_rules(store: Store, now: str | None = None) -> None:
+    now = now or now_iso()
+    for sid in gc.RISK_MANAGED_STRATEGIES:
+        store.execute("INSERT OR IGNORE INTO risk_rules (strategy_id, updated_at) VALUES (?, ?)", (sid, now))
+
+
+def ensure_manual_account(store: Store, now: str | None = None) -> None:
+    now = now or now_iso()
+    store.execute(
+        """INSERT OR IGNORE INTO manual_account (id, seed_krw, cash_krw, free_fill, updated_at)
+           VALUES (1, ?, ?, 1, ?)""", (gc.DEFAULT_INITIAL_CAPITAL, gc.DEFAULT_INITIAL_CAPITAL, now))
+
+
+def ensure_app_settings(store: Store, now: str | None = None) -> None:
+    now = now or now_iso()
+    rows = [("slippage_enabled", "1"), ("slippage_pct", "0.05"),
+            ("slippage_min_krw", "10"), ("open_check_gap_pct", "1.5")]
+    for k, v in rows:
+        store.execute("INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)", (k, v, now))
+
+
+def get_rules(store: Store, strategy_id: str) -> dict:
+    rows = store.query("SELECT * FROM risk_rules WHERE strategy_id = ?", (strategy_id,))
+    return gc.merge_risk_rules(rows[0] if rows else None)
+
+
+def load_account(store: Store, strategy_id: str) -> dict:
+    rows = store.query("SELECT * FROM forward_accounts WHERE strategy_id = ?", (strategy_id,))
+    if not rows:
+        ensure_forward_accounts(store, kst_today_str())
+        rows = store.query("SELECT * FROM forward_accounts WHERE strategy_id = ?", (strategy_id,))
+    return dict(rows[0])
+
+
+ACCOUNT_UPDATE_COLS = ["cash_krw", "grams", "avg_cost", "realized_pnl_krw", "total_fees_krw",
+                       "trade_count", "last_trade_date", "last_buy_price", "tranche_count",
+                       "consecutive_stops", "cooldown_days_left", "defensive", "fee_brake",
+                       "paused", "pause_code", "pause_reason", "paused_at", "peak_equity",
+                       "risk_baseline_equity", "resumed_at", "status", "updated_at"]
+
+
+def save_account(store: Store, acct: dict) -> None:
+    sets = ", ".join(f'"{c}" = ?' for c in ACCOUNT_UPDATE_COLS)
+    vals = [acct.get(c) for c in ACCOUNT_UPDATE_COLS]
+    store.execute(f"UPDATE forward_accounts SET {sets} WHERE strategy_id = ?", vals + [acct["strategy_id"]])
+
+
+def log_risk_event(store: Store, strategy_id: str, event_type: str, code: str, message: str,
+                   trade_date: str | None, details: dict | None = None) -> None:
+    store.execute(
+        """INSERT INTO risk_events (strategy_id, event_at, trade_date, event_type, code, message, details_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (strategy_id, now_iso(), trade_date, event_type, code, message,
+         json.dumps(details or {}, ensure_ascii=False)))
+
+
+def log_pipeline_run(store: Store, job: str, trade_date: str, status: str, summary: dict) -> None:
+    store.execute(
+        "INSERT INTO pipeline_runs (job, trade_date, run_at, status, summary) VALUES (?, ?, ?, ?, ?)",
+        (job, trade_date, now_iso(), status, json.dumps(summary, ensure_ascii=False)))
+
+
+def store_trade(store: Store, strategy_id: str, trade_date: str, executed_at: str, timing: str,
+                timing_note: str, trade: dict, signal: str | None, composite: float | None,
+                price_source: str | None) -> None:
+    store.execute(
+        """INSERT INTO forward_trades
+           (strategy_id, trade_date, executed_at, timing, timing_note, side, grams, ref_price, fill_price,
+            slippage_krw, gross_krw, fee_krw, net_krw, realized_pnl_krw, cash_after, grams_after,
+            reason, note, signal, composite_score, price_source)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (strategy_id, trade_date, executed_at, timing, timing_note, trade["side"], trade["grams"],
+         trade["ref_price"], trade["fill_price"], trade["slippage_krw"], trade["gross_krw"],
+         trade["fee_krw"], trade["net_krw"], trade.get("realized_pnl_krw"), trade["cash_after"],
+         trade["grams_after"], trade.get("reason"), trade.get("note"), signal, composite, price_source))
+
+
+# ---------------------------------------------------------------------------
+# 공통 수집 단계
+# ---------------------------------------------------------------------------
+def collect_and_store(store: Store) -> dict:
+    ts = now_iso()
+    rows = build_daily_rows()
+    upsert_daily_prices(store, rows, ts)
+    items = collect_news()
+    upsert_news(store, items)
+    news_score = gc.aggregate_news_score(items, ts)
+    latest = rows[-1]
+    settings = get_settings(store)
+    sig = build_signal(latest, news_score, len(items), items, ts, settings)
+    upsert_market_signal(store, sig)
+    # 산출물 저장 (backtest.py / 감사용)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    report = {
+        "generated_at": ts,
+        "latest_date": latest["trade_date"],
+        "daily_count": len(rows),
+        "news_count": len(items),
+        "news_score": news_score,
+        "signal": sig,
+        "latest": {k: latest.get(k) for k in
+                   ("trade_date", "gold_usd", "usdkrw", "dxy", "us10y", "vix", "gold_krw",
+                    "mom5_pct", "mom20_pct", "fx10_pct", "dxy10_pct", "us10y_bp", "vol20_pct",
+                    "quant_score")},
+        "history": [{"trade_date": r["trade_date"], "gold_krw": r["gold_krw"],
+                     "quant_score": r["quant_score"], "vol20_pct": r["vol20_pct"]} for r in rows],
+        "news": items[:30],
+    }
+    (DATA_DIR / "collect_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"rows": rows, "items": items, "news_score": news_score, "latest": latest, "signal": sig, "settings": settings}
+
+
+def get_prediction(store: Store, date: str) -> dict | None:
+    rows = store.query("SELECT * FROM forward_predictions WHERE predict_date = ?", (date,))
+    return dict(rows[0]) if rows else None
+
+
+# ---------------------------------------------------------------------------
+# JOB: init (배포 개시)
+# ---------------------------------------------------------------------------
+def cmd_init(store: Store, date: str) -> dict:
+    ts = now_iso()
+    ensure_forward_accounts(store, date, now=ts)
+    ensure_risk_rules(store, now=ts)
+    ensure_manual_account(store, now=ts)
+    ensure_app_settings(store, now=ts)
+    res = collect_and_store(store)
+    # 개시일 기준 스냅샷 (아직 없으면 초기 시드 그대로) — D+0 출발선
+    try:
+        live = fetch_live_quote(store)
+        price = int(live["price"])
+    except Exception:  # noqa: BLE001
+        price = int(res["latest"]["gold_krw"])
+    for st in gc.STRATEGIES:
+        sid = st["id"]
+        has = store.query("SELECT 1 AS x FROM forward_daily_snapshots WHERE trade_date = ? AND strategy_id = ?", (date, sid))
+        if not has:
+            acct = load_account(store, sid)
+            equity = int(acct["cash_krw"]) + int(acct["grams"]) * price
+            cum = round((equity / float(acct["initial_capital"]) - 1) * 100, 4)
+            store.execute(
+                """INSERT OR REPLACE INTO forward_daily_snapshots
+                   (strategy_id, trade_date, equity_krw, cash_krw, grams, price_krw, daily_return_pct, cum_return_pct, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+                (sid, date, equity, int(acct["cash_krw"]), int(acct["grams"]), price, cum, ts))
+    summary = {"date": date, "daily_count": len(res["rows"]), "news_count": len(res["items"]),
+               "latest_date": res["latest"]["trade_date"], "price": int(res["latest"]["gold_krw"]),
+               "signal": res["signal"]["signal"], "composite": res["signal"]["composite_score"]}
+    log_pipeline_run(store, "init", date, "ok", summary)
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# JOB: premarket (08:30 KST 장전 예측 확정)
+# ---------------------------------------------------------------------------
+def cmd_premarket(store: Store, date: str) -> dict:
+    ts = now_iso()
+    ensure_forward_accounts(store, date, now=ts)
+    ensure_risk_rules(store, now=ts)
+    res = collect_and_store(store)
+    sig = res["signal"]
+    existing = get_prediction(store, date)
+    if existing and existing.get("evaluated_at"):
+        summary = {"date": date, "status": "already_evaluated_skip"}
+        log_pipeline_run(store, "premarket", date, "skip", summary)
+        return summary
+    store.execute(
+        """INSERT INTO forward_predictions
+           (predict_date, generated_at, price_basis, price_basis_source, composite_score, quant_score,
+            news_score, signal, signal_label, expected_move_pct, expected_signed_pct, expected_low_pct,
+            expected_high_pct, fee_edge_pct, friction_pct, passes_fee, passes_friction, confidence,
+            vol20_pct, reason1, reason2, reason3)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(predict_date) DO UPDATE SET
+             generated_at=excluded.generated_at, price_basis=excluded.price_basis,
+             price_basis_source=excluded.price_basis_source, composite_score=excluded.composite_score,
+             quant_score=excluded.quant_score, news_score=excluded.news_score, signal=excluded.signal,
+             signal_label=excluded.signal_label, expected_move_pct=excluded.expected_move_pct,
+             expected_signed_pct=excluded.expected_signed_pct, expected_low_pct=excluded.expected_low_pct,
+             expected_high_pct=excluded.expected_high_pct, fee_edge_pct=excluded.fee_edge_pct,
+             friction_pct=excluded.friction_pct, passes_fee=excluded.passes_fee,
+             passes_friction=excluded.passes_friction, confidence=excluded.confidence,
+             vol20_pct=excluded.vol20_pct, reason1=excluded.reason1, reason2=excluded.reason2,
+             reason3=excluded.reason3
+           WHERE forward_predictions.evaluated_at IS NULL""",
+        (date, ts, sig["price_basis"], sig["price_source"], sig["composite_score"], sig["quant_score"],
+         sig["news_score"], sig["signal"], sig["signal_label"], sig["expected_move_pct"],
+         sig["expected_signed_pct"], sig["expected_low_pct"], sig["expected_high_pct"],
+         sig["fee_edge_pct"], sig["friction_pct"], sig["passes_fee"], sig["passes_friction"],
+         sig["confidence"], sig["vol20_pct"], sig["reason1"], sig["reason2"], sig["reason3"]))
+    summary = {"date": date, "signal": sig["signal"], "signal_label": sig["signal_label"],
+               "composite": sig["composite_score"], "quant": sig["quant_score"], "news": sig["news_score"],
+               "price_basis": sig["price_basis"], "expected_move_pct": sig["expected_move_pct"],
+               "generated_at": ts, "news_count": len(res["items"])}
+    log_pipeline_run(store, "premarket", date, "ok", summary)
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# JOB: open_check (09:40 KST 개장 40분 후 진정 체크)
+# ---------------------------------------------------------------------------
+def cmd_open_check(store: Store, date: str) -> dict:
+    ts = now_iso()
+    live = fetch_live_quote(store)
+    price = int(live["price"])
+    settings = get_settings(store)
+    threshold = float(settings["open_check_gap_pct"])
+    pred = get_prediction(store, date)
+    if pred:
+        basis = int(pred["price_basis"])
+        gap = round((price - basis) / basis * 100, 4) if basis else 0.0
+        if abs(gap) >= threshold:
+            status = "overheated"
+            side = "급등" if gap > 0 else "급락"
+            note = (f"개장 40분 경과 시세 {price:,}원이 08:30 기준가 {basis:,}원 대비 {gap:+.2f}% {side} "
+                    f"(기준 ±{threshold:.1f}%) → 변동성 과열로 오늘 추격매수 보류(관망)")
+        else:
+            status = "normal"
+            note = (f"개장 40분 경과 시세 {price:,}원 · 08:30 기준가 대비 {gap:+.2f}% "
+                    f"(기준 ±{threshold:.1f}% 이내) → 변동성 진정 확인")
+        store.execute(
+            """INSERT OR REPLACE INTO forward_open_checks
+               (trade_date, checked_at, price_basis, check_price, gap_pct, threshold_pct, status, note)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (date, ts, basis, price, gap, threshold, status, note))
+        summary = {"date": date, "status": status, "gap_pct": gap, "check_price": price, "basis": basis}
+    else:
+        store.execute(
+            """INSERT OR REPLACE INTO forward_open_checks
+               (trade_date, checked_at, price_basis, check_price, gap_pct, threshold_pct, status, note)
+               VALUES (?, ?, NULL, ?, NULL, ?, 'no_prediction', ?)""",
+            (date, ts, price, threshold, "08:30 장전 예측이 없어 개장 진정 체크를 건너뜁니다."))
+        summary = {"date": date, "status": "no_prediction", "check_price": price}
+    log_pipeline_run(store, "open_check", date, "ok", summary)
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# JOB: trade (15:10 KST 장중 체결 — 마감 15:30 전)
+# ---------------------------------------------------------------------------
+def _fees_last_window(store: Store, strategy_id: str, date: str, window: int) -> int:
+    snap_dates = [r["trade_date"] for r in store.query(
+        "SELECT DISTINCT trade_date FROM forward_daily_snapshots ORDER BY trade_date DESC LIMIT ?",
+        (max(1, window - 1),))]
+    cutoff = min(snap_dates + [date]) if snap_dates else date
+    rows = store.query(
+        "SELECT COALESCE(SUM(fee_krw), 0) AS s FROM forward_trades WHERE strategy_id = ? AND trade_date >= ?",
+        (strategy_id, cutoff))
+    return int(rows[0]["s"] or 0)
+
+
+def _sma_context(store: Store, ref_price: int) -> tuple[float | None, float]:
+    rows = store.query("SELECT trade_date, gold_krw FROM daily_prices ORDER BY trade_date DESC LIMIT 20")
+    closes = [int(r["gold_krw"]) for r in reversed(rows)]
+    prev_close = closes[-1] if closes else ref_price
+    series = (closes[-19:] + [int(ref_price)]) if closes else [int(ref_price)]
+    sma20 = sum(series) / len(series) if len(series) >= 10 else None
+    day_ret = (ref_price / prev_close - 1) * 100 if prev_close else 0.0
+    return sma20, round(day_ret, 4)
+
+
+def cmd_trade(store: Store, date: str) -> dict:
+    ts = now_iso()
+    settings = get_settings(store)
+    try:
+        live = fetch_live_quote(store)
+    except Exception as e:  # noqa: BLE001
+        summary = {"date": date, "status": "error", "error": f"시세 조회 실패: {e}"}
+        log_pipeline_run(store, "trade", date, "error", summary)
+        return summary
+    ref_price = int(live["price"])
+    kst_now = now_kst()
+    in_session = (kst_now.weekday() < 5) and (dt.time(9, 0) <= kst_now.time() <= dt.time(15, 30))
+    timing = "intraday" if in_session else "delayed"
+    timing_note = (
+        f"장중 체결 ({kst_now.strftime('%H:%M')} KST · 기준가 {ref_price:,}원)" if in_session else
+        f"지연 체결(장외) — 배치 실행 시각 {kst_now.strftime('%H:%M')} KST, 장마감(15:30) 이후 시세 기준"
+    )
+    pred = get_prediction(store, date)
+    if not pred:
+        summary = {"date": date, "status": "skipped_no_prediction", "ref_price": ref_price}
+        log_pipeline_run(store, "trade", date, "skip", summary)
+        return summary
+
+    oc = store.query("SELECT status FROM forward_open_checks WHERE trade_date = ?", (date,))
+    open_overheat = bool(oc and oc[0]["status"] == "overheated")
+    sma20, day_ret = _sma_context(store, ref_price)
+
+    actions_summary = []
+    for st in gc.STRATEGIES:
+        sid = st["id"]
+        acct = load_account(store, sid)
+        rules = get_rules(store, sid) if st["risk_managed"] else gc.merge_risk_rules()
+        # 같은 날 이미 체결한 봇은 하루 최대 1회 제한으로 건너뜀
+        done_today = store.query(
+            "SELECT 1 AS x FROM forward_trades WHERE strategy_id = ? AND trade_date = ?", (sid, date))
+        ctx = {
+            "score": float(pred["composite_score"]), "expected_move_pct": float(pred["expected_move_pct"] or 0),
+            "price": ref_price, "day_ret_pct": day_ret, "sma20": sma20, "open_overheat": open_overheat,
+        }
+        cooldown_blocked_today = False
+        if st["risk_managed"]:
+            if int(acct.get("paused") or 0):
+                risk = {"paused": True, "blocked_buy": True, "defensive": False, "fee_brake": False,
+                        "liquidate": False, "cooldown_active": False}
+            else:
+                equity_now = gc.market_value(acct, ref_price)
+                fees_win = _fees_last_window(store, sid, date, int(rules["fee_window_days"]))
+                risk = gc.evaluate_risk(acct, rules, equity_now, acct.get("peak_equity") or acct["initial_capital"],
+                                        fees_win, bool(acct.get("fee_brake")), bool(acct.get("defensive")))
+                cooldown_blocked_today = risk["cooldown_active"]
+                for ev in risk["events"]:
+                    log_risk_event(store, sid, ev["type"], ev["code"], ev["message"], date,
+                                   {"cum_return_pct": risk["cum_return_pct"], "drawdown_pct": risk["drawdown_pct"]})
+                acct["fee_brake"] = int(risk["fee_brake"])
+                acct["defensive"] = int(risk["defensive"])
+                if risk["circuit_triggered"] or risk.get("pause_code") == "MANUAL":
+                    acct["paused"] = 1
+                    acct["pause_code"] = risk["pause_code"]
+                    acct["pause_reason"] = risk["pause_reason"]
+                    acct["paused_at"] = ts
+                    log_risk_event(store, sid, "PAUSE", risk["pause_code"], risk["pause_reason"], date,
+                                   {"cum_return_pct": risk["cum_return_pct"], "drawdown_pct": risk["drawdown_pct"]})
+        else:
+            risk = {"paused": False, "blocked_buy": False, "defensive": False, "fee_brake": False,
+                    "liquidate": False, "cooldown_active": False}
+
+        action = None if done_today else gc.decide_action(sid, acct, ctx, {
+            "fee_guard_margin_pct": gc.DEFAULT_FEE_GUARD_MARGIN_PCT,
+            "take_profit_pct": gc.DEFAULT_TAKE_PROFIT_PCT,
+            "stop_loss_pct": gc.DEFAULT_STOP_LOSS_PCT,
+        }, rules, risk)
+        trade = gc.execute_action(acct, action, ref_price, settings["slippage_enabled"],
+                                  settings["slippage_pct"], settings["slippage_min_krw"]) if action else None
+        if trade:
+            acct["last_trade_date"] = date
+            store_trade(store, sid, date, ts, timing, timing_note, trade,
+                        pred["signal"], pred["composite_score"], live["source"])
+            if trade["side"] == "sell" and st["risk_managed"]:
+                evs = gc.register_sell_outcome(acct, rules, trade["realized_pnl_krw"], bool(trade.get("is_stop_loss")))
+                for ev in evs:
+                    log_risk_event(store, sid, ev["type"], ev["code"], ev["message"], date,
+                                   {"realized_pnl_krw": trade["realized_pnl_krw"]})
+            actions_summary.append({
+                "strategy": sid, "side": trade["side"], "grams": trade["grams"],
+                "ref": trade["ref_price"], "fill": trade["fill_price"], "slip": trade["slippage_krw"],
+                "fee": trade["fee_krw"], "reason": trade["reason"], "realized": trade.get("realized_pnl_krw"),
+            })
+        if st["risk_managed"]:
+            if not int(acct.get("paused") or 0):
+                gc.end_of_day_cooldown(acct, cooldown_blocked_today)
+            acct["status"] = gc.current_status(acct, bool(int(acct.get("paused") or 0)))
+        else:
+            acct["status"] = gc.STATUS_NORMAL
+        equity_now = gc.market_value(acct, ref_price)
+        acct["peak_equity"] = max(float(acct.get("peak_equity") or acct["initial_capital"]), float(equity_now))
+        acct["updated_at"] = ts
+        save_account(store, acct)
+
+    summary = {"date": date, "ref_price": ref_price, "price_source": live["source"], "timing": timing,
+               "timing_note": timing_note, "signal": pred["signal"], "open_overheat": open_overheat,
+               "actions": actions_summary}
+    log_pipeline_run(store, "trade", date, "ok", summary)
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# JOB: settle (15:45 KST 장마감 종가 정산)
+# ---------------------------------------------------------------------------
+def cmd_settle(store: Store, date: str) -> dict:
+    ts = now_iso()
+    try:
+        live = fetch_live_quote(store)
+        close_price = int(live["price"])
+        close_source = live["source"]
+    except Exception as e:  # noqa: BLE001
+        summary = {"date": date, "status": "error", "error": f"종가 시세 실패: {e}"}
+        log_pipeline_run(store, "settle", date, "error", summary)
+        return summary
+
+    eval_summary = None
+    pred = get_prediction(store, date)
+    if pred and not pred.get("evaluated_at"):
+        basis = int(pred["price_basis"])
+        ret = round((close_price - basis) / basis * 100, 4) if basis else 0.0
+        direction = "up" if ret > 0 else ("down" if ret < 0 else "flat")
+        sig = pred["signal"]
+        if sig in gc.UP_SIGNALS:
+            hit = 1 if direction == "up" else 0
+        elif sig in gc.DOWN_SIGNALS:
+            hit = 1 if direction == "down" else 0
+        else:  # 관망: 수수료 왕복(0.44%) 미만 변동이면 적중
+            hit = 1 if abs(ret) <= gc.FEE_ROUNDTRIP_PCT else 0
+        store.execute(
+            """UPDATE forward_predictions SET actual_date = ?, actual_close = ?, actual_return_pct = ?,
+               actual_direction = ?, hit = ?, evaluated_at = ? WHERE predict_date = ?""",
+            (date, close_price, ret, direction, hit, ts, date))
+        eval_summary = {"predict_date": date, "signal": sig, "basis": basis, "actual_close": close_price,
+                        "actual_return_pct": ret, "direction": direction, "hit": bool(hit)}
+
+    snap_summary = []
+    for st in gc.STRATEGIES:
+        sid = st["id"]
+        acct = load_account(store, sid)
+        equity = gc.market_value(acct, close_price)
+        prev = store.query(
+            "SELECT equity_krw FROM forward_daily_snapshots WHERE strategy_id = ? AND trade_date < ? ORDER BY trade_date DESC LIMIT 1",
+            (sid, date))
+        daily_ret = 0.0
+        if prev and int(prev[0]["equity_krw"]) > 0:
+            daily_ret = round((equity / int(prev[0]["equity_krw"]) - 1) * 100, 4)
+        cum_ret = round((equity / float(acct["initial_capital"]) - 1) * 100, 4)
+        store.execute(
+            """INSERT OR REPLACE INTO forward_daily_snapshots
+               (strategy_id, trade_date, equity_krw, cash_krw, grams, price_krw, daily_return_pct, cum_return_pct, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (sid, date, equity, int(acct["cash_krw"]), int(acct["grams"]), close_price, daily_ret, cum_ret, ts))
+        acct["peak_equity"] = max(float(acct.get("peak_equity") or acct["initial_capital"]), float(equity))
+        acct["updated_at"] = ts
+        save_account(store, acct)
+        snap_summary.append({"strategy": sid, "equity": equity, "cum_return_pct": cum_ret})
+
+    summary = {"date": date, "close_price": close_price, "close_source": close_source,
+               "evaluation": eval_summary, "snapshots": snap_summary}
+    log_pipeline_run(store, "settle", date, "ok", summary)
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def pick_auto_job() -> str:
+    t = now_kst()
+    mins = t.hour * 60 + t.minute
+    if mins < 9 * 60 + 30:
+        return "premarket"
+    if mins < 12 * 60:
+        return "open_check"
+    if mins < 15 * 60 + 35:
+        return "trade"
+    return "settle"
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="gold-signal-desk pipeline")
+    ap.add_argument("--job", default="auto",
+                    choices=["auto", "init", "premarket", "open_check", "trade", "settle"])
+    ap.add_argument("--date", default=None, help="KST 거래일 YYYY-MM-DD (기본: 오늘)")
+    ap.add_argument("--dry-run", action="store_true", help="저장소에 쓰지 않고 수집·계산 결과만 출력")
+    ap.add_argument("--local-db", default=None, help="로컬 SQLite 파일 경로 (D1 대신)")
+    args = ap.parse_args(argv)
+
+    date = args.date or kst_today_str()
+    job = pick_auto_job() if args.job == "auto" else args.job
+    if args.dry_run:
+        # 네트워크 수집만 검증
+        rows = build_daily_rows()
+        items = collect_news()
+        news_score = gc.aggregate_news_score(items, now_iso())
+        sig = build_signal(rows[-1], news_score, len(items), items, now_iso(), dict(DEFAULT_SETTINGS))
+        print(json.dumps({"job": "dry-run", "date": date, "daily_count": len(rows),
+                          "latest_date": rows[-1]["trade_date"], "gold_krw": rows[-1]["gold_krw"],
+                          "news_count": len(items), "news_score": news_score,
+                          "signal": sig}, ensure_ascii=False, indent=1))
+        return 0
+
+    store = Store(local_path=args.local_db)
+    try:
+        if job == "init":
+            out = cmd_init(store, date)
+        elif job == "premarket":
+            out = cmd_premarket(store, date)
+        elif job == "open_check":
+            out = cmd_open_check(store, date)
+        elif job == "trade":
+            out = cmd_trade(store, date)
+        elif job == "settle":
+            out = cmd_settle(store, date)
+        else:
+            raise SystemExit(f"unknown job {job}")
+        print(json.dumps({"job": job, "date": date, "result": out}, ensure_ascii=False, indent=1))
+        return 0
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

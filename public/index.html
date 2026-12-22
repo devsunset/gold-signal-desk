@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="ko" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>GOLD SIGNAL DESK — KRX 금 1g 시그널 데스크</title>
+  <meta name="description" content="케이뱅크 KRX 금시장 1g 현물 투자 가상 모의투자·포워드 테스트·거시/뉴스 리서치 데스크. 투자 조언이 아니며 실제 자동 주문 기능이 없습니다.">
+  <meta name="theme-color" content="#1f3a34">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <img class="brand-mark" src="/favicon.svg" alt="" width="30" height="30">
+        <div class="brand-text">
+          <span class="brand-en">GOLD SIGNAL DESK</span>
+          <span class="brand-ko">KRX 금 1g · 거시·뉴스 리서치 데스크</span>
+        </div>
+        <span class="ver" title="화면 버전">v1.0.0</span>
+      </div>
+      <div class="topbar-right">
+        <span id="clock" class="clock" aria-live="off">--:--:-- KST</span>
+        <span id="market-pill" class="pill pill-muted">장 상태 확인 중</span>
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="다크 모드 전환">다크</button>
+      </div>
+    </div>
+    <div class="status-strip">
+      <div class="status-inner">
+        <span id="source-pill" class="pill pill-gold">이론 환산가 기준</span>
+        <span id="forward-pill" class="pill pill-forest">포워드 테스트</span>
+        <span id="disclaimer-strip" class="pill pill-muted">가상 모의투자 · 투자 조언 아님</span>
+        <span id="countdown" class="countdown"></span>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="주요 메뉴">
+      <div class="tabs-inner" id="tabs">
+        <button class="tab" type="button" role="tab" data-tab="desk" aria-selected="true">데스크</button>
+        <button class="tab" type="button" role="tab" data-tab="forward" aria-selected="false">포워드 리더보드</button>
+        <button class="tab" type="button" role="tab" data-tab="portfolio" aria-selected="false">모의투자</button>
+        <button class="tab" type="button" role="tab" data-tab="backtest" aria-selected="false">백테스트 <span class="tab-sub">과거 참고</span></button>
+        <button class="tab" type="button" role="tab" data-tab="news" aria-selected="false">뉴스·리서치</button>
+      </div>
+    </nav>
+  </header>
+
+  <main id="view" class="view" aria-live="polite">
+    <div class="loading"><span class="spinner"></span> 데스크를 불러오는 중…</div>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <div class="disc">본 서비스는 실제 케이뱅크·NH투자증권 계좌 자동 주문 기능이 없는 가상 모의투자·전략 검증용 데스크입니다. 투자 조언이 아니며, 투자 판단과 손익의 책임은 투자자 본인에게 있습니다.</div>
+      <div>거래 규칙: KRX 금시장 1g 현물 · 정수 g 단위 · 10원 호가 · 매수/매도 수수료 각 0.22%(VAT 포함, 왕복 0.44%) · 매매차익 비과세(0%), 실물 인출 시 부가세 10% 별도 · 장 운영 평일 09:00~15:30 KST · 하루 최대 1회 (애매하면 관망·매매 없음).</div>
+      <div>시세·데이터: Yahoo Finance 공개 API(GC=F, USD/KRW, DX-Y.NYB, ^TNX, ^VIX)와 Google News RSS 기반. 시세는 KRX 공개 시세 조회가 불가해 이론 환산가(10원 호가 반올림)로 표시하며 실제 KRX 체결가와 차이(괴리율)가 있을 수 있습니다. 실행 예정 시각은 GitHub Actions cron 사정에 따라 수 분 지연될 수 있으며, 장마감 이후 실행 시 '지연 체결(장외)'로 표시합니다.</div>
+      <div>과거 백테스트는 '과거 참고' 탭에만 표시되며, 메인 리더보드는 2026-12-22 개시 이후 매일 쌓이는 실전 포워드 테스트 기록입니다.</div>
+      <div class="foot-brand"><b>GOLD SIGNAL DESK</b> · v1.0.0</div>
+    </div>
+  </footer>
+
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <div id="modal-root"></div>
+</div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

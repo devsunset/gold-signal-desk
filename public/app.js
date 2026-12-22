@@ -1570,13 +1570,15 @@ async function refreshCurrent(force = false) {
     const data = await FETCHERS[tab]();
     state[tab] = data;
     if (tab === 'desk') { state.dash = data; updateHeaderFromData(); }
-    renderTab(tab, data);
+    // 응답이 도착하기 전에 사용자가 다른 탭으로 이동했다면 화면을 덮어쓰지 않는다.
+    if (state.tab === tab) renderTab(tab, data);
     // 헤더 배지 갱신용으로 대시보드 백그라운드 로드(최초 1회)
     if (tab !== 'desk' && !state.dash) {
       try { state.dash = await FETCHERS.desk(); updateHeaderFromData(); } catch (e) { /* ignore */ }
     }
   } catch (e) {
     state[tab] = null;
+    if (state.tab !== tab) return;
     view.innerHTML = errorHTML(e.message || String(e), tab);
     wireRetry();
   }

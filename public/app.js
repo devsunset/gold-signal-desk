@@ -15,9 +15,13 @@ const SCHEDULE = [
   { key: 'settle', time: '15:45', cron: '15:43', label: '장마감 종가 정산', short: '종가 정산', desc: '종가 기준 자산 스냅샷 · 08:30 예측 적중 여부 정산' },
 ];
 const STRATEGY_IDS = ['buy_hold', 'ai_signal', 'fee_guard', 'momentum_dca'];
-const CHART_COLORS = { buy_hold: 'var(--muted)', ai_signal: 'var(--up)', fee_guard: 'var(--forest)', momentum_dca: 'var(--gold)' };
-const STATUS_BADGE = { NORMAL: 'badge-normal', COOLDOWN: 'badge-cooldown', DEFENSIVE: 'badge-defensive', PAUSED: 'badge-paused' };
+const CHART_COLORS = { buy_hold: 'var(--faint)', ai_signal: 'var(--up)', fee_guard: 'var(--ink)', momentum_dca: 'var(--gold)' };
+const STATUS_BADGE = { NORMAL: 'st-normal', COOLDOWN: 'st-cooldown', DEFENSIVE: 'st-defensive', PAUSED: 'st-paused' };
 const STATUS_LABEL = { NORMAL: '정상 가동', COOLDOWN: '쿨다운', DEFENSIVE: '방어 모드', PAUSED: '자동매매 정지' };
+const SENT_CLS = (label) => (label === '호재' ? 'sent-pos' : label === '악재' ? 'sent-neg' : 'sent-neu');
+function statusHTML(cls, label) {
+  return `<span class="st ${cls}"><i class="dot" aria-hidden="true"></i>${esc(label)}</span>`;
+}
 
 const state = {
   tab: 'desk',
@@ -170,7 +174,11 @@ function tickClock() {
   if (clock) clock.textContent = `${p.y}-${pad2(p.m)}-${pad2(p.d)} ${pad2(p.hh)}:${pad2(p.mm)}:${pad2(p.ss)} KST`;
   const ms = localMarketStatus(now);
   const mp = $('#market-pill');
-  if (mp) { mp.innerHTML = `${ms.short}<span class="pill-detail"> · ${esc(ms.detail)}</span>`; mp.className = `pill ${ms.cls}`; mp.title = ms.label; }
+  if (mp) {
+    mp.innerHTML = `<i class="dot" aria-hidden="true"></i><span class="ms-label">${esc(ms.short)}</span><span class="ms-detail"> · ${esc(ms.detail)}</span>`;
+    mp.className = `market-state ${ms.open ? 'is-open' : 'is-closed'}`;
+    mp.title = ms.label;
+  }
   const cd = $('#countdown');
   if (cd) {
     const ne = nextEvent(now);
@@ -244,8 +252,8 @@ function multiLineChart(dates, series, opts = {}) {
   }
   if (opts.includeBaseline !== undefined && Number.isFinite(opts.includeBaseline)) {
     const yb = yOf(opts.includeBaseline);
-    svg += `<line x1="${L}" y1="${yb.toFixed(1)}" x2="${W - R}" y2="${yb.toFixed(1)}" stroke="var(--gold)" stroke-width="1" stroke-dasharray="5 4" opacity="0.55"/>`;
-    svg += `<text x="${W - R - 2}" y="${(yb - 5).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--gold-ink)">기준선 ${esc(fmtY(opts.includeBaseline))}</text>`;
+    svg += `<line x1="${L}" y1="${yb.toFixed(1)}" x2="${W - R}" y2="${yb.toFixed(1)}" stroke="var(--faint)" stroke-width="1" stroke-dasharray="5 4" opacity="0.8"/>`;
+    svg += `<text x="${W - R - 2}" y="${(yb - 5).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--muted)">기준선 ${esc(fmtY(opts.includeBaseline))}</text>`;
   }
   // X 라벨 (최대 5개)
   const n = dates.length;
@@ -303,21 +311,24 @@ function timelineHTML(t) {
   const stateOf = (k) => phases[k] || 'pending';
   const dotCls = (k) => ({ done: 'done', overheated: 'overheated', no_trade: 'no_trade', pending: 'pending' }[stateOf(k)] || 'pending');
   const badgeTxt = (k) => ({ done: '완료', overheated: '과열 보류', no_trade: '관망(매매 없음)', pending: '대기' }[stateOf(k)] || '대기');
-  return SCHEDULE.map((s) => `<div class="tl-step ${stateOf(s.key)}">
-      <div class="tl-top"><span class="tl-time">${s.time}</span><span class="dot ${dotCls(s.key)}" title="${esc(badgeTxt(s.key))}"></span></div>
-      <div class="tl-name">${esc(s.label)}</div>
-      <div class="tl-desc">${detail[s.key]}</div>
-      <div class="tl-cron">cron ${s.cron} KST · ${esc(badgeTxt(s.key))}</div>
-    </div>`).join('');
+  return `<ol class="steps">${SCHEDULE.map((s) => `<li class="step ${stateOf(s.key)}">
+      <span class="step-mark"><span class="dot ${dotCls(s.key)}" title="${esc(badgeTxt(s.key))}"></span></span>
+      <div class="step-time num">${s.time}</div>
+      <div class="step-name">${esc(s.label)}</div>
+      <div class="step-desc">${detail[s.key]}</div>
+      <div class="step-state">${esc(badgeTxt(s.key))}</div>
+    </li>`).join('')}</ol>`;
 }
 
 function scheduleNoteHTML() {
-  return `<div class="schedule-note">4단계 타임라인(평일 KST): <b>08:30 예측 → 09:40 개장 진정 체크 → 15:10 체결(마감 15:30 전) → 15:45 정산</b> · 하루 최대 1회 (애매하면 관망·매매 없음). GitHub Actions cron 은 지연 대비 몇 분 앞당겨 실행됩니다(08:23 / 09:40 / 15:08 / 15:43).</div>`;
+  return `<div class="schedule-note">평일 KST 4단계 타임라인: <b>08:30 예측 → 09:40 개장 진정 체크 → 15:10 체결(마감 15:30 전) → 15:45 정산</b> · 하루 최대 1회 (애매하면 관망·매매 없음). GitHub Actions cron은 지연 대비 몇 분 앞당겨 실행됩니다(08:23 / 09:40 / 15:08 / 15:43).</div>`;
 }
 
 function predResultBadge(p) {
-  if (p.evaluated_at === null || p.evaluated_at === undefined) return '<span class="badge badge-info">평가 대기</span>';
-  return Number(p.hit) === 1 ? '<span class="badge badge-up">적중</span>' : '<span class="badge badge-down">빗나감</span>';
+  if (p.evaluated_at === null || p.evaluated_at === undefined) return '<span class="res res-pending">평가 대기</span>';
+  return Number(p.hit) === 1
+    ? '<span class="res res-hit"><i class="dot" aria-hidden="true"></i>적중</span>'
+    : '<span class="res res-miss"><i class="dot" aria-hidden="true"></i>빗나감</span>';
 }
 
 function predictionRowsHTML(preds, limit = 8) {
@@ -332,7 +343,7 @@ function predictionRowsHTML(preds, limit = 8) {
       return `<tr>
         <td class="num">${esc(fmtDateFull(p.predict_date))} <span class="faint">(${weekdayKo(p.predict_date)})</span></td>
         <td class="num muted">${esc(fmtTimeHM(p.generated_at))}</td>
-        <td><span class="badge ${E.expectedMoveCls ? '' : ''}${p.signal === 'strong_buy' || p.signal === 'buy' ? 'badge-up' : (p.signal === 'sell' || p.signal === 'strong_sell') ? 'badge-down' : 'badge-info'}">${esc(p.signal_label)}</span><span class="num faint small"> ${fmtSigned(p.composite_score, 1)}</span></td>
+        <td><span class="sig-txt ${p.signal === 'strong_buy' || p.signal === 'buy' ? 'up' : (p.signal === 'sell' || p.signal === 'strong_sell') ? 'down' : 'flat'}">${esc(p.signal_label)}</span> <span class="num faint small">${fmtSigned(p.composite_score, 1)}</span></td>
         <td class="r num">${fmtSigned(p.expected_low_pct, 2)} ~ ${fmtSigned(p.expected_high_pct, 2)}% <span class="faint">(${fmtSigned(p.expected_signed_pct, 2)}%)</span></td>
         <td class="r num">${fmtNum(p.price_basis)}</td>
         <td class="r num">${p.actual_close === null || p.actual_close === undefined ? '—' : fmtNum(p.actual_close)}</td>
@@ -365,9 +376,9 @@ function tradeTableHTML(trades, opts = {}) {
       const when = opts.backtest ? esc(fmtDateFull(t.trade_date || t.date)) : `${esc(fmtDateFull(t.trade_date))} ${esc(fmtTimeHM(t.executed_at))}`;
       const delayed = !opts.backtest && t.timing === 'delayed';
       return `<tr>
-        <td class="num">${when}${delayed ? '<br><span class="badge badge-warn" title="장마감 이후 배치 실행">지연 체결(장외)</span>' : ''}</td>
+        <td class="num">${when}${delayed ? '<br><span class="warn-txt" title="장마감 이후 배치 실행">지연 체결(장외)</span>' : ''}</td>
         <td>${esc(t.strategy_name || (opts.nameBySid && opts.nameBySid[t.strategy_id]) || t.strategy_id)}</td>
-        <td class="c"><span class="badge ${isBuy ? 'badge-up' : 'badge-down'}">${isBuy ? '매수' : '매도'}</span></td>
+        <td class="c"><span class="side-txt ${isBuy ? 'up' : 'down'}">${isBuy ? '매수' : '매도'}</span></td>
         <td class="r num">${fmtNum(t.grams)}g</td>
         <td class="r num">${fmtNum(t.ref_price)}</td>
         <td class="r num">${t.slippage_krw ? `+${fmtNum(t.slippage_krw)}` : '0'}</td>
@@ -389,7 +400,6 @@ function renderDesk(d) {
   const price = d.price;
   const fee = d.fee;
   const chgCls = retCls(price.change_pct || 0);
-  const sigCls = sig ? (E.SIGNAL_DIR?.[sig.signal] === 'up' ? 'up' : E.SIGNAL_DIR?.[sig.signal] === 'down' ? 'down' : 'flat') : 'flat';
   const dirOf = (s) => (s === 'strong_buy' || s === 'buy' ? 'up' : (s === 'sell' || s === 'strong_sell' ? 'down' : 'flat'));
   const sCls = sig ? dirOf(sig.signal) : 'flat';
 
@@ -408,48 +418,52 @@ function renderDesk(d) {
   }
 
   const feeRows = `
-    <div class="fee-row"><span class="k">매수 수수료 (VAT 포함)</span><span class="v">0.22%</span></div>
-    <div class="fee-row"><span class="k">매도 수수료 (VAT 포함)</span><span class="v">0.22%</span></div>
-    <div class="fee-row total"><span class="k">왕복 수수료</span><span class="v">${fee.roundtrip_pct.toFixed(2)}%</span></div>
-    <div class="fee-row"><span class="k">슬리피지 (왕복 약)</span><span class="v">${fee.slippage_enabled ? `+${fee.slip_roundtrip_pct.toFixed(2)}%` : 'OFF (0%)'}</span></div>
-    <div class="fee-row total"><span class="k">합산 왕복 마찰비용</span><span class="v">약 ${fee.friction_pct.toFixed(2)}%</span></div>`;
+    <div class="kv-row"><span class="k">매수 수수료 (VAT 포함)</span><span class="v num">0.22%</span></div>
+    <div class="kv-row"><span class="k">매도 수수료 (VAT 포함)</span><span class="v num">0.22%</span></div>
+    <div class="kv-row is-total"><span class="k">왕복 수수료</span><span class="v num">${fee.roundtrip_pct.toFixed(2)}%</span></div>
+    <div class="kv-row"><span class="k">슬리피지 (왕복 약)</span><span class="v num">${fee.slippage_enabled ? `+${fee.slip_roundtrip_pct.toFixed(2)}%` : 'OFF (0%)'}</span></div>
+    <div class="kv-row is-total"><span class="k">합산 왕복 마찰비용</span><span class="v num">약 ${fee.friction_pct.toFixed(2)}%</span></div>`;
 
-  const signalHTML = sig ? `
-    <article class="card signal-card">
-      <div class="card-head">
-        <div class="card-title"><span class="idx">02</span> 오늘의 예측 신호</div>
-        <span class="badge ${sig.confirmed ? 'badge-forest badge-normal' : 'badge-gold'}">${sig.confirmed ? `장전 확정 · ${fmtTimeHM(sig.generated_at)}` : '참고 신호 · 장전 확정 전'}</span>
+  const heroSignal = sig ? `
+    <div class="hero-signal-label">오늘의 신호 <span class="hero-signal-state">${sig.confirmed ? `장전 확정 · ${fmtTimeHM(sig.generated_at)}` : '장전 확정 전 · 참고 신호'}</span></div>
+    <div class="hero-signal-line">
+      <span class="hero-signal-name ${sCls}">${esc(sig.signal_label)}</span>
+      <span class="hero-signal-score num ${sCls}">${fmtSigned(sig.composite_score, 1)}<span class="unit">점</span></span>
+    </div>
+    <div class="gauge"><div class="gauge-wrap">
+      <div class="gauge-track"><span class="gauge-zone gz-ss"></span><span class="gauge-zone gz-s"></span><span class="gauge-zone gz-h"></span><span class="gauge-zone gz-b"></span><span class="gauge-zone gz-bb"></span></div>
+      <div class="gauge-needle" style="left:${((Math.max(-100, Math.min(100, sig.composite_score)) + 100) / 2 * 0.7 + 15).toFixed(2)}%"></div>
+      <div class="gauge-labels"><span class="l-0">강력 매도</span><span class="l-1">매도</span><span class="l-2">관망</span><span class="l-3">매수</span><span class="l-4">강력 매수</span></div>
+    </div></div>
+    <div class="hero-signal-note">${sig.confirmed ? `확정 시각 ${fmtTimeHM(sig.generated_at)} · 기준가 ${fmtNum(sig.price_basis)}원` : `장전 확정 전 · D+${f.trading_days_completed} · 첫 예측 2026-12-23 08:30`}</div>`
+    : `<div class="hero-signal-label">오늘의 신호</div><div class="tbl-empty">신호 데이터가 아직 없습니다.</div>`;
+
+  const signalDetailHTML = sig ? `
+    <section class="block first">
+      <div class="block-head">
+        <h2 class="block-title">오늘의 신호</h2>
+        <span class="block-meta">${sig.confirmed ? `장전 확정 · ${fmtTimeHM(sig.generated_at)}` : '장전 확정 전 · 참고 신호'} · 기준일 ${esc(sig.as_of_date)} · 기준가 ${fmtNum(sig.price_basis)}원</span>
       </div>
-      <div class="signal-top">
-        <div class="signal-name ${sCls}">${esc(sig.signal_label)}</div>
-        <div class="signal-score"><div class="val num ${sCls}">${fmtSigned(sig.composite_score, 1)}</div><div class="lbl">복합 스코어 (-100 ~ +100)</div></div>
+      <div class="fact-grid">
+        <div class="fact"><span>정량 65%</span><b class="num ${retCls(sig.quant_score || 0)}">${fmtSigned(sig.quant_score, 1)}</b></div>
+        <div class="fact"><span>뉴스 감성 35%</span><b class="num ${retCls(sig.news_score || 0)}">${fmtSigned(sig.news_score, 1)}</b></div>
+        <div class="fact"><span>확신도</span><b class="num">${sig.confidence.toFixed(0)}/100</b></div>
+        <div class="fact"><span>기대 변동폭 (5일)</span><b class="num">${sig.expected_move_pct.toFixed(2)}%</b></div>
       </div>
-      <div class="gauge"><div class="gauge-wrap">
-        <div class="gauge-track"><span class="gauge-zone gz-ss"></span><span class="gauge-zone gz-s"></span><span class="gauge-zone gz-h"></span><span class="gauge-zone gz-b"></span><span class="gauge-zone gz-bb"></span></div>
-        <div class="gauge-needle" style="left:${((Math.max(-100, Math.min(100, sig.composite_score)) + 100) / 2 * 0.7 + 15).toFixed(2)}%"></div>
-        <div class="gauge-labels"><span class="l-0">강력 매도</span><span class="l-1">매도</span><span class="l-2">관망</span><span class="l-3">매수</span><span class="l-4">강력 매수</span></div>
-      </div></div>
-      <div class="chips" style="margin-top:10px">
-        <span class="chip">정량 65% <b class="num">${fmtSigned(sig.quant_score, 1)}</b></span>
-        <span class="chip">뉴스 감성 35% <b class="num">${fmtSigned(sig.news_score, 1)}</b></span>
-        <span class="chip">기준일 ${esc(sig.as_of_date)} · 기준가 ${fmtNum(sig.price_basis)}원</span>
-        <span class="chip">확신도 ${sig.confidence.toFixed(0)}/100</span>
-      </div>
-      <ol class="reasons">${(sig.reasons || []).map((r, i) => `<li><span class="n">${i + 1}</span><span>${esc(r || '')}</span></li>`).join('')}</ol>
-      <div class="signal-sub">
-        <div class="subbox">
-          <div class="k">향후 5거래일 예상 등락 범위 (1σ)</div>
-          <div class="v num ${sCls}">${fmtSigned(sig.expected_low_pct, 2)}% ~ ${fmtSigned(sig.expected_high_pct, 2)}%</div>
-          <div class="s">중심 ${fmtSigned(sig.expected_signed_pct, 2)}% · 기대 변동폭 ${sig.expected_move_pct.toFixed(2)}%</div>
+      <h3 class="sub-title">예측 근거</h3>
+      <ol class="reasons">${(sig.reasons || []).map((r) => `<li><span>${esc(r || '')}</span></li>`).join('')}</ol>
+      <div class="kv-list signal-rows">
+        <div class="kv-row">
+          <span class="k">향후 5거래일 예상 등락 범위 (1σ)</span>
+          <span class="v num ${sCls}">${fmtSigned(sig.expected_low_pct, 2)}% ~ ${fmtSigned(sig.expected_high_pct, 2)}%<small>중심 ${fmtSigned(sig.expected_signed_pct, 2)}% · 기대 변동폭 ${sig.expected_move_pct.toFixed(2)}%</small></span>
         </div>
-        <div class="subbox">
-          <div class="k">왕복 수수료 대비 기대 순이익</div>
-          <div class="v">${sig.fee_edge_pct > 0 ? `<span class="up">+${sig.fee_edge_pct.toFixed(2)}%p</span>` : `<span class="flat">${sig.fee_edge_pct.toFixed(2)}%p</span>`} <span class="badge ${sig.passes_fee ? 'badge-up' : 'badge-info'}">${sig.passes_fee ? '수수료 초과' : '수수료 미달'}</span></div>
-          <div class="s">슬리피지 포함 ${sig.friction_pct.toFixed(2)}% 기준 <b class="${sig.passes_friction ? 'up' : ''}">${sig.passes_friction ? '초과' : '미달'}</b> (${(sig.expected_move_pct - sig.friction_pct >= 0 ? '+' : '') + (sig.expected_move_pct - sig.friction_pct).toFixed(2)}%p)</div>
+        <div class="kv-row">
+          <span class="k">왕복 수수료 대비 기대 순이익</span>
+          <span class="v">${sig.fee_edge_pct > 0 ? `<span class="up">+${sig.fee_edge_pct.toFixed(2)}%p</span>` : `<span class="flat">${sig.fee_edge_pct.toFixed(2)}%p</span>`} <span class="${sig.passes_fee ? 'gold-txt' : 'muted'}">· ${sig.passes_fee ? '수수료 초과' : '수수료 미달'}</span><small>슬리피지 포함 ${sig.friction_pct.toFixed(2)}% 기준 <b class="${sig.passes_friction ? 'up' : ''}">${sig.passes_friction ? '초과' : '미달'}</b> (${(sig.expected_move_pct - sig.friction_pct >= 0 ? '+' : '') + (sig.expected_move_pct - sig.friction_pct).toFixed(2)}%p)</small></span>
         </div>
       </div>
-      ${sig.confirmed ? '' : `<div class="notice-inline notice-muted">아직 장전 확정 전 <b>참고 신호</b>입니다. 평일 08:30(cron 08:23 KST) 배치가 오늘의 신호를 저장하면 '장전 확정'으로 대체되고, 15:45 종가로 적중 여부를 정산합니다.</div>`}
-    </article>` : `<article class="card"><div class="card-title">오늘의 예측 신호</div><div class="tbl-empty">신호 데이터가 아직 없습니다.</div></article>`;
+      ${sig.confirmed ? '' : `<div class="inline-note">아직 장전 확정 전 <b>참고 신호</b>입니다. 평일 08:30(cron 08:23 KST) 배치가 오늘의 신호를 저장하면 '장전 확정'으로 대체되고, 15:45 종가로 적중 여부를 정산합니다.</div>`}
+    </section>` : `<section class="block first"><div class="block-head"><h2 class="block-title">오늘의 신호</h2></div><div class="tbl-empty">신호 데이터가 아직 없습니다.</div></section>`;
 
   const indHTML = d.indicators.map((x) => {
     const cls = retCls(x.change_pct || 0);
@@ -458,121 +472,150 @@ function renderDesk(d) {
       ? `${arrow(x.change_bp || 0)} ${x.change_bp === null || x.change_bp === undefined ? '—' : `${fmtSigned(x.change_bp, 1)}bp`}`
       : `${arrow(x.change_pct || 0)} ${fmtPct(x.change_pct, 2)}`;
     return `<div class="ind-card">
-      <div class="ind-head"><span class="ind-sym">${esc(x.symbol)}</span><span class="xsmall faint">${esc(fmtDate(x.date))}</span></div>
       <div class="ind-name">${esc(x.name)}</div>
-      <div class="ind-val">${valStr}<span class="unit">${esc(x.unit)}</span></div>
-      <div class="ind-chg ${cls}">${chg}</div>
-      ${sparklineSVG(x.spark, cls === 'up' ? 'var(--up)' : cls === 'down' ? 'var(--down)' : 'var(--muted)')}
+      <div class="ind-val num">${valStr}<span class="unit">${esc(x.unit)}</span></div>
+      <div class="ind-foot"><span class="ind-chg num ${cls}">${chg}</span><span class="ind-date">${esc(fmtDate(x.date))}</span></div>
+      ${sparklineSVG(x.spark, cls === 'up' ? 'var(--up)' : cls === 'down' ? 'var(--down)' : 'var(--faint)')}
     </div>`;
   }).join('');
 
   const riskMini = d.risk_summary.bots.map((b) => `<div class="risk-mini-row">
-      <div><span class="nm">${esc(b.name)}</span> <span class="badge ${STATUS_BADGE[b.status] || 'badge-info'}">${esc(b.status_label)}${b.status === 'COOLDOWN' ? ` ${b.cooldown_days_left}일` : ''}</span>${b.fee_brake ? ' <span class="badge badge-gold">보수 모드</span>' : ''}</div>
-      <div class="detail">정지선까지 ${b.to_circuit_loss_pp > 0 ? `+${b.to_circuit_loss_pp.toFixed(1)}%p` : `${b.to_circuit_loss_pp.toFixed(1)}%p`} · MDD ${b.to_circuit_mdd_pp > 0 ? `+${b.to_circuit_mdd_pp.toFixed(1)}%p` : `${b.to_circuit_mdd_pp.toFixed(1)}%p`}</div>
-      ${b.status === 'PAUSED' ? `<div class="notice-inline notice-up" style="margin:2px 0 0;width:100%">${esc(b.pause_reason || '자동매매 정지 상태')} <button class="btn btn-sm btn-primary" data-risk-resume="${esc(b.strategy_id)}" type="button" style="margin-left:6px">재개하기</button></div>` : ''}
+      <div class="risk-mini-main">
+        <span class="rm-name">${esc(b.name)}</span>
+        ${statusHTML(STATUS_BADGE[b.status] || 'st-muted', `${b.status_label}${b.status === 'COOLDOWN' ? ` ${b.cooldown_days_left}일` : ''}${b.fee_brake ? ' · 보수 모드' : ''}`)}
+      </div>
+      <div class="rm-detail num">정지선까지 ${b.to_circuit_loss_pp > 0 ? `+${b.to_circuit_loss_pp.toFixed(1)}%p` : `${b.to_circuit_loss_pp.toFixed(1)}%p`} · MDD ${b.to_circuit_mdd_pp > 0 ? `+${b.to_circuit_mdd_pp.toFixed(1)}%p` : `${b.to_circuit_mdd_pp.toFixed(1)}%p`}</div>
+      ${b.status === 'PAUSED' ? `<div class="inline-note is-warn">${esc(b.pause_reason || '자동매매 정지 상태')} <button class="btn btn-sm btn-primary" data-risk-resume="${esc(b.strategy_id)}" type="button" style="margin-left:6px">재개하기</button></div>` : ''}
     </div>`).join('');
 
+  const newsPreview = (d.news_preview.items || []).slice(0, 3).map((n) => `<a class="news-mini-row" href="${esc(n.link)}" target="_blank" rel="noopener noreferrer">
+      <span class="news-mini-sent ${SENT_CLS(n.sentiment_label)}">${esc(n.sentiment_label || '중립')}${n.sentiment_score === null || n.sentiment_score === undefined ? '' : ` ${fmtSigned(n.sentiment_score, 0)}`}</span>
+      <span class="news-mini-title">${esc(n.title)}</span>
+      <span class="news-mini-meta">${esc(n.source || '')} · ${esc(fmtDate(n.published_at))}</span>
+    </a>`).join('') || '<div class="tbl-empty">수집된 뉴스가 없습니다.</div>';
+
+  const predMeta = `평가 완료 <b>${f.prediction_stats.evaluated}</b>건 · 적중 <b>${f.prediction_stats.hits}</b>건 · 적중률 <b>${f.prediction_stats.hit_rate_pct === null ? '—' : `${f.prediction_stats.hit_rate_pct}%`}</b>`;
+
   const html = `<section class="page">
-    <div class="banner banner-forest">
-      <div class="b-main"><div class="b-title">${esc(bannerTitle)}</div><div class="b-desc">${esc(bannerDesc)}</div></div>
-      <button class="btn btn-sm btn-primary" data-goto="forward" type="button">포워드 리더보드 →</button>
-    </div>
-    <div class="grid-desk">
-      <div class="col-main">
-        <article class="card price-card">
-          <div class="card-head" style="margin-bottom:2px">
-            <div class="card-title"><span class="idx">01</span> 현재 금 1g (KRX 금시장 · 케이뱅크 1g 현물 기준)</div>
-            <span class="badge ${price.source === 'krx' ? 'badge-gold' : 'badge-info'}">${esc(price.source_label)}</span>
+    <section class="hero">
+      <div class="hero-main">
+        <div class="hero-eyebrow">KRX 금 현물 1g <span class="hero-eyebrow-sub">(이론 환산)</span></div>
+        <div class="price-big num">${fmtNum(price.gold_krw)}<span class="unit">원</span></div>
+        <div class="price-change ${chgCls}">
+          <span class="arrow">${arrow(price.change_pct || 0)}</span>
+          <span class="num">${price.change_krw === null ? '—' : `${price.change_krw > 0 ? '+' : ''}${fmtNum(price.change_krw)}원`}</span>
+          <span class="num">(${fmtPct(price.change_pct, 2)})</span>
+          <span class="hero-date">전일 대비 · ${esc(price.as_of_date)} 기준</span>
+        </div>
+        <div class="hero-stats">
+          <div class="hero-stat"><span>5일 모멘텀</span><b class="num ${retCls(price.mom5_pct || 0)}">${fmtPct(price.mom5_pct, 2)}</b></div>
+          <div class="hero-stat"><span>20일 모멘텀</span><b class="num ${retCls(price.mom20_pct || 0)}">${fmtPct(price.mom20_pct, 2)}</b></div>
+          <div class="hero-stat"><span>20일 변동성(일)</span><b class="num">${price.vol20_pct === null ? '—' : `${price.vol20_pct.toFixed(2)}%`}</b></div>
+          <div class="hero-stat"><span>정량 스코어</span><b class="num ${retCls(price.quant_score || 0)}">${price.quant_score === null ? '—' : fmtSigned(price.quant_score, 1)}</b></div>
+        </div>
+        <div class="hero-notes">
+          <div class="hero-source">
+            <span id="source-pill">${esc(price.source_label)}</span>
+            <span class="sep">·</span>
+            <span id="forward-pill">포워드 테스트 ${esc(f.day_label || `D+${f.trading_days_completed}`)} · ${esc(f.start_date)} 개시</span>
+            ${price.krx_actual !== null && price.krx_actual !== undefined ? `<span class="sep">·</span><span>KRX 공식 종가 <b class="num">${fmtNum(price.krx_actual)}원</b> (괴리율 <b class="num ${retCls(price.krx_premium_pct || 0)}">${fmtSigned(price.krx_premium_pct, 2)}%</b>)</span>` : ''}
           </div>
-          <div class="price-big num">${fmtNum(price.gold_krw)}<span class="won">원 / 1g</span></div>
-          <div class="price-change ${chgCls}">
-            <span class="arrow">${arrow(price.change_pct || 0)}</span>
-            <span class="num">${price.change_krw === null ? '—' : `${price.change_krw > 0 ? '+' : ''}${fmtNum(price.change_krw)}원`}</span>
-            <span class="num">(${fmtPct(price.change_pct, 2)})</span>
-            <span class="muted small" style="font-weight:500">전일 대비 · 기준일 ${esc(price.as_of_date)}</span>
-          </div>
-          <div class="price-mom">
-            <span class="chip">5일 모멘텀 <b class="num ${retCls(price.mom5_pct || 0)}">${fmtPct(price.mom5_pct, 2)}</b></span>
-            <span class="chip">20일 모멘텀 <b class="num ${retCls(price.mom20_pct || 0)}">${fmtPct(price.mom20_pct, 2)}</b></span>
-            <span class="chip">20일 변동성(일) <b class="num">${price.vol20_pct === null ? '—' : `${price.vol20_pct.toFixed(2)}%`}</b></span>
-            <span class="chip">정량 스코어 <b class="num ${retCls(price.quant_score || 0)}">${price.quant_score === null ? '—' : fmtSigned(price.quant_score, 1)}</b></span>
-          </div>
-          <div class="price-meta">
-            <div class="formula">${esc(price.formula)}</div>
-            <div>${price.usd_oz !== undefined ? `GC=F <b class="num">$${Number(price.usd_oz).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b>/oz × USD/KRW <b class="num">${Number(price.usdkrw).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b> ÷ 31.1034768 → <b class="num">${fmtNum(price.gold_krw)}원</b>` : ''}</div>
-            <div>${esc(price.source_note)}</div>
-            ${price.krx_actual !== null && price.krx_actual !== undefined ? `<div>KRX 공식 종가 <b class="num">${fmtNum(price.krx_actual)}원</b> · 괴리율 <b class="num ${retCls(price.krx_premium_pct || 0)}">${fmtSigned(price.krx_premium_pct, 2)}%</b></div>` : ''}
-          </div>
-        </article>
-        ${signalHTML}
-        <article class="card timeline-card">
-          <div class="card-head"><div class="card-title"><span class="idx">03</span> 오늘의 타임라인 — 08:30 예측 → 09:40 개장 진정 체크 → 15:10 체결(마감 15:30 전) → 15:45 정산</div><span class="badge badge-info">${esc(f.today.date)} (${weekdayKo(f.today.date)})</span></div>
-          <div class="timeline">${timelineHTML({ ...f.today, snapshot_today: f.snapshot_today })}</div>
-          ${scheduleNoteHTML()}
-        </article>
-      </div>
-      <aside class="col-side">
-        <article class="card fee-card">
-          <div class="card-head"><div class="card-title"><span class="idx">FEE</span> 왕복 마찰비용 · 손익분기</div><span class="badge badge-gold">1g · 10원 호가</span></div>
-          <div class="fee-list">${feeRows}</div>
-          <div class="fee-highlight">
-            <div class="big">${esc(fee.break_even_text)}</div>
-            <div class="sub">${esc(fee.break_even_fee_text)}</div>
-          </div>
-          <div class="fee-notes">
-            <div>· ${esc(fee.tax_note)}</div>
-            <div>· ${esc(fee.unit_note)}</div>
-            <div>· 하루 최대 1회 매매 (수동 계좌·자동매매 봇 동일 · 애매하면 관망·매매 없음)</div>
-          </div>
-        </article>
-        <article class="card forward-mini">
-          <div class="card-head"><div class="card-title"><span class="idx">FWD</span> 실전 포워드 테스트</div><span class="badge badge-normal">D+${f.trading_days_completed}</span></div>
-          <div class="row"><span class="muted">개시일</span><span class="num">${esc(f.start_date)} (${weekdayKo(f.start_date)})</span></div>
-          <div class="row"><span class="muted">진행 거래일</span><span class="num">${f.trading_days_completed}거래일차 (D+${f.trading_days_completed})</span></div>
-          <div class="row"><span class="muted">예측 적중률</span><span class="num">${f.prediction_stats.hit_rate_pct === null ? '평가 전' : `${f.prediction_stats.hit_rate_pct}% (${f.prediction_stats.hits}/${f.prediction_stats.evaluated})`}</span></div>
-          <div class="row"><span class="muted">예측 대기/완료</span><span class="num">${f.prediction_stats.pending}건 대기 · ${f.prediction_stats.evaluated}건 평가</span></div>
-          <div class="row"><span class="muted">시작 자산</span><span class="num">4대 봇 각 10,000,000원</span></div>
-          ${f.first_prediction_pending ? `<div class="notice-inline notice-ok">오늘 기준 대기 중 · 첫 장전 신호 <b>2026-12-23(수) 08:30</b> (cron 08:23 KST)</div>` : ''}
-        </article>
-        <article class="card risk-mini">
-          <div class="card-head"><div class="card-title"><span class="idx">RISK</span> 리스크 안전장치 상태</div><span class="badge badge-info">자동매매 봇 3종</span></div>
-          <div class="risk-mini-list">${riskMini || '<div class="tbl-empty">계좌 정보 없음</div>'}</div>
-          <div class="schedule-note">기준 변경·일시정지·재개는 <button class="btn btn-sm" data-goto="forward" type="button">리더보드</button> 의 리스크 패널에서 할 수 있습니다.</div>
-        </article>
-      </aside>
-    </div>
-
-    <h2 class="section-title">핵심 거시 지표 5종</h2>
-    <div class="indicator-grid">${indHTML}</div>
-
-    <h2 class="section-title">최근 사전 예측 → 장마감 실제 결과</h2>
-    <article class="card card-tight">
-      <div class="card-head" style="margin-bottom:8px">
-        <div class="card-title">예측 적중 타임라인</div>
-        <div class="chips">
-          <span class="chip">평가 완료 <b class="num">${f.prediction_stats.evaluated}</b>건</span>
-          <span class="chip">적중 <b class="num up">${f.prediction_stats.hits}</b>건</span>
-          <span class="chip">적중률 <b class="num">${f.prediction_stats.hit_rate_pct === null ? '—' : `${f.prediction_stats.hit_rate_pct}%`}</b></span>
+          <div class="hero-formula">${esc(price.formula)}${price.usd_oz !== undefined ? ` — GC=F $${Number(price.usd_oz).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/oz × USD/KRW ${Number(price.usdkrw).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ÷ 31.1034768` : ''}</div>
+          <div class="hero-formula">${esc(price.source_note)}</div>
         </div>
       </div>
-      ${predictionRowsHTML(f.recent_predictions.length ? f.recent_predictions : [], 4)}
-    </article>
-
-    <h2 class="section-title">최신 금·거시 뉴스</h2>
-    <article class="card card-tight">
-      <div class="card-head" style="margin-bottom:8px">
-        <div class="card-title">뉴스 감성 <b class="num ${retCls(d.news_preview.news_score || 0)}">${d.news_preview.news_score === null ? '—' : fmtSigned(d.news_preview.news_score, 1)}</b> · 수집 ${fmtNum(d.news_preview.count)}건</div>
-        <button class="btn btn-sm" data-goto="news" type="button">뉴스·리서치 전체 보기 →</button>
+      <div class="hero-signal">
+        ${heroSignal}
+        <div id="countdown" class="countdown"></div>
       </div>
-      ${(d.news_preview.items || []).slice(0, 3).map((n) => `<div class="event-row" style="align-items:center">
-          <span class="badge ${n.sentiment_label === '호재' ? 'badge-up' : n.sentiment_label === '악재' ? 'badge-down' : 'badge-info'}">${esc(n.sentiment_label || '중립')} ${n.sentiment_score === null ? '' : fmtSigned(n.sentiment_score, 0)}</span>
-          <a class="event-msg" href="${esc(n.link)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">${esc(n.title)}</a>
-          <span class="event-time">${esc(n.source || '')} · ${esc(fmtDate(n.published_at))}</span>
-        </div>`).join('') || '<div class="tbl-empty">수집된 뉴스가 없습니다.</div>'}
-    </article>
+    </section>
+
+    <div class="summary-bar">
+      <div class="summary-text"><b>${esc(bannerTitle)}</b><span>${esc(bannerDesc)}</span></div>
+      <button class="text-link" data-goto="forward" type="button">포워드 리더보드 →</button>
+    </div>
+
+    <section class="block">
+      <div class="block-head">
+        <h2 class="block-title">핵심 거시 지표</h2>
+        <span class="block-meta">${esc(fmtDateFull(price.as_of_date))} 기준 · Yahoo Finance</span>
+      </div>
+      <div class="indicator-grid">${indHTML}</div>
+    </section>
+
+    <div class="desk-grid">
+      <div class="desk-main">
+        ${signalDetailHTML}
+
+        <section class="block">
+          <div class="block-head">
+            <h2 class="block-title">오늘의 일정</h2>
+            <span class="block-meta">${esc(f.today.date)} (${weekdayKo(f.today.date)}) · 08:30 예측 → 09:40 진정 체크 → 15:10 체결 → 15:45 정산</span>
+          </div>
+          ${timelineHTML({ ...f.today, snapshot_today: f.snapshot_today })}
+          ${scheduleNoteHTML()}
+        </section>
+
+        <section class="block">
+          <div class="block-head">
+            <h2 class="block-title">최근 사전 예측</h2>
+            <span class="block-meta">${predMeta}</span>
+          </div>
+          ${predictionRowsHTML(f.recent_predictions.length ? f.recent_predictions : [], 4)}
+        </section>
+
+        <section class="block">
+          <div class="block-head">
+            <h2 class="block-title">최신 금·거시 뉴스</h2>
+            <span class="block-meta">뉴스 감성 <b class="num ${retCls(d.news_preview.news_score || 0)}">${d.news_preview.news_score === null ? '—' : fmtSigned(d.news_preview.news_score, 1)}</b> · 수집 ${fmtNum(d.news_preview.count)}건</span>
+            <button class="text-link" data-goto="news" type="button">뉴스 전체 보기 →</button>
+          </div>
+          <div class="news-mini">${newsPreview}</div>
+        </section>
+      </div>
+
+      <aside class="desk-side">
+        <div class="side-panel">
+          <section class="side-block">
+            <div class="side-head"><h3 class="side-title">수수료 · 손익분기</h3><span class="side-meta">1g · 10원 호가</span></div>
+            <div class="kv-list">${feeRows}</div>
+            <div class="breakeven">
+              <span class="breakeven-label">손익분기</span>
+              <div class="breakeven-main">${esc(fee.break_even_text)}</div>
+              <div class="breakeven-sub">${esc(fee.break_even_fee_text)}</div>
+            </div>
+            <ul class="fine-list">
+              <li>${esc(fee.tax_note)}</li>
+              <li>${esc(fee.unit_note)}</li>
+              <li>하루 최대 1회 매매 (수동 계좌·자동매매 봇 동일 · 애매하면 관망·매매 없음)</li>
+            </ul>
+          </section>
+
+          <section class="side-block">
+            <div class="side-head"><h3 class="side-title">실전 포워드 테스트</h3><span class="side-meta">D+${f.trading_days_completed}</span></div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="k">개시일</span><span class="v num">${esc(f.start_date)} (${weekdayKo(f.start_date)})</span></div>
+              <div class="kv-row"><span class="k">진행</span><span class="v num">${f.trading_days_completed}거래일차 (D+${f.trading_days_completed})</span></div>
+              <div class="kv-row"><span class="k">예측 적중률</span><span class="v num">${f.prediction_stats.hit_rate_pct === null ? '평가 전' : `${f.prediction_stats.hit_rate_pct}% (${f.prediction_stats.hits}/${f.prediction_stats.evaluated})`}</span></div>
+              <div class="kv-row"><span class="k">예측 대기 / 평가</span><span class="v num">${f.prediction_stats.pending}건 대기 · ${f.prediction_stats.evaluated}건 평가</span></div>
+              <div class="kv-row"><span class="k">시작 자산</span><span class="v num">4대 봇 각 10,000,000원</span></div>
+            </div>
+            ${f.first_prediction_pending ? `<div class="inline-note">오늘 기준 대기 중 · 첫 장전 신호 <b>2026-12-23(수) 08:30</b> (cron 08:23 KST)</div>` : ''}
+            <button class="text-link side-link" data-goto="forward" type="button">포워드 리더보드 →</button>
+          </section>
+
+          <section class="side-block">
+            <div class="side-head"><h3 class="side-title">자동매매 안전장치</h3><span class="side-meta">자동매매 봇 3종</span></div>
+            <div class="risk-mini-list">${riskMini || '<div class="tbl-empty">계좌 정보 없음</div>'}</div>
+            <div class="fineprint">기준 변경·일시정지·재개는 <button class="text-link" data-goto="forward" type="button">포워드 리더보드</button>의 리스크 패널에서 할 수 있습니다.</div>
+          </section>
+        </div>
+      </aside>
+    </div>
   </section>`;
   return html;
 }
+
 
 // ---------------------------------------------------------------------------
 // 포워드 리더보드 탭
@@ -580,7 +623,10 @@ function renderDesk(d) {
 function forwardBotCardHTML(a, rank) {
   const managed = a.risk_managed;
   const rc = retCls(a.cum_return_pct);
-  const statusBadge = managed ? `<span class="badge ${STATUS_BADGE[a.paused ? 'PAUSED' : a.cooldown_days_left > 0 ? 'COOLDOWN' : a.defensive ? 'DEFENSIVE' : 'NORMAL']}">${a.paused ? '자동매매 정지' : a.cooldown_days_left > 0 ? `쿨다운 ${a.cooldown_days_left}일` : a.defensive ? '방어 모드' : '정상 가동'}</span>` : '<span class="badge badge-info">기준선 · 리스크 규칙 제외</span>';
+  const stKey = a.paused ? 'PAUSED' : a.cooldown_days_left > 0 ? 'COOLDOWN' : a.defensive ? 'DEFENSIVE' : 'NORMAL';
+  const statusBadge = managed
+    ? statusHTML(STATUS_BADGE[stKey], a.paused ? '자동매매 정지' : a.cooldown_days_left > 0 ? `쿨다운 ${a.cooldown_days_left}일` : a.defensive ? '방어 모드' : '정상 가동')
+    : statusHTML('st-muted', '기준선 · 리스크 제외');
   let statusDetail = '';
   if (managed) {
     if (a.paused) statusDetail = a.pause_reason || '자동매매 정지';
@@ -589,15 +635,15 @@ function forwardBotCardHTML(a, rank) {
     else if (a.fee_brake) statusDetail = '보수 모드 · 확신도 임계 상향';
     else statusDetail = '모든 안전장치 여유 있음';
   }
-  return `<article class="bot-card ${rank === 0 ? 'rank-1' : ''}">
+  return `<article class="bot-card ${rank === 0 ? 'is-top' : ''}">
     <div class="bot-head">
-      <span class="badge ${a.badge === '핵심 추천' ? 'badge-gold' : a.badge === '기준선' ? 'badge-info' : 'badge-info'}">${esc(a.badge)}</span>
+      <span class="bot-tag ${a.badge === '핵심 추천' ? 'is-gold' : ''}">${esc(a.badge)}</span>
       ${statusBadge}
     </div>
     <div class="bot-name">${esc(a.name)}</div>
     <div class="bot-tagline">${esc(a.tagline)}</div>
     <div class="bot-equity num">${fmtNum(a.equity)}<span class="won">원</span></div>
-    <div class="bot-ret"><span class="${rc}">${arrow(a.cum_return_pct)} ${fmtPct(a.cum_return_pct, 2)}</span><span class="pnl">${fmtSigned(a.net_profit_krw)}원</span></div>
+    <div class="bot-ret"><span class="num ${rc}">${arrow(a.cum_return_pct)} ${fmtPct(a.cum_return_pct, 2)}</span><span class="pnl num">${fmtSigned(a.net_profit_krw)}원</span></div>
     <div class="bot-stats">
       <span class="k">보유</span><span class="v">${fmtNum(a.grams)}g${a.grams > 0 ? ` · 평단 ${fmtNum(a.avg_cost)}` : ''}</span>
       <span class="k">거래 횟수</span><span class="v">${a.trade_count}건</span>
@@ -606,7 +652,7 @@ function forwardBotCardHTML(a, rank) {
       <span class="k">최대낙폭 MDD</span><span class="v">-${Number(a.mdd_pct || 0).toFixed(2)}%</span>
       <span class="k">기준선 대비 Alpha</span><span class="v ${retCls(a.alpha_pct || 0)}">${fmtSigned(a.alpha_pct, 2)}%p</span>
     </div>
-    ${managed ? `<div class="bot-status-line">${a.paused ? '' : `<span class="badge ${a.fee_brake ? 'badge-gold' : 'badge-info'}">${a.fee_brake ? '보수 모드 · 수수료 브레이크' : '수수료 브레이크 미발동'}</span>`}<span>${esc(statusDetail)}</span></div>` : `<div class="bot-status-line"><span>가만히 뒀을 때의 기준 — 첫 정산 후 매수·보유만 합니다.</span></div>`}
+    ${managed ? `<div class="bot-status-line">${a.paused ? '' : `<span class="${a.fee_brake ? 'gold-txt' : 'muted'}">${a.fee_brake ? '보수 모드 · 수수료 브레이크' : '수수료 브레이크 미발동'}</span><span class="muted">·</span>`}<span>${esc(statusDetail)}</span></div>` : `<div class="bot-status-line"><span class="muted">가만히 뒀을 때의 기준 — 첫 정산 후 매수·보유만 합니다.</span></div>`}
     ${a.paused ? `<div class="bot-pause"><span class="msg">${esc(a.pause_code === 'MANUAL' ? '사용자 수동 일시정지' : '서킷브레이커 발동')} · ${esc(fmtDateTime(a.paused_at))}</span><span>${esc(a.pause_reason || '')}</span><button class="btn btn-sm btn-primary" data-risk-resume="${esc(a.strategy_id)}" type="button">재개하기</button></div>` : ''}
   </article>`;
 }
@@ -624,12 +670,12 @@ function riskPanelHTML(risk) {
   const states = risk.states || [];
   const rows = states.map((s) => {
     const st = s.status;
-    const badge = `<span class="badge ${STATUS_BADGE[st] || 'badge-info'}">${esc(s.statusLabel)}${st === 'COOLDOWN' ? ` ${s.cooldown_days_left}일` : ''}</span>`;
+    const stHtml = statusHTML(STATUS_BADGE[st] || 'st-muted', `${s.statusLabel}${st === 'COOLDOWN' ? ` ${s.cooldown_days_left}일` : ''}`);
     const feePct = Math.min(100, s.fee_brake_ratio_pct || 0);
     const feeCls = s.fee_brake ? 'danger' : feePct > 70 ? 'warn' : '';
     return `<tr>
-      <td><b>${esc(s.name)}</b>${s.fee_brake ? ' <span class="badge badge-gold">보수 모드</span>' : ''}<div class="xsmall faint">${esc(s.statusDetail || '')}</div></td>
-      <td>${badge}</td>
+      <td><b>${esc(s.name)}</b>${s.fee_brake ? ' <span class="gold-txt xsmall">· 보수 모드</span>' : ''}<div class="xsmall faint">${esc(s.statusDetail || '')}</div></td>
+      <td>${stHtml}</td>
       <td class="r num ${retCls(s.cum_return_pct)}">${fmtPct(s.cum_return_pct, 2)}<div class="xsmall faint">${fmtNum(s.equity)}원</div></td>
       <td>${headroomHTML('총 손실 정지선', s.to_circuit_loss_pp, r.circuit_loss_pct)}</td>
       <td>${headroomHTML('고점 대비 MDD', s.to_circuit_mdd_pp, r.circuit_mdd_pct)}</td>
@@ -649,23 +695,24 @@ function riskPanelHTML(risk) {
 
   const events = (risk.events || []).slice(0, 8).map((e) => `<div class="event-row">
       <span class="event-time">${esc(fmtDateTime(e.event_at))}</span>
-      <span class="badge ${(e.code || '').includes('PAUSE') ? 'badge-paused' : (e.code || '').includes('COOLDOWN') ? 'badge-cooldown' : (e.code || '').includes('FEE') ? 'badge-gold' : 'badge-info'}">${esc(e.code || e.event_type || 'EVENT')}</span>
+      <span class="event-code">${esc(e.code || e.event_type || 'EVENT')}</span>
       <span class="event-msg">${esc((e.strategy_id === 'ALL' ? '[전체] ' : '') + (e.message || ''))}</span>
     </div>`).join('') || '<div class="tbl-empty">아직 발동 이력이 없습니다. 안전장치가 작동하면 여기에 기록됩니다.</div>';
 
-  return `<article class="card" id="risk-panel">
-    <div class="card-head">
-      <div class="card-title"><span class="idx">RISK</span> 리스크 안전장치 (자동매매 봇 3종 · 기준선 buy_hold 제외)</div>
-      <div class="btn-row">
+  return `<section class="block" id="risk-panel">
+    <div class="block-head">
+      <h2 class="block-title">리스크 안전장치</h2>
+      <span class="block-meta">자동매매 봇 3종 · 기준선 buy_hold 제외</span>
+      <div class="btn-row" style="margin-left:auto">
         <button class="btn btn-sm btn-danger-ghost" data-risk-pause="all" type="button">전체 일시정지</button>
         <button class="btn btn-sm" data-risk-resume="all" type="button">전체 재개</button>
       </div>
     </div>
-    <div class="risk-rules">
-      <div class="rule-box"><div class="t"><span class="n">01</span> 연속 손절 쿨다운</div><div class="d">손실 실현(매도) <b>${r.max_consecutive_stops}회 연속</b> 시 <b>${r.cooldown_days}거래일</b> 신규 매수 금지</div><div class="val">${r.max_consecutive_stops}연속 → ${r.cooldown_days}거래일 정지</div></div>
-      <div class="rule-box"><div class="t"><span class="n">02</span> 방어 모드 (Caution)</div><div class="d">기준 자산 대비 누적 <b>-${r.defensive_loss_pct}%</b> 도달 시 1회 매수 비중 <b>${r.defensive_size_cut_pct}% 축소</b></div><div class="val">-${r.defensive_loss_pct}% → 매수 비중 ${100 - r.defensive_size_cut_pct}%</div></div>
-      <div class="rule-box"><div class="t"><span class="n">03</span> 서킷브레이커 (킬 스위치)</div><div class="d">총 손실 <b>-${r.circuit_loss_pct}%</b> 또는 고점 대비 낙폭(MDD) <b>-${r.circuit_mdd_pct}%</b> 도달 시 즉시 <b>PAUSED</b><br>${r.liquidate_on_pause ? '<b>정지 시 전량 현금화</b> 옵션 ON' : '기본: 신규 매매 중단 + 보유 유지, 사용자 확인 대기'}</div><div class="val">-${r.circuit_loss_pct}% / MDD -${r.circuit_mdd_pct}% → 정지</div></div>
-      <div class="rule-box"><div class="t"><span class="n">04</span> 수수료 과매매 브레이크</div><div class="d">최근 <b>${r.fee_window_days}거래일</b> 누적 수수료가 시드의 <b>${r.fee_brake_pct}%</b> 초과 시 보수 모드 — 확신도 임계 <b>+${r.fee_brake_score_boost}점</b></div><div class="val">${fmtNum(10000000 * r.fee_brake_pct / 100)}원 초과 → 임계 +${r.fee_brake_score_boost}점</div></div>
+    <div class="rules-grid">
+      <div class="rule"><div class="rule-title">연속 손절 쿨다운</div><div class="rule-desc">손실 실현(매도) <b>${r.max_consecutive_stops}회 연속</b> 시 <b>${r.cooldown_days}거래일</b> 신규 매수 금지</div><div class="rule-val">${r.max_consecutive_stops}연속 → ${r.cooldown_days}거래일 정지</div></div>
+      <div class="rule"><div class="rule-title">방어 모드 (Caution)</div><div class="rule-desc">기준 자산 대비 누적 <b>-${r.defensive_loss_pct}%</b> 도달 시 1회 매수 비중 <b>${r.defensive_size_cut_pct}% 축소</b></div><div class="rule-val">-${r.defensive_loss_pct}% → 매수 비중 ${100 - r.defensive_size_cut_pct}%</div></div>
+      <div class="rule"><div class="rule-title">서킷브레이커 (킬 스위치)</div><div class="rule-desc">총 손실 <b>-${r.circuit_loss_pct}%</b> 또는 고점 대비 낙폭(MDD) <b>-${r.circuit_mdd_pct}%</b> 도달 시 즉시 <b>PAUSED</b><br>${r.liquidate_on_pause ? '<b>정지 시 전량 현금화</b> 옵션 ON' : '기본: 신규 매매 중단 + 보유 유지, 사용자 확인 대기'}</div><div class="rule-val">-${r.circuit_loss_pct}% / MDD -${r.circuit_mdd_pct}% → 정지</div></div>
+      <div class="rule"><div class="rule-title">수수료 과매매 브레이크</div><div class="rule-desc">최근 <b>${r.fee_window_days}거래일</b> 누적 수수료가 시드의 <b>${r.fee_brake_pct}%</b> 초과 시 보수 모드 — 확신도 임계 <b>+${r.fee_brake_score_boost}점</b></div><div class="rule-val">${fmtNum(10000000 * r.fee_brake_pct / 100)}원 초과 → 임계 +${r.fee_brake_score_boost}점</div></div>
     </div>
     <div class="table-wrap"><table class="tbl">
       <thead><tr><th>봇</th><th>상태</th><th class="r">누적 손익</th><th>총 손실 정지선 여유</th><th>MDD 정지선 여유</th><th>방어 모드 여유</th><th>수수료 브레이크</th><th>제어</th></tr></thead>
@@ -698,9 +745,9 @@ function riskPanelHTML(risk) {
         <div class="schedule-note">슬리피지 모델: 매수 체결가 = 기준가 + max(기준가×%, 최소원) → 10원 단위 올림 · 매도 체결가 = 기준가 − max(...) → 10원 단위 내림. 설정은 다음 체결(포워드 봇·수동 모의투자)부터 적용됩니다.</div>
       </div>
     </details>
-    <div class="section-head" style="margin-top:12px"><div class="card-title" style="font-size:12px">최근 리스크 발동 이력</div></div>
+    <div class="block-head" style="margin-top:20px;margin-bottom:2px"><h3 class="split-title" style="margin:0">최근 리스크 발동 이력</h3></div>
     <div class="event-list">${events}</div>
-  </article>`;
+  </section>`;
 }
 
 function renderForward(d) {
@@ -719,11 +766,10 @@ function renderForward(d) {
   const hasChartData = dates.length >= 1;
   const chartHTML = hasChartData
     ? `<div class="chart-wrap">${multiLineChart(dates, equitySeries, { height: 300, includeBaseline: 10000000, ariaLabel: '포워드 테스트 4대 봇 자산 곡선' })}</div>
-       <div class="legend">${equitySeries.map((s) => `<span class="legend-item"><i class="legend-swatch" style="background:${s.color}"></i>${esc(s.name)} <span class="v">${latestEquity[s.key] === null ? '—' : `${fmtNum(latestEquity[s.key])}원`}</span></span>`).join('')}</div>
+       <div class="legend">${equitySeries.map((s) => `<span class="legend-item"><i class="legend-swatch" style="background:${s.color}"></i>${esc(s.name)} <span class="v num">${latestEquity[s.key] === null ? '—' : `${fmtNum(latestEquity[s.key])}원`}</span></span>`).join('')}</div>
        ${dates.length < 2 ? '<div class="schedule-note">아직 정산 포인트가 1개(D+0 개시 기준선)입니다. 첫 정산(2026-12-23 15:45)부터 자산 곡선이 쌓입니다.</div>' : ''}`
     : '<div class="tbl-empty">포워드 자산 곡선은 첫 정산부터 쌓입니다.</div>';
 
-  // 체결 로그 필터
   const fTrade = d.trades.filter((t) => (state.fwdFilter.strategy === 'all' || t.strategy_id === state.fwdFilter.strategy) && (state.fwdFilter.side === 'all' || t.side === state.fwdFilter.side));
   const resultsById = {};
   d.accounts.forEach((a) => {
@@ -734,68 +780,68 @@ function renderForward(d) {
   const todayObj = { prediction: today.prediction, open_check: today.open_check, trades_today: today.trades_today_total, snapshot_today: today.snapshot_today, phases: today.phases };
 
   const html = `<section class="page">
-    <div class="section-head">
+    <header class="page-head">
       <div>
-        <h1 style="font-size:22px;letter-spacing:-0.02em">포워드 리더보드 <span class="badge badge-forest badge-normal" style="vertical-align:3px">실전 포워드 테스트</span></h1>
-        <p class="section-desc" style="margin-top:4px">${esc(p.start_date)} 개시 · 오늘부터 앞으로 매일 쌓이는 실전 Paper Trading 기록입니다. (과거 백테스트는 <b>백테스트(과거 참고)</b> 탭에 따로 있습니다.)</p>
+        <div class="page-eyebrow">실전 포워드 테스트</div>
+        <h1>포워드 리더보드</h1>
+        <p class="page-desc">${esc(p.start_date)} 개시 · 오늘부터 앞으로 매일 쌓이는 실전 Paper Trading 기록입니다. (과거 백테스트는 <b>백테스트</b> 탭에 따로 있습니다.)</p>
       </div>
-      <div class="chips">
-        <span class="chip">진행 <b class="num">${esc(p.day_label)}</b> · ${p.trading_days_completed}거래일차</span>
-        <span class="chip">현재 기준가 <b class="num">${fmtNum(p.price)}원</b></span>
-        <span class="chip">4대 봇 동일 시드 <b class="num">10,000,000원</b></span>
+      <div class="page-facts">
+        <div class="page-fact"><span>진행</span><b class="num">${esc(p.day_label)} · ${p.trading_days_completed}거래일차</b></div>
+        <div class="page-fact"><span>현재 기준가</span><b class="num">${fmtNum(p.price)}원</b></div>
+        <div class="page-fact"><span>4대 봇 동일 시드</span><b class="num">10,000,000원</b></div>
       </div>
-    </div>
+    </header>
 
-    <div class="banner banner-forest">
-      <div class="b-main">
-        <div class="b-title">${p.status === 'waiting'
+    <div class="summary-bar">
+      <div class="summary-text">
+        <b>${p.status === 'waiting'
           ? `D+0 · 오늘 기준 대기 중 — 첫 장전 신호는 2026-12-23(수) 08:30 (cron 08:23 KST)`
-          : `D+${p.trading_days_completed} 진행 중 · 예측 적중률 ${predStats.hit_rate_pct === null ? '평가 전' : `${predStats.hit_rate_pct}%`} (${predStats.hits}/${predStats.evaluated}건)`}</div>
-        <div class="b-desc">08:30 장전 예측 저장 → 09:40 개장 40분 진정 체크(급변 시 추격매수 보류) → 15:10 마감 20분 전 최종 판단·체결(마감 15:30 전 · 하루 최대 1회 · 애매하면 관망·매매 없음 · 슬리피지 반영) → 15:45 장마감 종가 정산. 4대 봇 모두 10,000,000원 · 0g · 0건에서 출발했습니다.</div>
+          : `D+${p.trading_days_completed} 진행 중 · 예측 적중률 ${predStats.hit_rate_pct === null ? '평가 전' : `${predStats.hit_rate_pct}%`} (${predStats.hits}/${predStats.evaluated}건)`}</b>
+        <span>08:30 장전 예측 저장 → 09:40 개장 40분 진정 체크(급변 시 추격매수 보류) → 15:10 마감 20분 전 최종 판단·체결(마감 15:30 전 · 하루 최대 1회 · 애매하면 관망·매매 없음 · 슬리피지 반영) → 15:45 장마감 종가 정산. 4대 봇 모두 10,000,000원 · 0g · 0건에서 출발했습니다.</span>
       </div>
     </div>
 
-    <div class="timeline">${timelineHTML(todayObj)}</div>
-    ${scheduleNoteHTML()}
+    <section class="block">
+      <div class="block-head"><h2 class="block-title">오늘의 일정</h2><span class="block-meta">${esc(today.date)} (${weekdayKo(today.date)})</span></div>
+      ${timelineHTML(todayObj)}
+      ${scheduleNoteHTML()}
+      <div id="countdown" class="countdown"></div>
+    </section>
 
-    <h2 class="section-title">4대 봇 현재 성과 <span class="faint small" style="font-weight:500">수익률 순</span></h2>
-    <div class="bot-grid">${accounts.map((a, i) => forwardBotCardHTML(a, i)).join('')}</div>
+    <section class="block">
+      <div class="block-head"><h2 class="block-title">4대 봇 현재 성과</h2><span class="block-meta">수익률 순 · 동일 시드 10,000,000원</span></div>
+      <div class="bot-grid">${accounts.map((a, i) => forwardBotCardHTML(a, i)).join('')}</div>
+    </section>
 
-    <h2 class="section-title">자산 곡선 · 누적 수수료 비교</h2>
-    <div class="grid-desk cols-chart">
-      <article class="card chart-card">
-        <div class="card-head"><div class="card-title">4대 봇 일별 자산 곡선 (Equity Curve)</div><span class="badge badge-info">기준선 10,000,000원</span></div>
-        ${chartHTML}
-      </article>
-      <article class="card">
-        <div class="card-head"><div class="card-title">누적 지불 수수료 비교</div><span class="badge badge-gold">매수·매도 각 0.22%</span></div>
-        ${feeBarsHTML(resultsById)}
-        <div class="schedule-note">슬리피지는 체결가에 반영되어 거래금액과 수수료에 간접 영향을 줍니다. 수수료는 각 체결 금액의 0.22%입니다.</div>
-      </article>
-    </div>
-
-    <h2 class="section-title">오늘의 사전 예측 → 장마감 실제 결과 (적중률 추적)</h2>
-    <article class="card card-tight">
-      <div class="card-head" style="margin-bottom:8px">
-        <div class="card-title">예측 타임라인 <span class="xsmall faint" style="font-weight:500">받은 신호를 미리 저장한 뒤 15:45 종가로 정산</span></div>
-        <div class="chips">
-          <span class="chip">총 예측 <b class="num">${predStats.total}</b>건</span>
-          <span class="chip">평가 완료 <b class="num">${predStats.evaluated}</b>건</span>
-          <span class="chip">적중 <b class="num up">${predStats.hits}</b>건</span>
-          <span class="chip">적중률 <b class="num">${predStats.hit_rate_pct === null ? '—' : `${predStats.hit_rate_pct}%`}</b></span>
-          <span class="chip">평가 대기 <b class="num">${predStats.pending}</b>건</span>
+    <section class="block">
+      <div class="block-head"><h2 class="block-title">자산 곡선 · 누적 수수료</h2></div>
+      <div class="split">
+        <div class="split-col">
+          <div class="split-title">4대 봇 일별 자산 곡선 <span class="faint">기준선 10,000,000원</span></div>
+          ${chartHTML}
+        </div>
+        <div class="split-col">
+          <div class="split-title">누적 지불 수수료 비교 <span class="faint">매수·매도 각 0.22%</span></div>
+          ${feeBarsHTML(resultsById)}
+          <div class="schedule-note">슬리피지는 체결가에 반영되어 거래금액과 수수료에 간접 영향을 줍니다. 수수료는 각 체결 금액의 0.22%입니다.</div>
         </div>
       </div>
-      ${predictionRowsHTML(d.predictions, 10)}
-    </article>
+    </section>
 
-    <h2 class="section-title">리스크 안전장치 · 자동매매 중단 기준</h2>
+    <section class="block">
+      <div class="block-head">
+        <h2 class="block-title">사전 예측 적중 타임라인</h2>
+        <span class="block-meta">총 ${predStats.total}건 · 평가 완료 ${predStats.evaluated}건 · 적중 ${predStats.hits}건 · 적중률 ${predStats.hit_rate_pct === null ? '—' : `${predStats.hit_rate_pct}%`} · 평가 대기 ${predStats.pending}건 · 받은 신호를 미리 저장한 뒤 15:45 종가로 정산</span>
+      </div>
+      ${predictionRowsHTML(d.predictions, 10)}
+    </section>
+
     ${riskPanelHTML(d.risk)}
 
-    <h2 class="section-title">포워드 체결 이력</h2>
-    <article class="card card-tight">
-      <div class="card-head" style="margin-bottom:8px">
-        <div class="card-title">전체 체결 로그 <span class="faint small">(${d.trades.length}건)</span></div>
+    <section class="block">
+      <div class="block-head"><h2 class="block-title">포워드 체결 이력</h2><span class="block-meta">전체 ${d.trades.length}건</span></div>
+      <div class="filter-bar">
         <div class="filters">
           <select id="fwd-filter-strategy" aria-label="봇 필터">
             <option value="all">전체 봇</option>
@@ -809,8 +855,8 @@ function renderForward(d) {
         </div>
       </div>
       ${tradeTableHTML(fTrade, { empty: '아직 체결 이력이 없습니다(0건). 첫 체결은 2026-12-23(수) 15:10 장중 체결(마감 15:30 전) 후 기록됩니다 — 하루 최대 1회, 애매하면 관망·매매 없음.' })}
-      ${d.trades.some((t) => t.timing === 'delayed') ? '<div class="schedule-note">일부 체결에 <b>지연 체결(장외)</b> 배지가 붙어 있습니다 — GitHub Actions cron 이 지연돼 장마감(15:30) 이후에 실행된 경우로, 실제 실행 시각과 장외 체결임을 투명하게 표시합니다.</div>' : ''}
-    </article>
+      ${d.trades.some((t) => t.timing === 'delayed') ? '<div class="schedule-note">일부 체결에 <b>지연 체결(장외)</b> 표시가 붙어 있습니다 — GitHub Actions cron 이 지연돼 장마감(15:30) 이후에 실행된 경우로, 실제 실행 시각과 장외 체결임을 투명하게 표시합니다.</div>' : ''}
+    </section>
   </section>`;
   return html;
 }
@@ -955,7 +1001,6 @@ function renderPortfolio(data) {
   const todayTraded = a.today_traded;
   const side = state.pf.side;
   const maxG = Math.max(0, E.maxBuyGrams(a.cash_krw, E.slippageAdjust(data.price.ref, 'buy', data.settings.slippage_enabled, data.settings.slippage_pct, data.settings.slippage_min_krw).fill));
-  const peek = $('.notice-inline');
 
   let blockMsg = null;
   if (todayTraded) blockMsg = { cls: 'notice-up', text: `오늘은 이미 1회 매매했습니다. 하루 최대 1회 제한으로 같은 날짜 2회째는 차단됩니다. 내일 다시 가능하며, 시뮬레이션용으로 '오늘 매매 한도 리셋'을 누를 수 있습니다.` };
@@ -968,7 +1013,7 @@ function renderPortfolio(data) {
   const trades = data.trades || [];
   const tradeRows = trades.map((t) => `<tr>
       <td class="num">${esc(fmtDateFull(t.trade_date))} ${esc(fmtTimeHM(t.executed_at))}</td>
-      <td class="c"><span class="badge ${t.side === 'buy' ? 'badge-up' : 'badge-down'}">${t.side === 'buy' ? '매수' : '매도'}</span></td>
+      <td class="c"><span class="side-txt ${t.side === 'buy' ? 'up' : 'down'}">${t.side === 'buy' ? '매수' : '매도'}</span></td>
       <td class="r num">${fmtNum(t.grams)}g</td>
       <td class="r num">${fmtNum(t.ref_price)}</td>
       <td class="r num">${t.slippage_krw ? `+${fmtNum(t.slippage_krw)}` : '0'}</td>
@@ -981,34 +1026,35 @@ function renderPortfolio(data) {
     </tr>`).join('');
 
   const html = `<section class="page">
-    <div class="section-head">
+    <header class="page-head">
       <div>
-        <h1 style="font-size:22px;letter-spacing:-0.02em">내 수동 모의투자 계좌 <span class="badge badge-gold" style="vertical-align:3px">가상 모의투자 · 실제 주문 아님</span></h1>
-        <p class="section-desc" style="margin-top:4px">KRX 금 1g 현물 · 정수 g · 10원 호가 · 수수료 0.22% · 슬리피지 반영 · <b>하루 최대 1회</b> · 평일 09:00~15:30 KST 장 운영</p>
+        <div class="page-eyebrow">가상 모의투자 · 실제 주문 아님</div>
+        <h1>내 수동 모의투자 계좌</h1>
+        <p class="page-desc">KRX 금 1g 현물 · 정수 g · 10원 호가 · 수수료 0.22% · 슬리피지 반영 · <b>하루 최대 1회</b> · 평일 09:00~15:30 KST 장 운영</p>
       </div>
       <div class="btn-row">
         <label class="toggle" title="장외에도 현재 기준가로 즉시 체결"><input type="checkbox" id="pf-free-fill" ${freeFill ? 'checked' : ''}> 시뮬레이션 자유 체결</label>
-        <span class="pill ${ms.open ? 'pill-open' : 'pill-closed'}">${ms.open ? '장중' : '장외'} · ${esc(ms.label)}</span>
+        ${statusHTML(ms.open ? 'st-normal' : 'st-muted', `${ms.open ? '장중' : '장외'} · ${ms.label}`)}
       </div>
-    </div>
+    </header>
 
     <div class="summary-grid">
-      <div class="stat-card"><div class="k">총자산 (평가금액 + 현금)</div><div class="v">${fmtNum(a.equity)}<span class="unit"> 원</span></div><div class="s ${rc}">수익률 ${fmtPct(a.return_pct, 2)} · ${fmtSigned(a.total_pnl)}원</div></div>
-      <div class="stat-card"><div class="k">평가손익 (수수료 반영)</div><div class="v ${retCls(a.unrealized_pnl)}">${fmtSigned(a.unrealized_pnl)}<span class="unit"> 원</span></div><div class="s">${a.grams > 0 ? `${fmtPct(a.unrealized_pnl_pct, 2)} · 평균단가 ${fmtNum(a.avg_cost)}원` : '보유 없음'}</div></div>
-      <div class="stat-card"><div class="k">현금 · 보유 금</div><div class="v">${fmtNum(a.cash_krw)}<span class="unit"> 원</span></div><div class="s">보유 ${fmtNum(a.grams)}g · 평가금액 ${fmtNum(a.market_value)}원</div></div>
-      <div class="stat-card"><div class="k">실현손익 · 누적 수수료</div><div class="v ${retCls(a.realized_pnl_krw)}">${fmtSigned(a.realized_pnl_krw)}<span class="unit"> 원</span></div><div class="s">누적 수수료 ${fmtNum(a.total_fees_krw)}원 · 거래 ${a.trade_count}건</div></div>
+      <div class="stat-card"><div class="k">총자산 (평가금액 + 현금)</div><div class="v">${fmtNum(a.equity)}<span class="unit">원</span></div><div class="s ${rc}">수익률 ${fmtPct(a.return_pct, 2)} · ${fmtSigned(a.total_pnl)}원</div></div>
+      <div class="stat-card"><div class="k">평가손익 (수수료 반영)</div><div class="v ${retCls(a.unrealized_pnl)}">${fmtSigned(a.unrealized_pnl)}<span class="unit">원</span></div><div class="s">${a.grams > 0 ? `${fmtPct(a.unrealized_pnl_pct, 2)} · 평균단가 ${fmtNum(a.avg_cost)}원` : '보유 없음'}</div></div>
+      <div class="stat-card"><div class="k">현금 · 보유 금</div><div class="v">${fmtNum(a.cash_krw)}<span class="unit">원</span></div><div class="s">보유 ${fmtNum(a.grams)}g · 평가금액 ${fmtNum(a.market_value)}원</div></div>
+      <div class="stat-card"><div class="k">실현손익 · 누적 수수료</div><div class="v ${retCls(a.realized_pnl_krw)}">${fmtSigned(a.realized_pnl_krw)}<span class="unit">원</span></div><div class="s">누적 수수료 ${fmtNum(a.total_fees_krw)}원 · 거래 ${a.trade_count}건</div></div>
     </div>
 
-    ${todayTraded ? `<div class="banner banner-gold"><div class="b-main"><div class="b-title">오늘 1회 매매 완료 (${esc(a.last_trade_date)}) — 하루 최대 1회 제한</div><div class="b-desc">같은 날짜 2회째 주문은 차단됩니다. 내일 장 다시 주문하거나, 시뮬레이션으로 한도를 리셋해 계속 체험할 수 있습니다.</div></div><button class="btn btn-sm" id="pf-reset-daily" type="button">오늘 매매 한도 리셋 (시뮬레이션)</button></div>` : ''}
+    ${todayTraded ? `<div class="summary-bar"><div class="summary-text"><b>오늘 1회 매매 완료 (${esc(a.last_trade_date)}) — 하루 최대 1회 제한</b><span>같은 날짜 2회째 주문은 차단됩니다. 내일 장 다시 주문하거나, 시뮬레이션으로 한도를 리셋해 계속 체험할 수 있습니다.</span></div><button class="btn btn-sm" id="pf-reset-daily" type="button">오늘 매매 한도 리셋 (시뮬레이션)</button></div>` : ''}
 
     <div class="order-grid">
-      <article class="card">
+      <div class="order-col">
         <div class="price-strip">
-          <div><div class="k muted small">주문 기준가 · 이론 환산가 (10원 호가 반올림 · ${esc(fmtDateFull(data.price.as_of_date))} 기준)</div><div class="big num">${fmtNum(data.price.ref)}<span class="unit" style="font-size:13px;color:var(--muted)"> 원/g</span></div></div>
-          <span class="badge badge-info" style="margin-left:auto">${esc(data.price.source_label)}</span>
+          <div><div class="k">주문 기준가 · 이론 환산가 (10원 호가 반올림 · ${esc(fmtDateFull(data.price.as_of_date))} 기준)</div><div class="big num">${fmtNum(data.price.ref)}<span class="unit"> 원/g</span></div></div>
+          <span class="muted small">${esc(data.price.source_label)}</span>
         </div>
-        <div class="card-head" style="margin-bottom:10px"><div class="card-title">주문 티켓</div>
-          <div class="seg" role="group" aria-label="매수 매도 선택">
+        <div class="block-head" style="margin-bottom:12px"><h2 class="block-title">주문 티켓</h2>
+          <div class="seg" role="group" aria-label="매수 매도 선택" style="margin-left:auto">
             <button type="button" class="buy" data-pf-side="buy" aria-pressed="${side === 'buy'}">매수</button>
             <button type="button" class="sell" data-pf-side="sell" aria-pressed="${side === 'sell'}">매도</button>
           </div>
@@ -1027,16 +1073,16 @@ function renderPortfolio(data) {
         </div>
         <div class="preview" id="pf-preview">${previewHTML(pv, data)}</div>
         <div id="pf-block">${blockMsg ? `<div class="notice-inline ${blockMsg.cls}">${esc(blockMsg.text)}</div>` : ''}</div>
-        <div class="btn-row" style="margin-top:12px">
+        <div class="btn-row" style="margin-top:14px">
           <button class="btn ${side === 'buy' ? 'btn-buy' : 'btn-sell'} btn-block" id="pf-submit" type="button" ${submitDisabled ? 'disabled' : ''}>${side === 'buy' ? '매수 주문' : '매도 주문'} · ${fmtNum(pv.total)}원</button>
           ${side === 'sell' && a.grams > 0 ? `<button class="btn" id="pf-sell-all" type="button" ${todayTraded || !canTradeMarket ? 'disabled' : ''}>전량 매도 (${fmtNum(a.grams)}g)</button>` : ''}
         </div>
         <div class="schedule-note">${freeFill ? '시뮬레이션 자유 체결 모드 ON — 장외에도 현재 기준가에 슬리피지를 반영해 즉시 체결됩니다.' : '자유 체결 OFF — 평일 09:00~15:30 KST 장중에만 체결됩니다. 장외에는 토글로 자유 체결을 켜세요.'} · 주문 시점 기준가에 슬리피지(매수 불리 올림 / 매도 불리 내림)·수수료 0.22%가 반영됩니다.</div>
-      </article>
+      </div>
 
-      <article class="card">
-        <div class="card-head"><div class="card-title">계좌 설정 · 초기화</div></div>
-        <div class="field" style="margin-bottom:10px">
+      <div class="order-col">
+        <div class="block-head"><h2 class="block-title">계좌 설정 · 초기화</h2></div>
+        <div class="field" style="margin-bottom:12px">
           <label for="pf-seed">초기 시드 (원)</label>
           <div class="btn-row"><input class="input num" id="pf-seed" type="number" min="1000000" max="1000000000" step="100000" value="${a.seed_krw}" style="flex:1;min-width:150px"><button class="btn btn-sm" id="pf-seed-apply" type="button">시드 적용</button></div>
           <span class="hint">1,000,000원 ~ 1,000,000,000원 · 시드 변경 시 계좌가 초기화됩니다.</span>
@@ -1046,20 +1092,20 @@ function renderPortfolio(data) {
           ${todayTraded ? '<button class="btn btn-sm" id="pf-reset-daily2" type="button">오늘 매매 한도 리셋</button>' : ''}
         </div>
         <div class="schedule-note">보유 평균단가 ${a.grams > 0 ? fmtNum(a.avg_cost) + '원' : '—'}${a.break_even_price ? ` · 본전 도달가 ${fmtNum(a.break_even_price)}원 (수수료만 +0.44%, 슬리피지 포함 +${a.break_even_rise_with_slippage_pct.toFixed(2)}%)` : ''}.</div>
-        <div class="fee-list" style="margin-top:10px">
-          <div class="fee-row"><span class="k">수수료 (매수/매도 각)</span><span class="v">0.22%</span></div>
-          <div class="fee-row"><span class="k">슬리피지 (매수 ▲ / 매도 ▼)</span><span class="v">${data.settings.slippage_enabled ? `${data.settings.slippage_pct}% · 최소 ${data.settings.slippage_min_krw}원` : 'OFF'}</span></div>
-          <div class="fee-row total"><span class="k">손익분기 상승폭</span><span class="v">+${data.fees.friction_pct.toFixed(2)}% (수수료만 +0.44%)</span></div>
+        <div class="kv-list" style="margin-top:16px;border-top:1px solid var(--line)">
+          <div class="kv-row"><span class="k">수수료 (매수/매도 각)</span><span class="v num">0.22%</span></div>
+          <div class="kv-row"><span class="k">슬리피지 (매수 ▲ / 매도 ▼)</span><span class="v num">${data.settings.slippage_enabled ? `${data.settings.slippage_pct}% · 최소 ${data.settings.slippage_min_krw}원` : 'OFF'}</span></div>
+          <div class="kv-row is-total"><span class="k">손익분기 상승폭</span><span class="v num">+${data.fees.friction_pct.toFixed(2)}% <small style="display:inline">(수수료만 +0.44%)</small></span></div>
         </div>
-      </article>
+      </div>
     </div>
 
-    <h2 class="section-title">거래 내역</h2>
-    <article class="card card-tight">
+    <section class="block">
+      <div class="block-head"><h2 class="block-title">거래 내역</h2><span class="block-meta">${trades.length}건</span></div>
       ${trades.length ? `<div class="table-wrap"><table class="tbl">
         <thead><tr><th>일시</th><th class="c">구분</th><th class="r">수량</th><th class="r">기준가</th><th class="r">슬리피지</th><th class="r">체결가</th><th class="r">금액</th><th class="r">수수료</th><th class="r">실현손익</th><th class="r">결제/수령</th><th class="r">현금 잔고</th></tr></thead>
         <tbody>${tradeRows}</tbody></table></div>` : '<div class="tbl-empty">아직 거래 내역이 없습니다. 위 주문 티켓에서 첫 1g 매수를 해 보세요 — 가상 모의투자이며 실제 주문이 아닙니다.</div>'}
-    </article>
+    </section>
   </section>`;
   return html;
 }
@@ -1215,11 +1261,11 @@ function btViewModel(resultOrData) {
 function btStrategyCardHTML(r, isDefault) {
   const rc = retCls(r.return_pct);
   const pause = r.pause_meta;
-  return `<article class="card card-tight">
-    <div class="bot-head"><span class="badge ${r.badge === '핵심 추천' ? 'badge-gold' : 'badge-info'}">${esc(r.badge || '')}</span>${isDefault ? '<span class="badge badge-muted">기본 설정</span>' : ''}</div>
-    <div class="bot-name" style="margin-top:5px">${esc(r.name)}</div>
-    <div class="bot-equity num" style="margin-top:5px">${fmtNum(r.final_value)}<span class="won">원</span></div>
-    <div class="bot-ret"><span class="${rc}">${arrow(r.return_pct)} ${fmtPct(r.return_pct, 2)}</span><span class="pnl">${fmtSigned(r.net_profit_krw)}원</span></div>
+  return `<article class="bot-card">
+    <div class="bot-head"><span class="bot-tag ${r.badge === '핵심 추천' ? 'is-gold' : ''}">${esc(r.badge || '')}</span>${isDefault ? '<span class="bot-tag">기본 설정</span>' : ''}</div>
+    <div class="bot-name" style="margin-top:3px">${esc(r.name)}</div>
+    <div class="bot-equity num" style="margin-top:3px">${fmtNum(r.final_value)}<span class="won">원</span></div>
+    <div class="bot-ret"><span class="num ${rc}">${arrow(r.return_pct)} ${fmtPct(r.return_pct, 2)}</span><span class="pnl num">${fmtSigned(r.net_profit_krw)}원</span></div>
     <div class="bot-stats">
       <span class="k">누적 수수료</span><span class="v">${fmtNum(r.total_fees_krw)}원</span>
       <span class="k">거래 횟수</span><span class="v">${r.trade_count}건</span>
@@ -1228,7 +1274,7 @@ function btStrategyCardHTML(r, isDefault) {
       <span class="k">기준선 대비 Alpha</span><span class="v ${retCls(r.alpha_pct || 0)}">${fmtSigned(r.alpha_pct, 2)}%p</span>
       <span class="k">최종 보유</span><span class="v">${fmtNum(r.final_grams)}g</span>
     </div>
-    ${pause ? `<div class="schedule-note" style="margin-top:6px">서킷브레이커 발동: <b>${esc(pause.at || '')}</b> (${esc(pause.code || '')}) — 이후 거래 중단·보유 유지${r.badge === '핵심 추천' && false ? '' : ''}</div>` : ''}
+    ${pause ? `<div class="schedule-note" style="margin-top:6px">서킷브레이커 발동: <b>${esc(pause.at || '')}</b> (${esc(pause.code || '')}) — 이후 거래 중단·보유 유지</div>` : ''}
   </article>`;
 }
 
@@ -1265,13 +1311,21 @@ function renderBacktest(data) {
   const isDefault = Math.abs(state.btParams.initial_capital - (data.defaults.initial_capital || 10000000)) < 1 && Math.abs(state.btParams.fee_guard_margin_pct - (data.defaults.fee_guard_margin_pct ?? 1.0)) < 1e-6 && Math.abs(state.btParams.take_profit_pct - (data.defaults.take_profit_pct ?? 5.0)) < 1e-6 && Math.abs(state.btParams.stop_loss_pct - (data.defaults.stop_loss_pct ?? 3.0)) < 1e-6;
 
   const html = `<section class="page">
-    <div class="banner banner-gold">
-      <div class="b-main"><div class="b-title">과거 참고용 백테스트 — 실전 포워드 테스트가 아닙니다</div><div class="b-desc">과거 1년 일봉(${esc(data.run?.start_date || '')} ~ ${esc(data.run?.end_date || '')} · ${data.run?.trading_days || data.prices.length}거래일)으로 규칙을 검증하는 참고 화면입니다. 실전 리더보드는 <b>포워드 리더보드</b> 탭에서 2026-12-22 개시 이후 매일 쌓입니다.</div></div>
+    <header class="page-head">
+      <div>
+        <div class="page-eyebrow">과거 참고 백테스트 — 실전 포워드 테스트가 아닙니다</div>
+        <h1>백테스트</h1>
+        <p class="page-desc">과거 1년 일봉(${esc(data.run?.start_date || '')} ~ ${esc(data.run?.end_date || '')} · ${data.run?.trading_days || data.prices.length}거래일)으로 규칙을 검증하는 참고 화면입니다. 실전 리더보드는 <b>포워드 리더보드</b> 탭에서 2026-12-22 개시 이후 매일 쌓입니다.</p>
+      </div>
       <button class="btn btn-sm btn-primary" data-goto="forward" type="button">실전 포워드 리더보드 →</button>
-    </div>
+    </header>
 
-    <article class="card">
-      <div class="card-head"><div class="card-title">백테스트 파라미터 <span class="xsmall faint" style="font-weight:500">값을 바꾸면 브라우저에서 즉시 재계산됩니다</span></div><button class="btn btn-sm" id="bt-reset" type="button">기본값으로</button></div>
+    <section class="block">
+      <div class="block-head">
+        <h2 class="block-title">백테스트 파라미터</h2>
+        <span class="block-meta">값을 바꾸면 브라우저에서 즉시 재계산됩니다</span>
+        <button class="text-link" id="bt-reset" type="button" style="margin-left:auto">기본값으로</button>
+      </div>
       <div class="form-grid">
         <div class="field slider-row">
           <div class="top"><span class="name">초기 시드</span><span class="value" id="bt-v-cap">${fmtNum(state.btParams.initial_capital)}원</span></div>
@@ -1291,7 +1345,7 @@ function renderBacktest(data) {
         </div>
       </div>
       <div class="schedule-note">수수료 방어형 진입·청산 기준 = 왕복 수수료 0.44% + 안전마진. 슬리피지 ${data.defaults.slippage_enabled ? `${data.defaults.slippage_pct}% (최소 ${data.defaults.slippage_min_krw}원)` : '미적용'} 반영 · 리스크 안전장치(기본 기준) 동일 적용: 총손실 -${data.defaults.rules.circuit_loss_pct}% / MDD -${data.defaults.rules.circuit_mdd_pct}% 정지, 방어 -${data.defaults.rules.defensive_loss_pct}%, ${data.defaults.rules.max_consecutive_stops}회 연속 손절 → ${data.defaults.rules.cooldown_days}거래일 쿨다운, 수수료 ${data.defaults.rules.fee_window_days}거래일 ${data.defaults.rules.fee_brake_pct}% 브레이크. 서킷브레이커로 정지한 봇은 과거 백테스트에서 기간 끝까지 거래하지 않고 보유분을 유지합니다(기본 옵션: 보유 유지).</div>
-    </article>
+    </section>
 
     <div id="bt-results">${btResultsInnerHTML(result, data, isDefault)}</div>
   </section>`;
@@ -1313,32 +1367,36 @@ function btResultsInnerHTML(result, data, isDefault) {
     deltaNote = `<div class="delta-note">기본 설정 대비 수익률 변화: <b>${esc(d)}</b></div>`;
   }
   const ordered = STRATEGY_IDS.slice().sort((a, b) => (vm.results[b]?.return_pct ?? -1e9) - (vm.results[a]?.return_pct ?? -1e9));
-  return `<h2 class="section-title">전략별 참고 성과 <span class="faint small" style="font-weight:500">수익률 순 · 적용 파라미터 기준</span></h2>
+  return `<section class="block">
+    <div class="block-head"><h2 class="block-title">전략별 참고 성과</h2><span class="block-meta">수익률 순 · 적용 파라미터 기준</span></div>
     ${deltaNote}
     <div class="bot-grid">${ordered.map((sid) => btStrategyCardHTML(vm.results[sid], isDefault)).join('')}</div>
-    <h2 class="section-title" style="margin-top:16px">자산 곡선 · 누적 수수료 비교</h2>
-    <div class="grid-desk cols-chart">
-      <article class="card chart-card">
-        <div class="card-head"><div class="card-title">과거 1년 자산 곡선 (종가 기준) </div><span class="badge badge-info">평가 기준 ${fmtNum(state.btParams.initial_capital)}원</span></div>
+  </section>
+  <section class="block">
+    <div class="block-head"><h2 class="block-title">자산 곡선 · 누적 수수료</h2></div>
+    <div class="split">
+      <div class="split-col">
+        <div class="split-title">과거 1년 자산 곡선 (종가 기준) <span class="faint">평가 기준 ${fmtNum(state.btParams.initial_capital)}원</span></div>
         <div class="chart-wrap">${multiLineChart(dates, seriesDefs, { height: 300, includeBaseline: state.btParams.initial_capital, ariaLabel: '과거 백테스트 자산 곡선' })}</div>
-        <div class="legend">${seriesDefs.map((s) => `<span class="legend-item"><i class="legend-swatch" style="background:${s.color}"></i>${esc(s.name)} <span class="v">${fmtPct(vm.results[s.key]?.return_pct ?? 0, 2)}</span></span>`).join('')}</div>
-      </article>
-      <article class="card">
-        <div class="card-head"><div class="card-title">누적 지불 수수료 비교</div><span class="badge badge-gold">0.22% × 2</span></div>
+        <div class="legend">${seriesDefs.map((s) => `<span class="legend-item"><i class="legend-swatch" style="background:${s.color}"></i>${esc(s.name)} <span class="v num">${fmtPct(vm.results[s.key]?.return_pct ?? 0, 2)}</span></span>`).join('')}</div>
+      </div>
+      <div class="split-col">
+        <div class="split-title">누적 지불 수수료 비교 <span class="faint">0.22% × 2</span></div>
         ${feeBarsHTML(resultsById)}
         <div class="schedule-note">과거 참고용 수치입니다. 미래 성과를 보장하지 않으며 투자 조언이 아닙니다.</div>
-      </article>
-    </div>
-    <h2 class="section-title" style="margin-top:16px">과거 참고 체결 이력 <span class="faint small" style="font-weight:500">(${tradeList.length}건)</span></h2>
-    <article class="card card-tight">
-      <div class="card-head" style="margin-bottom:8px"><div class="card-title">체결 로그</div>
-        <div class="filters">
-          <select id="bt-filter-strategy" aria-label="전략 필터"><option value="all">전체 전략</option>${STRATEGY_IDS.map((sid) => `<option value="${sid}" ${state.btFilter.strategy === sid ? 'selected' : ''}>${esc(nameBySid[sid] || sid)}</option>`).join('')}</select>
-          <select id="bt-filter-side" aria-label="구분 필터"><option value="all">전체 구분</option><option value="buy" ${state.btFilter.side === 'buy' ? 'selected' : ''}>매수</option><option value="sell" ${state.btFilter.side === 'sell' ? 'selected' : ''}>매도</option></select>
-        </div>
       </div>
-      ${tradeTableHTML(tradeList, { backtest: true, nameBySid, empty: '조건에 맞는 체결이 없습니다.' })}
-    </article>`;
+    </div>
+  </section>
+  <section class="block">
+    <div class="block-head"><h2 class="block-title">과거 참고 체결 이력</h2><span class="block-meta">${tradeList.length}건</span></div>
+    <div class="filter-bar">
+      <div class="filters">
+        <select id="bt-filter-strategy" aria-label="전략 필터"><option value="all">전체 전략</option>${STRATEGY_IDS.map((sid) => `<option value="${sid}" ${state.btFilter.strategy === sid ? 'selected' : ''}>${esc(nameBySid[sid] || sid)}</option>`).join('')}</select>
+        <select id="bt-filter-side" aria-label="구분 필터"><option value="all">전체 구분</option><option value="buy" ${state.btFilter.side === 'buy' ? 'selected' : ''}>매수</option><option value="sell" ${state.btFilter.side === 'sell' ? 'selected' : ''}>매도</option></select>
+      </div>
+    </div>
+    ${tradeTableHTML(tradeList, { backtest: true, nameBySid, empty: '조건에 맞는 체결이 없습니다.' })}
+  </section>`;
 }
 
 function wireBacktest(data) {
@@ -1421,53 +1479,51 @@ function renderNews(data) {
   const chip = (name, val, label, count) => `<button class="fchip" type="button" data-news-${name}="${val}" aria-pressed="${filt[name] === val}">${label}${count !== undefined ? ` <span class="num">${count}</span>` : ''}</button>`;
   const listHTML = shownItems.map((n) => {
     const sc = n.sentiment_score;
-    const bcls = n.sentiment_label === '호재' ? 'badge-up' : n.sentiment_label === '악재' ? 'badge-down' : 'badge-info';
-    return `<article class="news-card">
+    return `<article class="news-item">
       <div class="news-top">
-        <span class="badge ${bcls}">${esc(n.sentiment_label)} <span class="num">${fmtSigned(sc, 0)}</span></span>
-        <span class="nowrap">${esc(n.source || '출처')}</span><span>·</span><span class="num nowrap">${esc(fmtDateTime(n.published_at))}</span>
-        ${n.lang ? `<span class="badge badge-info">${n.lang === 'ko' ? '한국어' : 'English'}</span>` : ''}
+        <span class="${SENT_CLS(n.sentiment_label)}">${esc(n.sentiment_label)} <span class="num">${fmtSigned(sc, 0)}</span></span>
+        <span>${esc(n.source || '출처')}</span><span>·</span><span class="num">${esc(fmtDateTime(n.published_at))}</span>
+        ${n.lang ? `<span>· ${n.lang === 'ko' ? '한국어' : 'English'}</span>` : ''}
       </div>
       <a class="news-title" href="${esc(n.link)}" target="_blank" rel="noopener noreferrer">${esc(n.title)}</a>
       ${n.summary ? `<div class="news-summary">${esc(n.summary)}</div>` : ''}
       <div class="news-foot">
-        <div class="chips">${(n.keywords || []).slice(0, 5).map((k) => `<span class="chip">${esc(k)}</span>`).join('')}</div>
+        <div class="news-keywords">${(n.keywords || []).slice(0, 5).map((k) => `<span>#${esc(k)}</span>`).join('')}</div>
         <a class="news-link" href="${esc(n.link)}" target="_blank" rel="noopener noreferrer">원문 보기 ↗</a>
       </div>
     </article>`;
   }).join('');
 
   return `<section class="page">
-    <div class="section-head">
+    <header class="page-head">
       <div>
-        <h1 style="font-size:22px;letter-spacing:-0.02em">뉴스·리서치</h1>
-        <p class="section-desc" style="margin-top:4px">Google News RSS(한국어·영문)에서 수집한 금·거시 경제 기사입니다. 감성 점수는 −100 ~ +100 (금 가격 기준 호재/악재)이며 사전 기반 휴리스틱(키가 있으면 LLM 보강)으로 산출합니다.</p>
+        <div class="page-eyebrow">금·거시 경제 뉴스 수집</div>
+        <h1>뉴스</h1>
+        <p class="page-desc">Google News RSS(한국어·영문)에서 수집한 금·거시 경제 기사입니다. 감성 점수는 −100 ~ +100 (금 가격 기준 호재/악재)이며 사전 기반 휴리스틱(키가 있으면 LLM 보강)으로 산출합니다.</p>
       </div>
-      <div class="chips">
-        <span class="chip">수집 ${data.collected_at ? esc(fmtDateTime(data.collected_at)) : '—'}</span>
-        <span class="chip">총 <b class="num">${fmtNum(data.total_count)}</b>건</span>
-        <span class="chip">표시 <b class="num">${items.length}</b>건</span>
-        <span class="chip">뉴스 감성 <b class="num ${retCls(data.news_score || 0)}">${data.news_score === null ? '—' : fmtSigned(data.news_score, 1)}</b></span>
+      <div class="page-facts">
+        <div class="page-fact"><span>수집 시각</span><b class="num">${data.collected_at ? esc(fmtDateTime(data.collected_at)) : '—'}</b></div>
+        <div class="page-fact"><span>총 수집</span><b class="num">${fmtNum(data.total_count)}건</b></div>
+        <div class="page-fact"><span>표시</span><b class="num">${items.length}건</b></div>
+        <div class="page-fact"><span>뉴스 감성</span><b class="num ${retCls(data.news_score || 0)}">${data.news_score === null ? '—' : fmtSigned(data.news_score, 1)}</b></div>
+      </div>
+    </header>
+    <div class="filter-bar" style="margin-top:16px">
+      <div class="filter-chips">
+        ${chip('sentiment', 'all', '전체', data.counts.all)}
+        ${chip('sentiment', 'pos', '호재', data.counts.pos)}
+        ${chip('sentiment', 'neu', '중립', data.counts.neu)}
+        ${chip('sentiment', 'neg', '악재', data.counts.neg)}
+      </div>
+      <div class="filter-chips">
+        ${chip('lang', 'all', '전체 언어')}
+        ${chip('lang', 'ko', '한국어', data.counts.ko)}
+        ${chip('lang', 'en', 'English', data.counts.en)}
       </div>
     </div>
-    <article class="card card-tight">
-      <div class="filters" style="justify-content:space-between">
-        <div class="filter-chips">
-          ${chip('sentiment', 'all', '전체', data.counts.all)}
-          ${chip('sentiment', 'pos', '호재', data.counts.pos)}
-          ${chip('sentiment', 'neu', '중립', data.counts.neu)}
-          ${chip('sentiment', 'neg', '악재', data.counts.neg)}
-        </div>
-        <div class="filter-chips">
-          ${chip('lang', 'all', '전체 언어')}
-          ${chip('lang', 'ko', '한국어', data.counts.ko)}
-          ${chip('lang', 'en', 'English', data.counts.en)}
-        </div>
-      </div>
-      ${data.news_meta ? `<div class="schedule-note">이 감성 집계는 오늘의 복합 스코어에 <b>35%</b> 가중치로 반영되었습니다 (호재 ${data.news_meta.pos} · 중립 ${data.news_meta.neu} · 악재 ${data.news_meta.neg} · 집계일 ${esc(fmtDateTime(data.generated_at))}).</div>` : ''}
-    </article>
-    <div class="news-list">${listHTML || '<div class="card"><div class="tbl-empty">조건에 맞는 뉴스가 없습니다. 필터를 바꿔 보세요.</div></div>'}</div>
-    ${remaining > 0 ? `<button class="btn btn-block" id="news-more" type="button">뉴스 더 보기 (${remaining}건 남음)</button>` : ''}
+    ${data.news_meta ? `<div class="schedule-note">이 감성 집계는 오늘의 복합 스코어에 <b>35%</b> 가중치로 반영되었습니다 (호재 ${data.news_meta.pos} · 중립 ${data.news_meta.neu} · 악재 ${data.news_meta.neg} · 집계일 ${esc(fmtDateTime(data.generated_at))}).</div>` : ''}
+    <div class="news-list">${listHTML || '<div class="tbl-empty">조건에 맞는 뉴스가 없습니다. 필터를 바꿔 보세요.</div>'}</div>
+    ${remaining > 0 ? `<button class="btn btn-block" id="news-more" type="button" style="margin-top:20px">뉴스 더 보기 (${remaining}건 남음)</button>` : ''}
   </section>`;
 }
 
@@ -1499,14 +1555,12 @@ function updateHeaderFromData() {
   const src = $('#source-pill');
   if (src && d) {
     src.textContent = d.price.source_label;
-    src.className = `pill ${d.price.source === 'krx' ? 'pill-gold' : 'pill-gold'}`;
     src.title = d.price.source_note || '';
   }
   const fp = $('#forward-pill');
   if (fp && d) {
     const f = d.forward;
-    fp.textContent = `포워드 테스트 ${f.day_label} · ${f.start_date} 개시`;
-    fp.className = 'pill pill-forest';
+    fp.textContent = `포워드 테스트 ${f.day_label || `D+${f.trading_days_completed}`} · ${f.start_date} 개시`;
   }
 }
 
@@ -1536,7 +1590,6 @@ function renderTab(tab, data) {
   if (tab === 'desk') {
     view.innerHTML = renderDesk(data);
     wireRiskControls(view);
-    $$('[data-goto]', view).forEach((b) => { b.onclick = () => switchTab(b.dataset.goto); });
   } else if (tab === 'forward') {
     view.innerHTML = renderForward(data);
     wireRiskControls(view);
@@ -1551,6 +1604,7 @@ function renderTab(tab, data) {
     view.innerHTML = renderNews(data);
     wireNews();
   }
+  $$('[data-goto]', view).forEach((b) => { b.onclick = () => switchTab(b.dataset.goto); });
   window.scrollTo({ top: 0, behavior: 'auto' });
 }
 

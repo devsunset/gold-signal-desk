@@ -103,6 +103,7 @@ p { margin: 0; }
 .brand-mark { width: 30px; height: 30px; border-radius: 7px; flex: none; }
 .brand-text { display: flex; flex-direction: column; line-height: 1.15; min-width: 0; }
 .brand-en { font-family: var(--serif); font-weight: 700; font-size: 17px; letter-spacing: 0.06em; color: var(--ink); white-space: nowrap; }
+.pill-detail { font-weight: 500; opacity: 0.85; }
 .brand-ko { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ver {
   font-family: var(--mono); font-size: 11px; color: var(--forest); background: var(--forest-soft);
@@ -530,7 +531,8 @@ input[type="range"] { width: 100%; accent-color: var(--forest); height: 20px; }
   .status-inner { padding: 6px 14px; gap: 6px; }
   .view { padding: 14px 14px 34px; }
   .card { padding: 15px 14px; border-radius: 12px; }
-  .brand-en { font-size: 15px; }
+  .brand-en { font-size: 14.5px; letter-spacing: 0.03em; }
+  .pill-detail { display: none; }
   .brand-ko { display: none; }
   .ver { display: none; }
   .clock { display: none; }

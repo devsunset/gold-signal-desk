@@ -29,6 +29,7 @@ const state = {
   btParams: null, btResult: null,
   pf: { side: 'buy', grams: 1 },
   activeSid: null,
+  newsLimit: 30,
 };
 
 function esc(s) {
@@ -89,12 +90,13 @@ function localMarketStatus(now = new Date()) {
   const p = kstPartsOf(now);
   const mins = p.hh * 60 + p.mm;
   const weekend = p.dow === 0 || p.dow === 6;
-  if (weekend) return { open: false, label: '주말 휴장', cls: 'pill-closed' };
-  if (mins < 9 * 60) return { open: false, label: '장 개장 전 (09:00 개장)', cls: 'pill-muted' };
+  if (weekend) return { open: false, short: '휴장', detail: '주말 휴장', label: '주말 휴장', cls: 'pill-closed' };
+  if (mins < 9 * 60) return { open: false, short: '장외', detail: '개장 전 (09:00 개장)', label: '장 개장 전 (09:00 개장)', cls: 'pill-muted' };
   if (mins <= 15 * 60 + 30) {
-    return { open: true, label: mins >= 15 * 60 + 20 ? '장중 · 종가 동시호가 (15:20~15:30)' : '장중 (09:00~15:30)', cls: 'pill-open' };
+    const detail = mins >= 15 * 60 + 20 ? '종가 동시호가 (15:20~15:30)' : '09:00~15:30';
+    return { open: true, short: '장중', detail, label: `장중 · ${detail}`, cls: 'pill-open' };
   }
-  return { open: false, label: '장 마감 (15:30) · 장외', cls: 'pill-closed' };
+  return { open: false, short: '장외', detail: '장 마감 (15:30)', label: '장 마감 (15:30) · 장외', cls: 'pill-closed' };
 }
 
 function nextEvent(now = new Date()) {
@@ -168,7 +170,7 @@ function tickClock() {
   if (clock) clock.textContent = `${p.y}-${pad2(p.m)}-${pad2(p.d)} ${pad2(p.hh)}:${pad2(p.mm)}:${pad2(p.ss)} KST`;
   const ms = localMarketStatus(now);
   const mp = $('#market-pill');
-  if (mp) { mp.textContent = ms.label; mp.className = `pill ${ms.cls}`; }
+  if (mp) { mp.innerHTML = `${ms.short}<span class="pill-detail"> · ${esc(ms.detail)}</span>`; mp.className = `pill ${ms.cls}`; mp.title = ms.label; }
   const cd = $('#countdown');
   if (cd) {
     const ne = nextEvent(now);
@@ -295,7 +297,7 @@ function timelineHTML(t) {
         ? '관망 — 애매하면 매매 없음 (하루 최대 1회)'
         : '대기 — 마감 20분 전 최종 판단·체결 (마감 15:30 전).',
     settle: phases.settle === 'done' && snapToday
-      ? '종가 정산 완료 — 자산 스냅샷·적중률 반영'
+      ? ((pred || tradesToday > 0) ? '종가 정산 완료 — 자산 스냅샷·적중률 반영' : '개시 기준선(D+0) 기록 — 첫 종가 정산은 다음 거래일 15:45')
       : '대기 — 15:45 장마감 종가 기준 자산·예측 적중 정산.',
   };
   const stateOf = (k) => phases[k] || 'pending';
@@ -1413,9 +1415,11 @@ function renderNews(data) {
     if (filt.sentiment === 'neg' && n.sentiment_score > -15) return false;
     if (filt.sentiment === 'neu' && (n.sentiment_score >= 15 || n.sentiment_score <= -15)) return false;
     return true;
-  }).slice(0, 80);
+  });
+  const shownItems = items.slice(0, state.newsLimit);
+  const remaining = items.length - shownItems.length;
   const chip = (name, val, label, count) => `<button class="fchip" type="button" data-news-${name}="${val}" aria-pressed="${filt[name] === val}">${label}${count !== undefined ? ` <span class="num">${count}</span>` : ''}</button>`;
-  const listHTML = items.map((n) => {
+  const listHTML = shownItems.map((n) => {
     const sc = n.sentiment_score;
     const bcls = n.sentiment_label === '호재' ? 'badge-up' : n.sentiment_label === '악재' ? 'badge-down' : 'badge-info';
     return `<article class="news-card">
@@ -1442,6 +1446,7 @@ function renderNews(data) {
       <div class="chips">
         <span class="chip">수집 ${data.collected_at ? esc(fmtDateTime(data.collected_at)) : '—'}</span>
         <span class="chip">총 <b class="num">${fmtNum(data.total_count)}</b>건</span>
+        <span class="chip">표시 <b class="num">${items.length}</b>건</span>
         <span class="chip">뉴스 감성 <b class="num ${retCls(data.news_score || 0)}">${data.news_score === null ? '—' : fmtSigned(data.news_score, 1)}</b></span>
       </div>
     </div>
@@ -1462,12 +1467,15 @@ function renderNews(data) {
       ${data.news_meta ? `<div class="schedule-note">이 감성 집계는 오늘의 복합 스코어에 <b>35%</b> 가중치로 반영되었습니다 (호재 ${data.news_meta.pos} · 중립 ${data.news_meta.neu} · 악재 ${data.news_meta.neg} · 집계일 ${esc(fmtDateTime(data.generated_at))}).</div>` : ''}
     </article>
     <div class="news-list">${listHTML || '<div class="card"><div class="tbl-empty">조건에 맞는 뉴스가 없습니다. 필터를 바꿔 보세요.</div></div>'}</div>
+    ${remaining > 0 ? `<button class="btn btn-block" id="news-more" type="button">뉴스 더 보기 (${remaining}건 남음)</button>` : ''}
   </section>`;
 }
 
 function wireNews() {
-  $$('[data-news-sentiment]').forEach((b) => { b.onclick = () => { state.newsFilter.sentiment = b.dataset.newsSentiment; renderNewsTab(); }; });
-  $$('[data-news-lang]').forEach((b) => { b.onclick = () => { state.newsFilter.lang = b.dataset.newsLang; renderNewsTab(); }; });
+  $$('[data-news-sentiment]').forEach((b) => { b.onclick = () => { state.newsFilter.sentiment = b.dataset.newsSentiment; state.newsLimit = 30; renderNewsTab(); }; });
+  $$('[data-news-lang]').forEach((b) => { b.onclick = () => { state.newsFilter.lang = b.dataset.newsLang; state.newsLimit = 30; renderNewsTab(); }; });
+  const more = $('#news-more');
+  if (more) more.onclick = () => { state.newsLimit += 30; renderNewsTab(); };
 }
 
 // ---------------------------------------------------------------------------

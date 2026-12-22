@@ -503,7 +503,7 @@ function renderDesk(d) {
         <div class="price-big num">${fmtNum(price.gold_krw)}<span class="unit">원</span></div>
         <div class="price-change ${chgCls}">
           <span class="arrow">${arrow(price.change_pct || 0)}</span>
-          <span class="num">${price.change_krw === null ? '—' : `${price.change_krw > 0 ? '+' : ''}${fmtNum(price.change_krw)}원`}</span>
+          <span class="num">${price.change_krw === null ? '—' : `${fmtNum(Math.abs(price.change_krw))}원`}</span>
           <span class="num">(${fmtPct(price.change_pct, 2)})</span>
           <span class="hero-date">전일 대비 · ${esc(price.as_of_date)} 기준</span>
         </div>

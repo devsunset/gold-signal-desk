@@ -507,7 +507,7 @@ function renderDesk(d) {
         ${signalHTML}
         <article class="card timeline-card">
           <div class="card-head"><div class="card-title"><span class="idx">03</span> 오늘의 타임라인 — 08:30 예측 → 09:40 개장 진정 체크 → 15:10 체결(마감 15:30 전) → 15:45 정산</div><span class="badge badge-info">${esc(f.today.date)} (${weekdayKo(f.today.date)})</span></div>
-          <div class="timeline">${timelineHTML(f.today)}</div>
+          <div class="timeline">${timelineHTML({ ...f.today, snapshot_today: f.snapshot_today })}</div>
           ${scheduleNoteHTML()}
         </article>
       </div>
@@ -762,7 +762,7 @@ function renderForward(d) {
     <div class="bot-grid">${accounts.map((a, i) => forwardBotCardHTML(a, i)).join('')}</div>
 
     <h2 class="section-title">자산 곡선 · 누적 수수료 비교</h2>
-    <div class="grid-desk" style="grid-template-columns:minmax(0,1.55fr) minmax(0,1fr)">
+    <div class="grid-desk cols-chart">
       <article class="card chart-card">
         <div class="card-head"><div class="card-title">4대 봇 일별 자산 곡선 (Equity Curve)</div><span class="badge badge-info">기준선 10,000,000원</span></div>
         ${chartHTML}
@@ -1317,7 +1317,7 @@ function btResultsInnerHTML(result, data, isDefault) {
     ${deltaNote}
     <div class="bot-grid">${ordered.map((sid) => btStrategyCardHTML(vm.results[sid], isDefault)).join('')}</div>
     <h2 class="section-title" style="margin-top:16px">자산 곡선 · 누적 수수료 비교</h2>
-    <div class="grid-desk" style="grid-template-columns:minmax(0,1.55fr) minmax(0,1fr)">
+    <div class="grid-desk cols-chart">
       <article class="card chart-card">
         <div class="card-head"><div class="card-title">과거 1년 자산 곡선 (종가 기준) </div><span class="badge badge-info">평가 기준 ${fmtNum(state.btParams.initial_capital)}원</span></div>
         <div class="chart-wrap">${multiLineChart(dates, seriesDefs, { height: 300, includeBaseline: state.btParams.initial_capital, ariaLabel: '과거 백테스트 자산 곡선' })}</div>

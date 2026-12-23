@@ -1896,6 +1896,11 @@ function renderForward(d) {
   const todayObj = { prediction: d.today.prediction, open_check: d.today.open_check, trades_today: d.today.trades_today_total, snapshot_today: d.today.snapshot_today, phases: d.today.phases, date: d.today.date };
   const priceMeta = p.source_label ? `${p.source_label}${p.price_as_of_is_date ? ` · ${fmtDateFull(p.price_as_of)}` : ` · ${fmtTimeHM(p.price_as_of)}`}` : '';
   const nextPred = d.calendar?.next_prediction_date || nextPredictionDateStr();
+  // v2.2.0 — 오늘 08:30 장전 예측이 이미 끝난 뒤에도 '첫 장전 신호'(내일)로 보이던 모순 수정.
+  const todayPred = d.today && d.today.prediction ? d.today.prediction : null;
+  const waitingSub = todayPred
+    ? `오늘 예측 확정${todayPred.signal_label ? ` (${esc(todayPred.signal_label)})` : ''} · 다음 장전 신호 ${esc(nextPred)}(${esc(weekdayKo(nextPred))}) 08:30`
+    : `첫 장전 신호 ${esc(nextPred)}(${esc(weekdayKo(nextPred))}) 08:30`;
 
   return `<section class="page">
     <header class="page-head">
@@ -1910,7 +1915,7 @@ function renderForward(d) {
       <div class="stat-card">
         <div class="k">진행</div>
         <div class="v num">${esc(p.day_label)}<span class="unit">· ${p.trading_days_completed}거래일차</span></div>
-        <div class="s num">${p.status === 'waiting' ? `첫 장전 신호 ${esc(nextPred)}(${esc(weekdayKo(nextPred))}) 08:30` : `예측 적중률 ${predStats.hit_rate_pct === null ? '평가 전' : `${predStats.hit_rate_pct}%`} (${predStats.hits}/${predStats.evaluated}건)`}</div>
+        <div class="s num">${p.status === 'waiting' ? waitingSub : `예측 적중률 ${predStats.hit_rate_pct === null ? '평가 전' : `${predStats.hit_rate_pct}%`} (${predStats.hits}/${predStats.evaluated}건)`}</div>
       </div>
       <div class="stat-card">
         <div class="k">KRX 기준가</div>
@@ -2399,7 +2404,7 @@ function wirePortfolio(data) {
     if (!ok) return;
     submit.disabled = true;
     try {
-      const res = await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: state.pf.side === 'buy' ? 'buy' : 'sell', grams: Math.trunc(state.pf.grams) }) });
+      const res = await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: state.pf.side === 'buy' ? 'buy' : 'sell', grams: Math.trunc(state.pf.grams), preview_ref_price: Math.trunc(pv.ref) }) });
       state.portfolio = res;
       toast(res.message || '주문이 체결되었습니다.', 'ok');
       renderTab('portfolio', res);
@@ -2420,7 +2425,7 @@ function wirePortfolio(data) {
     if (!ok) return;
     sellAll.disabled = true;
     try {
-      const res = await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'sell_all' }) });
+      const res = await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'sell_all', preview_ref_price: Math.trunc(data.price.ref) }) });
       state.portfolio = res;
       toast(res.message || '전량 매도 완료.', 'ok');
       renderTab('portfolio', res);
@@ -2726,10 +2731,19 @@ function renderNews(data) {
   const c = data.counts || {};
   const nAll = Number(c.all) || 0, nPos = Number(c.pos) || 0, nNeu = Number(c.neu) || 0, nNeg = Number(c.neg) || 0;
   const nKo = Number(c.ko) || 0, nEn = Number(c.en) || 0;
-  const distSegs = [[nPos, 'is-pos'], [nNeu, 'is-neu'], [nNeg, 'is-neg']]
+  // v2.2.0 — 뉴스 집계 기준 통일: 분포 바·감성 점수는 복합 스코어에 반영된 최신 80건(scored_window),
+  // 전체 누적 건수(total_count·counts·필터 칩)는 보조 표기로 분리한다.
+  const sw = data.scored_window || null;
+  const hasScored = !!(sw && Number(sw.count) > 0);
+  const windowCount = hasScored ? Number(sw.count) : nAll;
+  const dPos = hasScored ? Number(sw.pos) || 0 : nPos;
+  const dNeu = hasScored ? Number(sw.neu) || 0 : nNeu;
+  const dNeg = hasScored ? Number(sw.neg) || 0 : nNeg;
+  const windowLabel = `최신 ${fmtNum(windowCount)}건 기준`;
+  const distSegs = [[dPos, 'is-pos'], [dNeu, 'is-neu'], [dNeg, 'is-neg']]
     .filter(([v]) => v > 0)
     .map(([v, cls]) => `<i class="${cls}" style="flex:${v} 1 0"></i>`).join('');
-  const distLabel = `감성 분포 — 호재 ${nPos}건 · 중립 ${nNeu}건 · 악재 ${nNeg}건`;
+  const distLabel = `감성 분포 — ${windowLabel} · 호재 ${dPos}건 · 중립 ${dNeu}건 · 악재 ${dNeg}건`;
   const collectedTxt = data.collected_at ? fmtDateTime(data.collected_at) : '';
   const [colDate, colTime] = collectedTxt ? collectedTxt.split(' ') : ['', ''];
   const hasScore = data.news_score !== null && data.news_score !== undefined;
@@ -2772,19 +2786,19 @@ function renderNews(data) {
       <div class="stat-card">
         <div class="k">총 수집</div>
         <div class="v num">${fmtNum(data.total_count)}<span class="unit">건</span></div>
-        <div class="s">한국어 ${fmtNum(nKo)} · English ${fmtNum(nEn)}</div>
+        <div class="s">한국어 ${fmtNum(nKo)} · English ${fmtNum(nEn)} · 누적(점수는 ${windowLabel})</div>
       </div>
       <div class="stat-card">
         <div class="k">뉴스 감성</div>
         <div class="v num ${retCls(data.news_score || 0)}">${hasScore ? `${fmtSigned(data.news_score, 1)}<span class="unit">점</span>` : '—'}</div>
-        <div class="s">${scoreZone ? `${esc(scoreZone)} · ` : ''}복합 스코어 35% 반영</div>
+        <div class="s">${scoreZone ? `${esc(scoreZone)} · ` : ''}${windowLabel} · 복합 스코어 35% 반영</div>
       </div>
       <div class="stat-card nd-card">
-        <div class="k">감성 분포 <span class="k-sub">호재 · 중립 · 악재</span></div>
+        <div class="k">감성 분포 <span class="k-sub">${windowLabel} · 호재 · 중립 · 악재</span></div>
         <div class="v num nd-v" aria-hidden="true">
-          <span class="nd-pos">${SENT_ICON.pos}${fmtNum(nPos)}</span>
-          <span class="nd-neu">${SENT_ICON.neu}${fmtNum(nNeu)}</span>
-          <span class="nd-neg">${SENT_ICON.neg}${fmtNum(nNeg)}</span>
+          <span class="nd-pos">${SENT_ICON.pos}${fmtNum(dPos)}</span>
+          <span class="nd-neu">${SENT_ICON.neu}${fmtNum(dNeu)}</span>
+          <span class="nd-neg">${SENT_ICON.neg}${fmtNum(dNeg)}</span>
         </div>
         <div class="nd-bar" role="img" aria-label="${distLabel}">${distSegs}</div>
       </div>
@@ -2804,9 +2818,9 @@ function renderNews(data) {
         </div>
       </div>
       <div class="news-dist">
-        ${data.news_meta ? `<div class="news-dist-note" title="복합 스코어 반영 시점 집계 — 호재 ${esc(data.news_meta.pos)} · 중립 ${esc(data.news_meta.neu)} · 악재 ${esc(data.news_meta.neg)}">복합 스코어 <b>35%</b> 반영 · <span class="num">${esc(fmtDateTime(data.generated_at))}</span> 기준</div>` : ''}
+        ${hasScored ? `<div class="news-dist-note" title="복합 스코어 반영 시점 집계 — ${windowLabel} · 호재 ${dPos} · 중립 ${dNeu} · 악재 ${dNeg} (전체 누적 ${fmtNum(nAll)}건)">복합 스코어 <b>35%</b> 반영 · ${windowLabel} · <span class="num">${esc(fmtDateTime(data.generated_at))}</span> 기준 · 전체 누적 <span class="num">${fmtNum(nAll)}</span>건</div>` : ''}
         <div class="news-dist-bar" role="img" aria-label="${distLabel}">${distSegs}</div>
-        <div class="news-dist-legend" aria-hidden="true"><span class="lg-pos">호재 ${fmtNum(nPos)}</span><span class="lg-neu">중립 ${fmtNum(nNeu)}</span><span class="lg-neg">악재 ${fmtNum(nNeg)}</span></div>
+        <div class="news-dist-legend" aria-hidden="true"><span class="lg-pos">호재 ${fmtNum(dPos)}</span><span class="lg-neu">중립 ${fmtNum(dNeu)}</span><span class="lg-neg">악재 ${fmtNum(dNeg)}</span></div>
       </div>
     </section>
     <div class="news-list">${listHTML || '<div class="card"><div class="tbl-empty" style="padding:2px 0">조건에 맞는 뉴스가 없습니다. 필터를 바꿔 보세요.</div></div>'}</div>

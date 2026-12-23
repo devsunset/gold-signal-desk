@@ -62,6 +62,7 @@ def make_store(tmpdir: str) -> Store:
     store.conn.executescript((ROOT / "db/migrations/0001_init.sql").read_text(encoding="utf-8"))
     store.conn.executescript((ROOT / "db/migrations/0002_qa_hardening.sql").read_text(encoding="utf-8"))
     store.conn.executescript((ROOT / "db/migrations/0003_krx_price.sql").read_text(encoding="utf-8"))
+    store.conn.executescript((ROOT / "db/migrations/0006_news_title_ko.sql").read_text(encoding="utf-8"))
     store.conn.execute("DELETE FROM forward_accounts")
     store.conn.execute("DELETE FROM risk_rules")
     store.conn.commit()
@@ -728,6 +729,174 @@ class TestMorningTpPipeline(unittest.TestCase):
         self._add_user("momentum_dca", 1, 99.0, "2026-12-15T08:20:00+09:00")
         r = cp.effective_morning_tp(self.store)
         self.assertEqual((r["enabled"], r["pct"], r["source"]), (True, 3.0, "default"))
+
+
+
+class TestV220LateGuardAndNews(unittest.TestCase):
+    """v2.2.0 — 지연 premarket 안전 가드(late_skipped·일봉 보호) + 뉴스 title_ko·중복 제거."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._orig = {
+            "build_daily_rows": cp.build_daily_rows,
+            "collect_news": cp.collect_news,
+            "fetch_live_quote": cp.fetch_live_quote,
+            "now_kst": cp.now_kst,
+            "DATA_DIR": cp.DATA_DIR,
+            "translate_title_to_ko": cp.translate_title_to_ko,
+        }
+        self.store = make_store(self.tmp.name)
+        self.now = [kst_at(FIRST, 8, 30)]
+        self.live = {"price": 150000}
+        self.mult = [1.0]
+        self.news = [{
+            "url_hash": "v220-news-1", "title": "Gold holds steady ahead of data", "link": "https://example.com/n/1",
+            "source": "TestWire", "published_at": "2026-12-14T00:00:00+00:00", "query": "gold", "lang": "en",
+            "summary": "테스트", "sentiment_score": 0.0, "sentiment_label": "중립", "keywords": "[]",
+            "collected_at": "2026-12-14T08:30:00+09:00",
+        }]
+        cp.DATA_DIR = Path(self.tmp.name) / "data"
+        cp.now_kst = lambda: self.now[0]
+        cp.build_daily_rows = self._fake_rows
+        cp.collect_news = lambda: [dict(x) for x in self.news]
+        cp.fetch_live_quote = self._fake_quote
+        cp._translation_cache.clear()
+        cp._translate_state.update({"google": True, "mymemory_fail": 0})
+        cp.translate_title_to_ko = lambda title, sleep_s=0.0: "번역된 영문 제목"
+
+    def tearDown(self):
+        for k, v in self._orig.items():
+            setattr(cp, k, v)
+        cp._translation_cache.clear()
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _fake_rows(self):
+        today = self.now[0].date().isoformat()
+        out, d = [], dt.date(2026, 10, 1)
+        while d < dt.date.fromisoformat(today):
+            ds = d.isoformat()
+            if krx.is_trading_day(ds):
+                out.append({
+                    "trade_date": ds, "gold_usd": 3600.0, "usdkrw": 1338.0, "dxy": 104.0,
+                    "us10y": 4.2, "vix": 16.0, "gold_krw": int(150000 * self.mult[0]), "gold_krw_krx": None,
+                    "gold_krw_theory": int(150000 * self.mult[0]), "premium_pct": None, "price_source": "theoretical",
+                    "mom5_pct": 0.5, "mom20_pct": 1.0, "fx10_pct": 0.1, "dxy10_pct": -0.1,
+                    "us10y_bp": -1.0, "vol20_pct": 3.0, "quant_score": 0, "is_trading_day": 1,
+                })
+            d += dt.timedelta(days=1)
+        return out
+
+    def _fake_quote(self, store=None):
+        return {
+            "price": int(self.live["price"]), "gold_usd": 3600.0, "usdkrw": 1338.0,
+            "quote_time": self.now[0].isoformat(timespec="seconds"), "quote_hm": self.now[0].strftime("%H:%M"),
+            "source": "theoretical_live", "source_label": "이론 환산가 (테스트)",
+            "fetched_at": self.now[0].isoformat(timespec="seconds"),
+        }
+
+    def test_late_premarket_skips_and_preserves_prediction_and_daily_prices(self):
+        d1 = FIRST
+        self.now[0] = kst_at(d1, 8, 30)
+        pm = cp.cmd_premarket(self.store, d1)
+        self.assertEqual(pm["signal"], "hold")
+        pred_before = dict(self.store.query("SELECT * FROM forward_predictions WHERE predict_date = ?", (d1,))[0])
+        self.store.execute("UPDATE daily_prices SET updated_at = 'CONFIRMED'")
+        runs_before = self.store.query("SELECT COUNT(*) AS n FROM pipeline_runs WHERE job='premarket'")[0]["n"]
+
+        # 12:26 KST 지연 실행 — 시세가 달라도 기존 예측·일봉을 덮어쓰지 않고 late_skipped 로 기록
+        self.now[0] = kst_at(d1, 12, 26)
+        self.mult[0] = 1.7
+        late = cp.cmd_premarket(self.store, d1)
+        self.assertEqual(late["status"], "late_skipped")
+        self.assertTrue(late["late"])
+        self.assertEqual(late["existing_generated_at"], pred_before["generated_at"])
+        self.assertEqual(late["existing_composite"], pred_before["composite_score"])
+        pred_after = dict(self.store.query("SELECT * FROM forward_predictions WHERE predict_date = ?", (d1,))[0])
+        self.assertEqual(pred_after, pred_before)
+        rows = self.store.query("SELECT updated_at, COUNT(*) AS n FROM daily_prices GROUP BY updated_at")
+        self.assertEqual([(r["updated_at"], r["n"]) for r in rows if r["updated_at"] != "CONFIRMED"], [])
+        last_run = self.store.query("SELECT job, trade_date, status, summary FROM pipeline_runs ORDER BY id DESC LIMIT 1")[0]
+        self.assertEqual((last_run["job"], last_run["trade_date"], last_run["status"]), ("premarket", d1, "late_skipped"))
+        self.assertIn("late_skipped", last_run["summary"])
+        runs_after = self.store.query("SELECT COUNT(*) AS n FROM pipeline_runs WHERE job='premarket'")[0]["n"]
+        self.assertEqual(runs_after, runs_before + 1)
+
+        # 08:59 KST(09:00 이전) 재실행은 기존처럼 정상 갱신 허용
+        self.now[0] = kst_at(d1, 8, 59)
+        pm2 = cp.cmd_premarket(self.store, d1)
+        self.assertEqual(pm2["signal"], "hold")
+        self.assertNotIn("late", pm2)
+
+    def test_late_premarket_without_existing_prediction_protects_confirmed_rows(self):
+        d1, d2 = "2026-12-14", "2026-12-15"
+        self.now[0] = kst_at(d1, 8, 30)
+        cp.cmd_premarket(self.store, d1)
+        self.store.execute("UPDATE daily_prices SET updated_at = 'CONFIRMED'")
+        before_rows = self.store.query("SELECT trade_date, updated_at FROM daily_prices ORDER BY trade_date")
+        before_map = {r["trade_date"]: r["updated_at"] for r in before_rows}
+
+        # 다음 날 기존 예측 없이 10:00 KST 지연 실행 → 예측은 지연 생성하되 기존 일봉은 보존, 누락 행만 추가
+        self.now[0] = kst_at(d2, 10, 0)
+        self.mult[0] = 1.4
+        out = cp.cmd_premarket(self.store, d2)
+        self.assertEqual(out["signal"], "hold")
+        self.assertTrue(out.get("late"))
+        self.assertEqual(out.get("late_mode"), "created_without_existing_prediction")
+        self.assertIsNotNone(cp.get_prediction(self.store, d2))
+        after = self.store.query("SELECT trade_date, updated_at FROM daily_prices ORDER BY trade_date")
+        after_map = {r["trade_date"]: r["updated_at"] for r in after}
+        for ds, ua in before_map.items():
+            self.assertEqual(after_map[ds], ua, f"확정 일봉 {ds} 덮어쓰기 방지")
+        new_dates = sorted(set(after_map) - set(before_map))
+        self.assertIn(d1, new_dates)
+        self.assertTrue(all(after_map[d] != "CONFIRMED" for d in new_dates))
+
+    def test_trade_allows_when_open_check_missing_and_flags_it(self):
+        d1 = FIRST
+        self.now[0] = kst_at(d1, 8, 30)
+        cp.cmd_premarket(self.store, d1)
+        self.now[0] = kst_at(d1, 15, 10)
+        self.live["price"] = 150500
+        tr = cp.cmd_trade(self.store, d1)
+        self.assertEqual(tr["guard"]["action"], "allowed_no_open_check")
+        self.assertTrue(tr["guard"]["open_check_missing"])
+        self.assertIsNone(tr["guard"]["open_check_status"])
+
+    def test_news_normalize_dedupe_rules(self):
+        self.assertEqual(cp.normalize_news_title("Gold prices fall 15%… 13-year low!"), "goldpricesfall1513yearlow")
+        a = {"title": "금값 올들어 15% 이상 하락…13년 만에 최대 하락폭 기록할 듯", "source": "더구루", "published_at": "2026-12-23T09:00:00+09:00"}
+        b = {"title": "금값 올들어 15% 이상 하락… 13년 만에 최대 하락폭 기록할 듯!", "source": " 더구루 ", "published_at": "2026-12-23T13:00:00+09:00"}
+        c = {"title": a["title"], "source": "다른언론", "published_at": "2026-12-23T09:00:00+09:00"}
+        d = {"title": a["title"], "source": "더구루", "published_at": "2026-12-24T10:00:01+09:00"}
+        self.assertTrue(cp.is_duplicate_news(a, b))
+        self.assertFalse(cp.is_duplicate_news(a, c))
+        self.assertFalse(cp.is_duplicate_news(a, d))
+        items = [dict(a, url_hash="h1"), dict(b, url_hash="h2"), dict(c, url_hash="h3"), dict(d, url_hash="h4")]
+        kept = cp.dedupe_news_items(items)
+        self.assertEqual(sorted(x["url_hash"] for x in kept), ["h1", "h3", "h4"])
+
+    def test_news_title_ko_fill_and_duplicate_skip_on_upsert(self):
+        items = [
+            {"url_hash": "n-en", "title": "Gold prices rise on weaker dollar", "link": "https://e.com/1", "source": "Wire",
+             "published_at": "2026-12-14T00:00:00+00:00", "query": "gold", "lang": "en", "summary": "", "sentiment_score": 5.0,
+             "sentiment_label": "중립", "keywords": "[]", "collected_at": "2026-12-14T08:30:00+09:00"},
+            {"url_hash": "n-ko", "title": "금값 소폭 상승하며 횡보", "link": "https://e.com/2", "source": "연합",
+             "published_at": "2026-12-14T01:00:00+00:00", "query": "금값", "lang": "ko", "summary": "", "sentiment_score": 0.0,
+             "sentiment_label": "중립", "keywords": "[]", "collected_at": "2026-12-14T08:30:00+09:00"},
+        ]
+        self.assertEqual(cp.fill_title_ko(items), 1)
+        self.assertEqual(items[0]["title_ko"], "번역된 영문 제목")
+        self.assertIsNone(items[1]["title_ko"])
+        n = cp.upsert_news(self.store, items)
+        self.assertEqual(n, 2)
+        rows = {r["url_hash"]: r for r in self.store.query("SELECT url_hash, title, title_ko FROM news")}
+        self.assertEqual(rows["n-en"]["title_ko"], "번역된 영문 제목")
+        self.assertIsNone(rows["n-ko"]["title_ko"])
+        # 같은 기사가 다른 링크(url_hash)·표기 변형으로 다시 들어오면 중복 저장하지 않는다
+        dup = dict(items[0], url_hash="n-en-dup", title="Gold prices rise on weaker dollar!", published_at="2026-12-14T05:00:00+00:00")
+        self.assertEqual(cp.upsert_news(self.store, [dup]), 0)
+        self.assertEqual(self.store.query("SELECT COUNT(*) AS n FROM news")[0]["n"], 2)
 
 
 if __name__ == "__main__":

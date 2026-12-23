@@ -5,10 +5,13 @@
 const NAVER_KRX_URL = 'https://api.stock.naver.com/marketindex/metals/M04020000';
 const TROY_OUNCE_GRAMS = 31.1034768;
 const TICK = 10;
+// v2.2.0 — API 응답에도 루트 HTML 과 같은 기본 보안 헤더를 적용한다(클릭재킹·MIME 스니핑·Referer 노출 차단).
 const JSON_HEADERS = {
   'Content-Type': 'application/json; charset=utf-8',
   'Cache-Control': 'no-store',
   'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
 };
 
 function json(data, status = 200) {
@@ -68,6 +71,42 @@ function yahooPrice(j) {
     if (c) return c;
   }
   return null;
+}
+
+// v2.2.0 — buildQuote 에서 만든 실시간 시세를 포트폴리오 주문 체결의 기준가 객체(loadReferencePrice 와 같은 형태)로 변환한다.
+// /api/quote 와 주문 체결이 같은 헬퍼(buildQuote)를 사용하므로 미리보기와 실제 체결 기준가가 일치한다.
+export function quoteToReference(q, fallbackRef = null, nowIso = new Date().toISOString()) {
+  if (!q || !q.ok || !(Number(q.price) > 0)) return null;
+  const price = Number(q.price);
+  const isFallback = !!q.is_fallback;
+  const status = String(q.krx_status || '').toUpperCase();
+  const kind = q.source === 'naver_marketindex'
+    ? (status === 'OPEN' ? 'intraday' : 'premarket')
+    : (isFallback ? 'intraday' : 'intraday');
+  const label = q.source_label || (isFallback ? '이론가 대체 표시' : 'KRX 금시장 실제 체결가');
+  return {
+    price,
+    krx_price: q.krx_price === undefined ? null : q.krx_price,
+    theoretical_price: q.theoretical_price === undefined ? null : q.theoretical_price,
+    premium_pct: q.premium_pct === undefined ? null : q.premium_pct,
+    premium_krw: q.premium_krw === undefined ? null : q.premium_krw,
+    is_fallback: isFallback,
+    price_kind: q.price_kind || (isFallback ? 'theoretical' : 'krx'),
+    trade_date: (fallbackRef && fallbackRef.trade_date) || String(q.fetched_at || nowIso).slice(0, 10),
+    price_as_of: q.fetched_at || nowIso,
+    quote_date: String(q.fetched_at || nowIso).slice(0, 10),
+    quote_time: q.krx_traded_at || q.fetched_at || nowIso,
+    source_kind: kind,
+    source_label: label,
+    krx_traded_at: q.krx_traded_at || null,
+    gold_usd: q.usd_oz === undefined ? (fallbackRef ? fallbackRef.gold_usd : null) : q.usd_oz,
+    usdkrw: q.usdkrw === undefined ? (fallbackRef ? fallbackRef.usdkrw : null) : q.usdkrw,
+    krx_actual: q.krx_price === undefined ? null : q.krx_price,
+    krx_premium_pct: q.premium_pct === undefined ? null : q.premium_pct,
+    from_live_quote: true,
+    live_source: q.source || null,
+    ref_time: q.krx_traded_at || q.fetched_at || nowIso,
+  };
 }
 
 export async function buildQuote(fetchImpl = fetch) {

@@ -171,9 +171,10 @@ class TestXssStaticAudit(unittest.TestCase):
             '${esc(n.source',
             '${esc(n.summary)}',
             '${esc(String(k).replace(/^[+-]/, \'\'))}',
-            '${esc(data.news_meta.pos)}',
-            '${esc(data.news_meta.neu)}',
-            '${esc(data.news_meta.neg)}',
+            '${esc(fmtDateTime(data.generated_at))}',
+            'Number(sw.pos) || 0',
+            'Number(sw.neu) || 0',
+            'Number(sw.neg) || 0',
         ):
             self.assertIn(needle, app, needle)
 

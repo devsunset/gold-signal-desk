@@ -6,6 +6,10 @@ name: gold-signal-desk daily pipeline
 #   15:08 KST (06:08 UTC)       trade      — 15:10 마감 20분 전 최종 판단·체결 (마감 15:30 전, 슬리피지 반영)
 #   15:43 KST (06:43 UTC)       settle     — 15:45 장마감 종가 정산 · 예측 적중 정산
 # cron 은 Best-effort 로 수 분 지연될 수 있어 앞 단계들을 몇 분 앞당겨 둡니다.
+# 지연이 길어져 premarket 이 09:00 KST 이후에 실행되면 안전 가드가 작동합니다(v2.2.0):
+#   - 당일 forward_predictions 가 이미 있으면 덮어쓰지 않고 pipeline_runs 에 late_skipped 로 기록 후 종료
+#   - 기존 예측이 없어 지연 생성할 때도 과거 확정 daily_prices 행은 덮어쓰지 않고 누락 행만 적재
+# 09:40 open_check 가 미집계여도 15:10 trade 가 현재가(±1.5%) 재평가로 안전 진행하고 guard 에 open_check_missing 을 남깁니다.
 # KRX 휴장일·주말에는 파이프라인이 holiday 로그만 남기고 정상 종료(exit 0)합니다.
 # 치명 오류(시세 조회 실패 등)는 collect_and_predict.py 가 exit 1 로 끝나 이 워크플로가 빨간불(실패)로 표합니다 — 조용한 초록불 금지.
 on:

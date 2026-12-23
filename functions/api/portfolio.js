@@ -10,6 +10,7 @@ import {
   breakEvenSellRef, roundTripBreakEven, breakEvenText, kstParts,
 } from '../_lib/domain.js';
 import { loadReferencePrice } from '../_lib/price.js';
+import { buildQuote, quoteToReference } from './quote.js';
 import { guardUserWrite, getSessionUser, logAdminAudit } from '../_lib/auth.js';
 
 
@@ -176,7 +177,13 @@ export async function onRequestPost(context) {
   try {
     const acct = await ensureUserAccount(env, userId);
     const [refRow, settings] = await Promise.all([loadReferencePrice(env), readSettings(env)]);
-    const ref = refRow ? Number(refRow.price) : 0;
+    let ref = refRow ? Number(refRow.price) : 0;
+    // v2.2.0 — 주문 체결 기준가: /api/quote 와 같은 실시간 KRX 금현물 시세(buildQuote)를 먼저 조회한다.
+    // 실패(네트워크·시세 없음) 시에만 latest_quote·daily_prices 폴백(refRow)을 사용한다.
+    let orderRefRow = refRow;
+    let orderRefSource = refRow ? (refRow.source_kind || 'latest_quote') : null;
+    let orderRefTime = refRow ? (refRow.price_as_of || refRow.quote_time || null) : null;
+    let orderRefLive = false;
 
     if (action === 'set_free_fill') {
       if (typeof body.value !== 'boolean') {
@@ -227,7 +234,7 @@ export async function onRequestPost(context) {
     }
 
     if (action === 'buy' || action === 'sell' || action === 'sell_all') {
-      if (!ref) return errorResponse('NO_PRICE', '기준가 시세가 없어 주문할 수 없습니다.', 503);
+      // 주문 차단 조건(장외·하루 1회·수량 오류)은 실시간 시세 조회 전에 먼저 검사한다.
       const freeFill = Number(acct.free_fill ? 1 : 0) === 1;
       if (!ms.open && !freeFill) {
         return errorResponse('MARKET_CLOSED',
@@ -249,6 +256,20 @@ export async function onRequestPost(context) {
         if (grams === null || grams < 1) return errorResponse('INVALID_GRAMS', '매매 수량은 1g 이상의 정수여야 합니다.', 400);
         if (grams > 100000) return errorResponse('INVALID_GRAMS', '한 번에 100,000g 을 넘을 수 없습니다.', 400);
       }
+      // v2.2.0 — /api/quote 와 같은 실시간 KRX 시세(buildQuote)로 체결 기준가를 잡는다(실패 시에만 latest_quote 폴백).
+      try {
+        const fetchImpl = typeof context.fetchImpl === 'function' ? context.fetchImpl : fetch;
+        const q = await buildQuote(fetchImpl);
+        const liveRef = quoteToReference(q, refRow, now);
+        if (liveRef && Number(liveRef.price) > 0) {
+          orderRefRow = liveRef;
+          ref = Number(liveRef.price);
+          orderRefSource = (q && (q.source || q.price_kind)) || 'live_quote';
+          orderRefTime = (q && (q.krx_traded_at || q.fetched_at)) || liveRef.price_as_of || now;
+          orderRefLive = true;
+        }
+      } catch (e) { /* 실시간 시세 실패 → latest_quote 폴백 유지 */ }
+      if (!ref) return errorResponse('NO_PRICE', '기준가 시세가 없어 주문할 수 없습니다.', 503);
       const { fill, slip } = slippageAdjust(ref, side, settings.slippage_enabled, settings.slippage_pct, settings.slippage_min_krw);
       const mode = ms.open ? '장중 체결' : '시뮬레이션 자유 체결';
       const cash = Number(acct.cash), held = Number(acct.gold_grams), avg = Number(acct.avg_cost || 0);
@@ -307,8 +328,25 @@ export async function onRequestPost(context) {
         return errorResponse('CONCURRENT_ORDER', '다른 요청이 먼저 처리되어 주문이 취소되었습니다(동시 주문·중복 클릭 방지). 새로고침 후 다시 시도해 주세요.', 409);
       }
       await logAdminAudit(env, request, 'PORTFOLIO_ORDER', `user=${user.username} ${action} ${grams}g @${fill} (${mode})`);
+      // 주문 응답에는 실제 체결에 쓴 기준가 메타를 반환하고, 화면에도 같은 기준가를 돌려준다.
+      // 클라이언트가 미리보기 기준가(preview_ref_price)를 보냈고 체결 시점 호가가 달라진 경우에만 차이를 안내한다.
+      const rawPreview = body.preview_ref_price;
+      const previewRef = (typeof rawPreview === 'number' && Number.isFinite(rawPreview) && rawPreview > 0)
+        ? Math.trunc(rawPreview)
+        : (typeof rawPreview === 'string' && /^\d+$/.test(rawPreview.trim()) ? Number(rawPreview.trim()) : null);
+      const priceChanged = !!(previewRef && previewRef !== ref);
+      const orderMeta = {
+        ref_price: ref, ref_source: orderRefSource, ref_time: orderRefTime, ref_live: orderRefLive,
+        preview_ref_price: previewRef, price_changed: priceChanged,
+        price_diff_krw: priceChanged ? ref - previewRef : 0,
+      };
+      const finalMessage = priceChanged
+        ? `주문 시점 호가가 바뀌었습니다 — 미리보기 기준가 ${previewRef.toLocaleString('ko-KR')}원 → 실제 체결 기준가 ${ref.toLocaleString('ko-KR')}원(${ref >= previewRef ? '+' : ''}${(ref - previewRef).toLocaleString('ko-KR')}원). ${message}`
+        : message;
       const fresh = await loadRaw(env, user);
-      return jsonResponse({ ...buildPayload(fresh), message });
+      // buildPayload 에 체결에 쓴 기준가를 넘겨 손익분기·평가액·배지까지 응답 전체가 같은 기준가를 쓰게 한다.
+      const payload = buildPayload({ ...fresh, ref: orderRefRow || fresh.ref });
+      return jsonResponse({ ...payload, message: finalMessage, ...orderMeta, order: orderMeta });
     }
 
     return errorResponse('UNKNOWN_ACTION', `알 수 없는 action: ${typeof action === 'string' ? action.slice(0, 40) : typeof action}`, 400);

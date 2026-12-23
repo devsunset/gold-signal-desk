@@ -54,11 +54,30 @@ export async function onRequestGet(context) {
     const sig = sigRes.results?.[0] || null;
     let meta = null;
     try { meta = sig ? JSON.parse(sig.news_meta_json || 'null') : null; } catch (e) { meta = null; }
+    // v2.2.0 — 집계 기준 통일: 감성 점수가 반영된 최신 80건(scored_window)의 분포를 별도로 내린다.
+    // 전체 누적 건수(total_count·counts)는 보조 표기이며, 필터 칩·목록 필터는 전체 기준을 유지한다.
+    const scoredWindow = (() => {
+      if (meta && Number(meta.count) > 0) {
+        return {
+          count: Number(meta.count), pos: Number(meta.pos || 0), neu: Number(meta.neu || 0), neg: Number(meta.neg || 0),
+          source: 'news_meta', as_of: sig?.generated_at || null,
+        };
+      }
+      const w = rows.slice(0, 80);
+      const sc = w.map((n) => Number(n.sentiment_score || 0));
+      return {
+        count: w.length,
+        pos: sc.filter((x) => x >= 15).length,
+        neg: sc.filter((x) => x <= -15).length,
+        neu: sc.filter((x) => x > -15 && x < 15).length,
+        source: 'latest_rows', as_of: null,
+      };
+    })();
     return jsonResponse({
       ok: true, version: VERSION, kstNow: kstIso(),
       collected_at: agg.last, total_count: Number(agg.c || 0),
       counts, news_score: sig ? Number(sig.news_score) : null,
-      news_meta: meta, generated_at: sig?.generated_at || null,
+      news_meta: meta, scored_window: scoredWindow, generated_at: sig?.generated_at || null,
       items,
     });
   } catch (e) {

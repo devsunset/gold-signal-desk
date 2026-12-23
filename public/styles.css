@@ -874,6 +874,9 @@ input[type="range"] { width: 100%; accent-color: var(--ink); height: 28px; }
 .kv-row .v .nowrap { display: inline-block; }
 .kv-row .v small { display: block; font-size: 13px; font-weight: 500; color: var(--faint); margin-top: 2px; line-height: 1.4; }
 /* v2.0.4: 손익분기 2행 강조 — 골드 소프트 박스 + 골드 볼드 기준가 + 상승률 컬러 */
+/* v2.2.0 — 골드 소프트 박스 위 보조문구 명암비 WCAG AA(≥4.5:1). 다크 #7e8a9a(4.40:1) → #93a0b0(5.79:1) */
+[data-theme="dark"] .kv-row.be-row .v small,
+[data-theme="dark"] .kv-row.be-rise-row .v small { color: #93a0b0; }
 .kv-row.be-row { align-items: center; margin-top: 4px; padding: 10px 12px; background: var(--gold-soft); border-radius: 10px 10px 0 0; border-bottom: 1px solid color-mix(in srgb, var(--gold) 28%, var(--line-soft)); }
 .kv-row.be-rise-row { align-items: center; padding: 9px 12px; background: var(--gold-soft); border-radius: 0 0 10px 10px; border-bottom: none; margin-bottom: 4px; }
 .be-price { color: var(--gold-ink); font-weight: 800; font-size: 16px; }

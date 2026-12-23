@@ -20,6 +20,10 @@ import { KRX_HOLIDAYS } from '../functions/_lib/krx-calendar.js';
 import { feeWindowTradingDates, isKrxTradingDate } from '../functions/_lib/forward.js';
 import { feeWindowSum, roundTripBreakEven, breakEvenText, runBacktest, clampTakeProfitPct, clampStopLossPct, TAKE_PROFIT_MIN_PCT, TAKE_PROFIT_MAX_PCT, STOP_LOSS_MIN_PCT, STOP_LOSS_MAX_PCT } from '../public/engine.js';
 
+// v2.2.0 — 포트폴리오 주문 POST 가 실시간 시세(buildQuote)를 조회한다. 네트워크에 의존하지 않도록
+// 기본 전역 fetch 는 실패 스텁으로 고정하고, 실시간 시세 성공 경로는 테스트에서 context.fetchImpl 로 주입한다.
+globalThis.fetch = async () => new Response('down', { status: 503 });
+
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
 const ORIGIN = 'https://gold-signal-desk.pages.dev';
@@ -39,6 +43,7 @@ function makeEnv() {
   db.exec(readFileSync(join(root, 'db/migrations/0003_krx_price.sql'), 'utf8'));
   db.exec(readFileSync(join(root, 'db/migrations/0004_multi_user_auth.sql'), 'utf8'));
   db.exec(readFileSync(join(root, 'db/migrations/0005_morning_tp_target.sql'), 'utf8'));
+  db.exec(readFileSync(join(root, 'db/migrations/0006_news_title_ko.sql'), 'utf8'));
   // 테스트용 거래일 2개 — KRX 실제 종가(155,900원 · 157,520원) + Yahoo 이론 환산가(155,510원 · 156,920원)
   db.exec(`INSERT INTO daily_prices (trade_date, gold_usd, usdkrw, gold_krw, gold_krw_krx, gold_krw_theory, premium_pct, price_source, is_trading_day, updated_at) VALUES
     ('2026-12-21', 3635.9, 1342.4, 157520, 157520, 156920, 0.3824, 'krx', 1, '2026-12-21T08:00:00+09:00'),
@@ -548,6 +553,8 @@ section('기준가 통일(latest_quote) · 뉴스 limit 폴백');
 section('R3: 뉴스 title_ko 우선 표시 데이터(없어도 안 깨짐)');
 {
   const { env, db } = makeEnv();
+  // 컬럼이 아직 없는 구버전 스키마 상황을 재현하기 위해 잠시 컬럼을 제거한다.
+  db.exec('ALTER TABLE news DROP COLUMN title_ko');
   db.exec(`INSERT INTO news (url_hash, title, link, source, published_at, query, lang, summary, sentiment_score, sentiment_label, keywords, collected_at) VALUES
     ('k1','Gold rises on weaker dollar','https://e.com/k1','Wire','2026-12-22T09:00:00+09:00','q','en','',20,'호재','[]','2026-12-22T09:00:00+09:00'),
     ('k2','Gold holds steady','https://e.com/k2','Wire','2026-12-22T08:00:00+09:00','q','en','',0,'중립','[]','2026-12-22T09:00:00+09:00')`);
@@ -1074,11 +1081,93 @@ section('v2.1.3 백테스트 — 로그인 시드 연동 · 익절(0.5~30%)/손�
 }
 
 // ---------------------------------------------------------------------------
+section('v2.2.0 주문 체결 기준가 = /api/quote 실시간 시세 (미리보기↔체결 통일)');
+{
+  const { env, db } = makeEnv();
+  const u = await reg(env, 'qa_live_order', 'pass1234', '체결테스트');
+  db.exec(`INSERT OR REPLACE INTO latest_quote (id, price_krw, gold_usd, usdkrw, quote_time, source, source_label, krx_price, theory_price, premium_pct, fetched_at, updated_at)
+           VALUES (1, 155810, 3618.1, 1336.83, '2026-12-23T12:26:31+09:00', 'premarket', 'KRX 전일 종가 (장전 기준)', 155810, 155600, 0.135, '2026-12-23T12:26:31+09:00', '2026-12-23T12:26:31+09:00')`);
+  const naver = { closePrice: '155,240', marketStatus: 'OPEN', localTradedAt: '2026-12-23T13:38:50+09:00' };
+  const chart = (p) => ({ chart: { result: [{ meta: { regularMarketPrice: p } }] } });
+  const fetchLive = async (url) => {
+    if (String(url).includes('api.stock.naver.com/marketindex/metals/M04020000')) return new Response(JSON.stringify(naver), { status: 200 });
+    if (String(url).includes('GC%3DF')) return new Response(JSON.stringify(chart(3618.1)), { status: 200 });
+    if (String(url).includes('KRW%3DX')) return new Response(JSON.stringify(chart(1336.83)), { status: 200 });
+    return new Response('nope', { status: 404 });
+  };
+  let r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'buy', grams: 1, preview_ref_price: 155240 }, cookie: u.cookie }), fetchImpl: fetchLive }));
+  ok('실시간 시세 기준 체결 200 · ref_price 155,240 · ref_source naver_marketindex · ref_time 13:38:50 · ref_live true', r.status === 200 && r.j.ref_price === 155240 && r.j.ref_source === 'naver_marketindex' && r.j.ref_time === '2026-12-23T13:38:50+09:00' && r.j.ref_live === true, JSON.stringify({ ref: r.j.ref_price, src: r.j.ref_source, t: r.j.ref_time, live: r.j.ref_live }));
+  ok('미리보기와 같은 기준가 → price_changed false · 차이 안내 없음 · order 메타 동봉', r.j.price_changed === false && r.j.price_diff_krw === 0 && !/호가가 바뀌었습니다/.test(r.j.message) && r.j.order && r.j.order.ref_price === 155240, r.j.message);
+  ok('체결가·수수료·총액 실시간 기준가 공식 일치 (155,240 → 155,320 · 342 · 155,662)', r.j.trades[0].ref_price === 155240 && r.j.trades[0].fill_price === 155320 && r.j.trades[0].fee_krw === 342 && r.j.trades[0].net_krw === 155662 && r.j.account.cash_krw === 9844338, JSON.stringify(r.j.trades[0]));
+  ok('주문 응답 price.ref·손익분기·평가액도 체결 기준가(155,240) 기준', r.j.price.ref === 155240 && r.j.fees.break_even_price === roundTripBreakEven(155240, { slippage_enabled: true, slippage_pct: 0.05, slippage_min_krw: 10 }).break_even_ref && r.j.account.market_value === 155240, JSON.stringify({ ref: r.j.price.ref, be: r.j.fees.break_even_price, mv: r.j.account.market_value }));
+  await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'reset_daily' }, cookie: u.cookie }) }));
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'buy', grams: 1, preview_ref_price: 155000 }, cookie: u.cookie }), fetchImpl: fetchLive }));
+  ok('호가 변동 시에만 price_changed true · +240원 차이 안내', r.status === 200 && r.j.price_changed === true && r.j.price_diff_krw === 240 && r.j.ref_price === 155240 && r.j.message.includes('미리보기 기준가 155,000원 → 실제 체결 기준가 155,240원(+240원)'), r.j.message);
+  const { env: env2, db: db2 } = makeEnv();
+  const u2 = await reg(env2, 'qa_fallback_order', 'pass1234', '폴백');
+  db2.exec(`INSERT OR REPLACE INTO latest_quote (id, price_krw, gold_usd, usdkrw, quote_time, source, source_label, krx_price, theory_price, premium_pct, fetched_at, updated_at)
+            VALUES (1, 155810, 3618.1, 1336.83, '2026-12-23T12:26:31+09:00', 'intraday', 'KRX 금시장 실시간 체결가', 155810, 155600, 0.135, '2026-12-23T12:26:31+09:00', '2026-12-23T12:26:31+09:00')`);
+  r = await jsonOf(await portfolio.onRequestPost({ env: env2, request: req('/api/portfolio', { body: { action: 'buy', grams: 1, preview_ref_price: 155810 }, cookie: u2.cookie }), fetchImpl: async () => new Response('down', { status: 503 }) }));
+  ok('실시간 시세 실패 → latest_quote 폴백 155,810 · ref_live false · ref_source intraday', r.status === 200 && r.j.ref_price === 155810 && r.j.ref_live === false && r.j.ref_source === 'intraday' && r.j.price_changed === false, JSON.stringify({ ref: r.j.ref_price, src: r.j.ref_source, live: r.j.ref_live }));
+}
+
+// ---------------------------------------------------------------------------
+section('v2.2.0 /api/quote 보안 헤더');
+{
+  const quote = await import('../functions/api/quote.js');
+  const res = await quote.onRequestGet({ fetchImpl: async () => new Response('down', { status: 503 }) });
+  ok('/api/quote 응답에 X-Content-Type-Options·X-Frame-Options·Referrer-Policy 적용', res.headers.get('X-Content-Type-Options') === 'nosniff' && res.headers.get('X-Frame-Options') === 'DENY' && res.headers.get('Referrer-Policy') === 'strict-origin-when-cross-origin' && res.headers.get('Cache-Control') === 'no-store', JSON.stringify([...res.headers.entries()]));
+}
+
+// ---------------------------------------------------------------------------
+section('v2.2.0 뉴스 집계 기준 통일(scored_window)');
+{
+  const { env, db } = makeEnv();
+  db.exec(`INSERT INTO news (url_hash, title, title_ko, link, source, published_at, query, lang, summary, sentiment_score, sentiment_label, keywords, collected_at) VALUES
+    ('s1','기사1','기사1','https://e.com/1','s','2026-12-22T09:00:00+09:00','q','ko','',20,'호재','[]','2026-12-22T09:00:00+09:00'),
+    ('s2','기사2','기사2','https://e.com/2','s','2026-12-22T08:00:00+09:00','q','ko','',0,'중립','[]','2026-12-22T09:00:00+09:00'),
+    ('s3','기사3','기사3','https://e.com/3','s','2026-12-22T07:00:00+09:00','q','ko','',-20,'악재','[]','2026-12-22T09:00:00+09:00'),
+    ('s4','기사4','기사4','https://e.com/4','s','2026-12-22T06:00:00+09:00','q','en','',0,'중립','[]','2026-12-22T09:00:00+09:00'),
+    ('s5','기사5','기사5','https://e.com/5','s','2026-12-22T05:00:00+09:00','q','en','',20,'호재','[]','2026-12-22T09:00:00+09:00'),
+    ('s6','기사6','기사6','https://e.com/6','s','2026-12-22T04:00:00+09:00','q','en','',-20,'악재','[]','2026-12-22T09:00:00+09:00')`);
+  db.exec(`INSERT OR REPLACE INTO market_signal (id, as_of_date, generated_at, price_basis, news_score, news_meta_json)
+           VALUES (1,'2026-12-22','2026-12-23T12:26:32+09:00',155900,-7.07,'{"count":5,"score":-7.07,"pos":1,"neg":1,"neu":3}')`);
+  const r = await jsonOf(await news.onRequestGet({ env, request: req('/api/news', { method: 'GET' }) }));
+  ok('scored_window = news_meta 분포(최신 5건 · 1/3/1) · total_count/counts = 전체 6건', r.status === 200 && r.j.total_count === 6 && r.j.counts.all === 6 && r.j.scored_window.count === 5 && r.j.scored_window.pos === 1 && r.j.scored_window.neu === 3 && r.j.scored_window.neg === 1 && r.j.scored_window.source === 'news_meta' && r.j.scored_window.as_of === '2026-12-23T12:26:32+09:00', JSON.stringify({ total: r.j.total_count, sw: r.j.scored_window }));
+  db.exec('DELETE FROM market_signal');
+  const r2 = await jsonOf(await news.onRequestGet({ env, request: req('/api/news', { method: 'GET' }) }));
+  ok('news_meta 없음 → 최신 80건 이내 행으로 scored_window 폴백(6건 · 2/2/2)', r2.status === 200 && r2.j.scored_window.count === 6 && r2.j.scored_window.pos === 2 && r2.j.scored_window.neu === 2 && r2.j.scored_window.neg === 2 && r2.j.scored_window.source === 'latest_rows', JSON.stringify(r2.j.scored_window));
+}
+
+// ---------------------------------------------------------------------------
+section('v2.2.0 /api/backtest — 저장 결과 ↔ 엔진 재계산·display_seed 일치');
+{
+  const { env, db } = makeEnv();
+  db.exec(`INSERT INTO backtest_runs (run_id, created_at, params_json, initial_capital, fee_guard_margin_pct, take_profit_pct, stop_loss_pct, start_date, end_date, trading_days, data_source, is_default)
+    VALUES ('default','2026-12-23T08:38:57+09:00','{"initial_capital":10000000,"fee_guard_margin_pct":1,"take_profit_pct":5,"stop_loss_pct":3,"pause_resume_days":10}',10000000,1,5,3,'2026-12-21','2026-12-22',2,'test',1)`);
+  db.exec(`INSERT INTO backtest_strategy_results (run_id, strategy_id, name, badge, initial_capital, final_value, net_profit_krw, return_pct, total_fees_krw, trade_count, win_rate_pct, mdd_pct, alpha_pct, final_grams, final_cash_krw, paused_during_test, pause_json)
+    VALUES ('default','buy_hold','단순 보유 · 기준선','기준선',10000000,7245018,-2754982,-27.55,21662,1,NULL,38.43,0,46,132038,0,NULL)`);
+  const days = [{ date: '2026-12-21', price: 157520, quant_score: 0, vol20_pct: 1.0 }, { date: '2026-12-22', price: 155900, quant_score: 0, vol20_pct: 1.0 }];
+  const baseOpts = { fee_guard_margin_pct: 1, take_profit_pct: 5, stop_loss_pct: 3, pause_resume_days: 10, slippage_enabled: true, slippage_pct: 0.05, slippage_min_krw: 10 };
+  const exp10 = runBacktest(days, { ...baseOpts, initial_capital: 10000000 });
+  const g0 = await jsonOf(await backtest.onRequestGet({ env, request: req('/api/backtest', { method: 'GET' }) }));
+  ok('미로그인: API results 4전략이 엔진 재계산과 완전 일치 (낡은 저장값 7,245,018 무시)', g0.status === 200 && g0.j.results_source === 'engine_recomputed' && g0.j.results.length === 4 && g0.j.results.every((x) => x.final_value === exp10.results[x.strategy_id].final_value && x.return_pct === exp10.results[x.strategy_id].return_pct && x.trade_count === exp10.results[x.strategy_id].trade_count && x.mdd_pct === exp10.results[x.strategy_id].mdd_pct), JSON.stringify(g0.j.results.map((x) => [x.strategy_id, x.final_value])));
+  const regBig = await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: 'qa_bt_align', password: 'pass1234', display_name: '백테스트정합', initial_seed: 50000000 } }) });
+  const rj = await regBig.json();
+  const c50 = (regBig.headers.get('Set-Cookie') || '').split(';')[0];
+  ok('qa_bt_align 50M 가입', regBig.status === 200 && !!c50 && rj.user && rj.user.username === 'qa_bt_align');
+  const b50 = await jsonOf(await backtest.onRequestGet({ env, request: req('/api/backtest', { method: 'GET', cookie: c50 }) }));
+  const exp50 = runBacktest(days, { ...baseOpts, initial_capital: 50000000 });
+  ok('로그인 50M: API results 4전략이 50M 엔진 재계산과 일치(초기자본 50,000,000)', b50.status === 200 && b50.j.display_seed === 50000000 && b50.j.results_source === 'engine_recomputed' && b50.j.results.every((x) => x.initial_capital === 50000000 && x.final_value === exp50.results[x.strategy_id].final_value && x.return_pct === exp50.results[x.strategy_id].return_pct && x.trade_count === exp50.results[x.strategy_id].trade_count), JSON.stringify(b50.j.results.map((x) => [x.strategy_id, x.initial_capital, x.final_value])));
+  ok('50M equity·trades 도 엔진 재계산 기준(첫 체결 grams·cash_after)', b50.j.equity.length === 2 && b50.j.equity[1].buy_hold === exp50.equity_curves.buy_hold[1].equity && b50.j.trades.length === exp50.trades.buy_hold.length && b50.j.trades[0].grams === exp50.trades.buy_hold[0].grams && b50.j.trades[0].cash_after === exp50.trades.buy_hold[0].cash_after, JSON.stringify({ eq: b50.j.equity[1], tr: b50.j.trades[0] }));
+}
+
+// ---------------------------------------------------------------------------
 section('버전 · health');
 {
   const health = await import('../functions/api/health.js');
   const h = await jsonOf(await health.onRequestGet({ env: {} }));
-  ok('/api/health version 2.1.3', h.status === 200 && h.j.version === '2.1.3', JSON.stringify(h.j));
+  ok('/api/health version 2.2.0', h.status === 200 && h.j.version === '2.2.0', JSON.stringify(h.j));
 }
 
 console.log(`\n${passed} assertions passed${process.exitCode ? ' (with failures)' : ''}`);

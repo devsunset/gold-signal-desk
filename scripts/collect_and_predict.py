@@ -447,32 +447,10 @@ def _strip_html(s: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# v2.2.0 뉴스 후처리 — 한글 제목(title_ko) 생성 + 중복 제거(정규화 제목·출처·±24시간)
+# 뉴스 후처리 — 중복 제거(정규화 제목·출처·±24시간)
+#   v2.2.2: 외부 번역 API(Google gtx·MyMemory) 호출 제거 — 신규 수집 뉴스의 title_ko 는
+#           항상 None(NULL)으로 두고 영문 뉴스는 원제를 그대로 표시한다(외부 번역 요청 0건).
 # ---------------------------------------------------------------------------
-_KOREAN_RE = re.compile(r"[가-힣]")
-_LATIN_RE = re.compile(r"[A-Za-z]")
-
-# 무료 번역 엔드포인트(키 불필요). 실패해도 수집은 멈추지 않고 title_ko 만 NULL 로 둔다.
-TRANSLATE_MAX_PER_RUN = 80
-TRANSLATE_TIMEOUT = 8
-_translation_cache: dict[str, str | None] = {}
-_translate_state = {"google": True, "mymemory_fail": 0}
-
-
-def korean_ratio(text: str) -> float:
-    """제목의 한글 비중(한글 글자 / 한글+라틴 글자). 0.3 이상이면 이미 한글 제목으로 본다."""
-    t = str(text or "")
-    ko = len(_KOREAN_RE.findall(t))
-    la = len(_LATIN_RE.findall(t))
-    if ko + la == 0:
-        return 0.0
-    return ko / float(ko + la)
-
-
-def is_korean_title(text: str) -> bool:
-    return korean_ratio(text) >= 0.3
-
-
 def normalize_news_title(title: str) -> str:
     """중복 비교용 정규화 제목 — NFKC·소문자·공백/구두점/말줄임 제거."""
     t = unicodedata.normalize("NFKC", _strip_html(title or "")).lower()
@@ -515,92 +493,6 @@ def dedupe_news_items(items: list[dict]) -> list[dict]:
             continue
         kept.append(it)
     return kept
-
-
-def _translate_google_gtx(title: str) -> str | None:
-    url = ("https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ko&dt=t&q="
-           + urllib.parse.quote(title))
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=TRANSLATE_TIMEOUT) as r:
-        data = json.loads(r.read().decode("utf-8", "replace"))
-    parts = data[0] if isinstance(data, list) and data else None
-    if not isinstance(parts, list):
-        return None
-    out = "".join(str(p[0]) for p in parts if isinstance(p, list) and p and p[0]).strip()
-    return out[:300] or None
-
-
-def _translate_mymemory(title: str) -> str | None:
-    url = "https://api.mymemory.translated.net/get?" + urllib.parse.urlencode({"q": title[:450], "langpair": "en|ko"})
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=TRANSLATE_TIMEOUT) as r:
-        data = json.loads(r.read().decode("utf-8", "replace"))
-    if data.get("quotaFinished"):
-        return None
-    txt = str((data.get("responseData") or {}).get("translatedText") or "").strip()
-    up = txt.upper()
-    if not txt or "MYMEMORY WARNING" in up or "QUERY LENGTH LIMIT" in up or "INVALID" in up[:20]:
-        return None
-    return txt[:300] or None
-
-
-def translate_title_to_ko(title: str, sleep_s: float = 0.12) -> str | None:
-    """영문 제목 → 한글 제목. 이미 한글이면 None. 실패해도 예외를 밖으로 던지지 않고 None 을 돌려준다."""
-    key = _strip_html(title or "").strip()
-    if not key or is_korean_title(key):
-        return None
-    if key in _translation_cache:
-        return _translation_cache[key]
-    out = None
-    for name, fn in (("google", _translate_google_gtx), ("mymemory", _translate_mymemory)):
-        try:
-            if name == "google" and not _translate_state["google"]:
-                continue
-            if name == "mymemory" and _translate_state["mymemory_fail"] >= 3:
-                continue
-            out = fn(key)
-            if out:
-                if name == "mymemory":
-                    _translate_state["mymemory_fail"] = 0
-                break
-            if name == "google":
-                _translate_state["google"] = False
-            else:
-                _translate_state["mymemory_fail"] += 1
-        except Exception:  # noqa: BLE001 — 무료 번역 실패는 무시하고 다음 수단/ NULL 폴백
-            if name == "google":
-                _translate_state["google"] = False
-            else:
-                _translate_state["mymemory_fail"] += 1
-        if name == "mymemory":
-            time.sleep(sleep_s)
-    _translation_cache[key] = out
-    return out
-
-
-def fill_title_ko(items: list[dict], max_n: int = TRANSLATE_MAX_PER_RUN) -> int:
-    """영문 제목(한글 비중이 낮은 제목)에 한글 제목 title_ko 를 채운다. 실패·초과분은 None 폴백."""
-    filled = 0
-    attempts = 0
-    for it in items:
-        existing = it.get("title_ko")
-        if existing and str(existing).strip():
-            it["title_ko"] = str(existing).strip()
-            filled += 1
-            continue
-        title = str(it.get("title") or "")
-        if is_korean_title(title):
-            it.setdefault("title_ko", None)
-            continue
-        if attempts >= max_n:
-            it.setdefault("title_ko", None)
-            continue
-        attempts += 1
-        ko = translate_title_to_ko(title)
-        it["title_ko"] = ko
-        if ko:
-            filled += 1
-    return filled
 
 
 def collect_news() -> list[dict]:
@@ -665,13 +557,9 @@ def collect_news() -> list[dict]:
     items = dedupe_news_items(items)
     items = items[:MAX_NEWS_ITEMS]
 
-    # v2.2.0 — 영문 제목 한글 제목(title_ko) 생성. 실패해도 수집은 계속(NULL 폴백).
-    try:
-        fill_title_ko(items)
-    except Exception as e:  # noqa: BLE001
-        print(f"[news] title_ko 생성 건너뜀: {e}", file=sys.stderr)
-        for it in items:
-            it.setdefault("title_ko", None)
+    # v2.2.2 — 외부 번역 API 미사용: 신규 수집 뉴스의 title_ko 는 항상 NULL(영문 뉴스는 원제 표시).
+    for it in items:
+        it["title_ko"] = None
 
     # 선택: LLM(Gemini/Groq)으로 상위 20건 요약·감성 보강 (실패해도 휴리스틱 유지)
     try:
@@ -742,7 +630,7 @@ def enrich_with_llm(items: list[dict]) -> None:
 
 
 def upsert_news(store: Store, items: list[dict]) -> int:
-    """뉴스 저장(v2.2.0: title_ko 포함 + 정규화 제목·출처·±24시간 중복 기사는 저장하지 않음)."""
+    """뉴스 저장(v2.2.2: 신규 수집 title_ko 는 항상 NULL + 정규화 제목·출처·±24시간 중복 기사는 저장하지 않음)."""
     if not items:
         return 0
     try:
@@ -769,7 +657,9 @@ def upsert_news(store: Store, items: list[dict]) -> int:
         return 0
     cols = ["url_hash", "title", "title_ko", "link", "source", "published_at", "query", "lang", "summary",
             "sentiment_score", "sentiment_label", "keywords", "collected_at"]
-    return store.multi_insert("news", cols, [[it.get(c) for c in cols] for it in kept], chunk=20)
+    # title_ko 컬럼은 스키마 하위호환으로 유지하되, 신규 수집분은 외부 번역 없이 항상 NULL 로 저장한다.
+    rows = [[(None if c == "title_ko" else it.get(c)) for c in cols] for it in kept]
+    return store.multi_insert("news", cols, rows, chunk=20)
 
 
 # ---------------------------------------------------------------------------

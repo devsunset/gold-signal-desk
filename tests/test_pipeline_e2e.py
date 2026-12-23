@@ -743,7 +743,6 @@ class TestV220LateGuardAndNews(unittest.TestCase):
             "fetch_live_quote": cp.fetch_live_quote,
             "now_kst": cp.now_kst,
             "DATA_DIR": cp.DATA_DIR,
-            "translate_title_to_ko": cp.translate_title_to_ko,
         }
         self.store = make_store(self.tmp.name)
         self.now = [kst_at(FIRST, 8, 30)]
@@ -760,14 +759,10 @@ class TestV220LateGuardAndNews(unittest.TestCase):
         cp.build_daily_rows = self._fake_rows
         cp.collect_news = lambda: [dict(x) for x in self.news]
         cp.fetch_live_quote = self._fake_quote
-        cp._translation_cache.clear()
-        cp._translate_state.update({"google": True, "mymemory_fail": 0})
-        cp.translate_title_to_ko = lambda title, sleep_s=0.0: "번역된 영문 제목"
 
     def tearDown(self):
         for k, v in self._orig.items():
             setattr(cp, k, v)
-        cp._translation_cache.clear()
         self.store.close()
         self.tmp.cleanup()
 
@@ -876,27 +871,93 @@ class TestV220LateGuardAndNews(unittest.TestCase):
         kept = cp.dedupe_news_items(items)
         self.assertEqual(sorted(x["url_hash"] for x in kept), ["h1", "h3", "h4"])
 
-    def test_news_title_ko_fill_and_duplicate_skip_on_upsert(self):
+    def test_news_title_ko_always_none_and_no_external_translate(self):
+        """v2.2.2 — 외부 번역 API 제거: 신규 수집 title_ko 는 항상 None, 번역 모듈/엔드포인트 잔존 없음."""
+        for name in ("translate_title_to_ko", "_translate_google_gtx", "_translate_mymemory", "fill_title_ko"):
+            self.assertFalse(hasattr(cp, name), f"{name} 가 제거되어야 함")
+        src = (ROOT / "scripts" / "collect_and_predict.py").read_text(encoding="utf-8")
+        self.assertNotIn("translate.googleapis.com", src)
+        self.assertNotIn("api.mymemory.translated.net", src)
+        self.assertFalse((ROOT / "scripts" / "backfill_title_ko.py").exists())
+
+        # 실제 collect_news 경로: 영문/한글 제목 모두 title_ko=None, urllib.request.urlopen(번역 호출) 0건
+        orig_collect = self._orig["collect_news"]
+        orig_http = cp.http_get_bytes
+        orig_enrich = cp.enrich_with_llm
+        orig_urlopen = cp.urllib.request.urlopen
+        orig_sleep = cp.time.sleep
+        calls = []
+        rss = (
+            "<rss version='2.0'><channel><title>t</title>"
+            "<item><title>Gold prices rise on weaker dollar - TestWire</title>"
+            "<link>https://example.com/news/en-1</link><source>TestWire</source>"
+            "<pubDate>Mon, 14 Dec 2026 00:00:00 GMT</pubDate></item>"
+            "<item><title>금값 소폭 상승하며 횡보</title>"
+            "<link>https://example.com/news/ko-1</link><source>연합</source>"
+            "<pubDate>Mon, 14 Dec 2026 01:00:00 GMT</pubDate></item>"
+            "</channel></rss>"
+        ).encode("utf-8")
+
+        def _no_urlopen(req, *a, **k):
+            calls.append(getattr(req, "full_url", str(req)))
+            raise AssertionError(f"외부 번역 요청이 발생했습니다: {calls[-1]}")
+
+        cp.http_get_bytes = lambda url, retries=2, timeout=25: rss
+        cp.enrich_with_llm = lambda items: None
+        cp.urllib.request.urlopen = _no_urlopen
+        cp.time.sleep = lambda s: None
+        try:
+            items = orig_collect()
+        finally:
+            cp.http_get_bytes = orig_http
+            cp.enrich_with_llm = orig_enrich
+            cp.urllib.request.urlopen = orig_urlopen
+            cp.time.sleep = orig_sleep
+        self.assertEqual(calls, [])
+        titles = {it["title"] for it in items}
+        self.assertIn("Gold prices rise on weaker dollar", titles)
+        self.assertIn("금값 소폭 상승하며 횡보", titles)
+        self.assertTrue(all("title_ko" in it and it["title_ko"] is None for it in items))
+
+    def test_news_title_ko_none_and_duplicate_skip_on_upsert(self):
         items = [
-            {"url_hash": "n-en", "title": "Gold prices rise on weaker dollar", "link": "https://e.com/1", "source": "Wire",
+            {"url_hash": "n-en", "title": "Gold prices rise on weaker dollar", "title_ko": "이전 번역", "link": "https://e.com/1", "source": "Wire",
              "published_at": "2026-12-14T00:00:00+00:00", "query": "gold", "lang": "en", "summary": "", "sentiment_score": 5.0,
              "sentiment_label": "중립", "keywords": "[]", "collected_at": "2026-12-14T08:30:00+09:00"},
             {"url_hash": "n-ko", "title": "금값 소폭 상승하며 횡보", "link": "https://e.com/2", "source": "연합",
              "published_at": "2026-12-14T01:00:00+00:00", "query": "금값", "lang": "ko", "summary": "", "sentiment_score": 0.0,
              "sentiment_label": "중립", "keywords": "[]", "collected_at": "2026-12-14T08:30:00+09:00"},
         ]
-        self.assertEqual(cp.fill_title_ko(items), 1)
-        self.assertEqual(items[0]["title_ko"], "번역된 영문 제목")
-        self.assertIsNone(items[1]["title_ko"])
         n = cp.upsert_news(self.store, items)
         self.assertEqual(n, 2)
         rows = {r["url_hash"]: r for r in self.store.query("SELECT url_hash, title, title_ko FROM news")}
-        self.assertEqual(rows["n-en"]["title_ko"], "번역된 영문 제목")
+        self.assertIsNone(rows["n-en"]["title_ko"])
         self.assertIsNone(rows["n-ko"]["title_ko"])
         # 같은 기사가 다른 링크(url_hash)·표기 변형으로 다시 들어오면 중복 저장하지 않는다
         dup = dict(items[0], url_hash="n-en-dup", title="Gold prices rise on weaker dollar!", published_at="2026-12-14T05:00:00+00:00")
         self.assertEqual(cp.upsert_news(self.store, [dup]), 0)
         self.assertEqual(self.store.query("SELECT COUNT(*) AS n FROM news")[0]["n"], 2)
+
+    def test_premarket_news_pipeline_makes_zero_external_translate_requests(self):
+        """v2.2.2 — 파이프라인(premarket) 뉴스 수집 저장 경로에서 외부 번역 요청 0건 · title_ko NULL."""
+        orig_urlopen = cp.urllib.request.urlopen
+        calls = []
+
+        def _rec(req, *a, **k):
+            calls.append(getattr(req, "full_url", str(req)))
+            raise AssertionError(f"파이프라인 외부 요청이 발생했습니다: {calls[-1]}")
+
+        cp.urllib.request.urlopen = _rec
+        try:
+            out = cp.cmd_premarket(self.store, FIRST)
+        finally:
+            cp.urllib.request.urlopen = orig_urlopen
+        self.assertEqual(out["signal"], "hold")
+        self.assertEqual(calls, [])
+        rows = self.store.query("SELECT title, title_ko FROM news")
+        self.assertTrue(rows)
+        self.assertIn("Gold holds steady ahead of data", {r["title"] for r in rows})
+        self.assertTrue(all(r["title_ko"] is None for r in rows))
 
 
 if __name__ == "__main__":

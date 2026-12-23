@@ -1214,7 +1214,9 @@ section('버전 · health');
 {
   const health = await import('../functions/api/health.js');
   const h = await jsonOf(await health.onRequestGet({ env: {} }));
-  ok('/api/health version 2.2.1', h.status === 200 && h.j.version === '2.2.1', JSON.stringify(h.j));
+  ok('/api/health version 2.2.2', h.status === 200 && h.j.version === '2.2.2', JSON.stringify(h.j));
+  const idxHtml = readFileSync(join(root, 'public/index.html'), 'utf8');
+  ok('index.html 푸터·정적 자산 ?v=2.2.2', idxHtml.includes('GOLD SIGNAL DESK v2.2.2') && idxHtml.includes('/app.js?v=2.2.2') && idxHtml.includes('/styles.css?v=2.2.2') && !idxHtml.includes('?v=2.2.1') && !idxHtml.includes('GOLD SIGNAL DESK v2.2.1'), 'footer/version mismatch');
 }
 
 console.log(`\n${passed} assertions passed${process.exitCode ? ' (with failures)' : ''}`);

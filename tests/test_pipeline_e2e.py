@@ -18,9 +18,12 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import sys
 import tempfile
 import unittest
+import urllib.error
+import urllib.parse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -69,6 +72,67 @@ def make_store(tmpdir: str) -> Store:
     cp.ensure_forward_accounts(store, FIRST, now="2026-12-14T08:00:00+09:00")
     cp.ensure_risk_rules(store, now="2026-12-14T08:00:00+09:00")
     return store
+
+
+class _FakeUrlopenResponse:
+    """urlopen 모의 응답 — read()·컨텍스트 매니저 지원."""
+
+    def __init__(self, payload):
+        self._raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def read(self):
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _query_value(url: str, name: str = "q") -> str:
+    """요청 URL 의 쿼리 파라미터 값을 디코딩해 돌려준다(gtx·MyMemory 모의 응답용)."""
+    return urllib.parse.parse_qs(urllib.parse.urlparse(url).query)[name][0]
+
+
+def _gtx_translated_payload(q: str) -> list:
+    """gtx 응답 형식([[[번역문, 원문, ...]]]) — 입력 줄 수와 같은 줄 수로 번역해 돌려준다."""
+    lines = q.split("\n")
+    translated = "\n".join(f"번역 {i + 1}: {line}" for i, line in enumerate(lines))
+    return [[[translated, q, None, None, 10]], None, "en"]
+
+
+def _news_item(i, title: str, **over) -> dict:
+    item = {
+        "url_hash": f"en-{i}", "title": title, "link": f"https://example.com/news/en-{i}",
+        "source": "TestWire", "published_at": "2026-12-14T00:00:00+00:00", "query": "gold price forecast",
+        "lang": "en", "summary": "", "sentiment_score": 0.0, "sentiment_label": "중립",
+        "keywords": "[]", "collected_at": "2026-12-14T08:30:00+09:00",
+    }
+    item.update(over)
+    return item
+
+
+# 영문 3건 + 한국어 2건이 섞인 Google News RSS 모의 응답 (2026-12-14 발행)
+_MIXED_RSS = (
+    "<rss version='2.0'><channel><title>t</title>"
+    "<item><title>Gold prices rise on weaker dollar - TestWire</title>"
+    "<link>https://example.com/news/en-1</link><source>TestWire</source>"
+    "<pubDate>Mon, 14 Dec 2026 00:00:00 GMT</pubDate></item>"
+    "<item><title>금값 소폭 상승하며 횡보</title>"
+    "<link>https://example.com/news/ko-1</link><source>연합</source>"
+    "<pubDate>Mon, 14 Dec 2026 01:00:00 GMT</pubDate></item>"
+    "<item><title>Fed holds rates steady as inflation cools - TestWire</title>"
+    "<link>https://example.com/news/en-2</link><source>TestWire</source>"
+    "<pubDate>Mon, 14 Dec 2026 02:00:00 GMT</pubDate></item>"
+    "<item><title>국제 금 가격 전망과 달러 흐름</title>"
+    "<link>https://example.com/news/ko-2</link><source>연합</source>"
+    "<pubDate>Mon, 14 Dec 2026 03:00:00 GMT</pubDate></item>"
+    "<item><title>Dollar index slips after jobs report - TestWire</title>"
+    "<link>https://example.com/news/en-3</link><source>TestWire</source>"
+    "<pubDate>Mon, 14 Dec 2026 04:00:00 GMT</pubDate></item>"
+    "</channel></rss>"
+).encode("utf-8")
 
 
 class TestPipelineE2E(unittest.TestCase):
@@ -871,41 +935,217 @@ class TestV220LateGuardAndNews(unittest.TestCase):
         kept = cp.dedupe_news_items(items)
         self.assertEqual(sorted(x["url_hash"] for x in kept), ["h1", "h3", "h4"])
 
-    def test_news_title_ko_always_none_and_no_external_translate(self):
-        """v2.2.2 — 외부 번역 API 제거: 신규 수집 title_ko 는 항상 None, 번역 모듈/엔드포인트 잔존 없음."""
-        for name in ("translate_title_to_ko", "_translate_google_gtx", "_translate_mymemory", "fill_title_ko"):
-            self.assertFalse(hasattr(cp, name), f"{name} 가 제거되어야 함")
-        src = (ROOT / "scripts" / "collect_and_predict.py").read_text(encoding="utf-8")
-        self.assertNotIn("translate.googleapis.com", src)
-        self.assertNotIn("api.mymemory.translated.net", src)
-        self.assertFalse((ROOT / "scripts" / "backfill_title_ko.py").exists())
+    def test_news_title_ko_batch_15_in_one_call_and_order_preserved(self):
+        """v2.2.3 — 영문 15건을 입력하면 HTTP 호출 1회(배치)로 묶어 순서대로 title_ko 매핑."""
+        cp.reset_translate_state(clear_cache=True)
+        titles = [f"Gold market briefing {i + 1}: prices, dollar and Treasury yields move" for i in range(15)]
+        items = [_news_item(i, t) for i, t in enumerate(titles)]
+        orig_urlopen = cp.urllib.request.urlopen
+        calls: list[str] = []
 
-        # 실제 collect_news 경로: 영문/한글 제목 모두 title_ko=None, urllib.request.urlopen(번역 호출) 0건
+        def _fake_urlopen(req, timeout=0):
+            url = req.full_url
+            calls.append(url)
+            if "translate.googleapis.com" not in url:
+                raise AssertionError(f"예상치 못한 HTTP 호출: {url}")
+            return _FakeUrlopenResponse(_gtx_translated_payload(_query_value(url)))
+
+        cp.urllib.request.urlopen = _fake_urlopen
+        try:
+            filled = cp.fill_title_ko_batch(items)
+        finally:
+            cp.urllib.request.urlopen = orig_urlopen
+        self.assertEqual(len(calls), 1, "영문 15건은 배치 1회 호출로 번역해야 함")
+        self.assertEqual(filled, 15)
+        self.assertEqual([it["title_ko"] for it in items],
+                         [f"번역 {i + 1}: {t}" for i, t in enumerate(titles)])
+        st = cp.get_translate_stats()
+        self.assertEqual((st["translate_api_calls"], st["translate_chunks"], st["translate_items"],
+                          st["translate_translated"], st["translate_failed"]), (1, 1, 15, 15, 0))
+        # 같은 제목이 다시 들어오면 캐시로 추가 HTTP 호출 0회
+        again = [_news_item(f"again-{i}", t) for i, t in enumerate(titles)]
+        cp.urllib.request.urlopen = _fake_urlopen
+        try:
+            self.assertEqual(cp.fill_title_ko_batch(again), 15)
+        finally:
+            cp.urllib.request.urlopen = orig_urlopen
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(cp.get_translate_stats()["translate_cache_hits"], 15)
+
+    def test_news_title_ko_chunking_splits_above_20_items(self):
+        """v2.2.3 — 영문 25건은 청크(최대 20건) 2개로 나눠 호출 2회 · 순서 매핑 유지."""
+        cp.reset_translate_state(clear_cache=True)
+        titles = [f"Gold headline number {i + 1}" for i in range(25)]
+        items = [_news_item(i, t) for i, t in enumerate(titles)]
+        orig_urlopen = cp.urllib.request.urlopen
+        calls: list[str] = []
+        batch_sizes: list[int] = []
+
+        def _fake_urlopen(req, timeout=0):
+            url = req.full_url
+            calls.append(url)
+            q = _query_value(url)
+            batch_sizes.append(len(q.split("\n")))
+            return _FakeUrlopenResponse(_gtx_translated_payload(q))
+
+        cp.urllib.request.urlopen = _fake_urlopen
+        try:
+            filled = cp.fill_title_ko_batch(items)
+        finally:
+            cp.urllib.request.urlopen = orig_urlopen
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(batch_sizes, [20, 5])
+        self.assertEqual(filled, 25)
+        self.assertEqual([it["title_ko"] for it in items[:2]], ["번역 1: Gold headline number 1", "번역 2: Gold headline number 2"])
+        self.assertEqual(items[20]["title_ko"], "번역 1: Gold headline number 21")
+        self.assertEqual(cp.get_translate_stats()["translate_api_calls"], 2)
+
+    def test_news_title_ko_korean_titles_excluded_from_translate(self):
+        """v2.2.3 — 한국어 제목은 번역 API 호출 대상에서 제외하고 title_ko=None 유지."""
+        cp.reset_translate_state(clear_cache=True)
+        items = [
+            _news_item("k1", "금값 소폭 상승하며 횡보", lang="ko", query="금값 전망"),
+            _news_item("k2", "Gold prices rise on weaker dollar"),
+            _news_item("k3", "국제 금 가격 전망과 달러 흐름", lang="ko", query="국제 금 가격"),
+            _news_item("k4", "Fed holds rates steady as inflation cools"),
+        ]
+        orig_urlopen = cp.urllib.request.urlopen
+        calls: list[str] = []
+
+        def _fake_urlopen(req, timeout=0):
+            calls.append(req.full_url)
+            return _FakeUrlopenResponse(_gtx_translated_payload(_query_value(req.full_url)))
+
+        cp.urllib.request.urlopen = _fake_urlopen
+        try:
+            filled = cp.fill_title_ko_batch(items)
+        finally:
+            cp.urllib.request.urlopen = orig_urlopen
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(_query_value(calls[0]).split("\n"),
+                         ["Gold prices rise on weaker dollar", "Fed holds rates steady as inflation cools"])
+        self.assertEqual(filled, 2)
+        self.assertIsNone(items[0]["title_ko"])
+        self.assertEqual(items[1]["title_ko"], "번역 1: Gold prices rise on weaker dollar")
+        self.assertIsNone(items[2]["title_ko"])
+        self.assertEqual(items[3]["title_ko"], "번역 2: Fed holds rates steady as inflation cools")
+        self.assertEqual(cp.get_translate_stats()["translate_items"], 2)
+
+    def test_news_title_ko_line_mismatch_splits_and_only_failed_items_none(self):
+        """v2.2.3 — 줄 수 불일치 → 청크 절반 분할 재시도 → MyMemory 실패 시 실패 건만 None, 파이프라인 계속."""
+        cp.reset_translate_state(clear_cache=True)
+        titles = [f"Gold headline {i + 1} on rate path" for i in range(4)]
+        items = [_news_item(i, t) for i, t in enumerate(titles)]
+        orig_urlopen = cp.urllib.request.urlopen
+        calls: list[str] = []
+
+        def _one_line_payload(lines):
+            q = "\n".join(lines)
+            return [[[f"줄 하나만 {lines[0]}", q, None, None, 10]], None, "en"]
+
+        def _fake_urlopen(req, timeout=0):
+            url = req.full_url
+            calls.append(url)
+            lines = _query_value(url).split("\n")
+            if "translate.googleapis.com" in url:
+                if len(lines) == 2 and lines[0].startswith("Gold headline 1"):
+                    return _FakeUrlopenResponse(_gtx_translated_payload("\n".join(lines)))
+                return _FakeUrlopenResponse(_one_line_payload(lines))  # 줄 수 불일치
+            # MyMemory 폴백은 오늘 한도 소진(429) 시뮬레이션
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+
+        cp.urllib.request.urlopen = _fake_urlopen
+        try:
+            filled = cp.fill_title_ko_batch(items)
+            n = cp.upsert_news(self.store, items)  # 파이프라인이 예외 없이 계속
+        finally:
+            cp.urllib.request.urlopen = orig_urlopen
+        self.assertEqual(filled, 2)
+        self.assertEqual(n, 4)
+        rows = {r["url_hash"]: r for r in self.store.query("SELECT url_hash, title_ko FROM news")}
+        self.assertEqual(rows["en-0"]["title_ko"], "번역 1: Gold headline 1 on rate path")
+        self.assertEqual(rows["en-1"]["title_ko"], "번역 2: Gold headline 2 on rate path")
+        self.assertIsNone(rows["en-2"]["title_ko"])
+        self.assertIsNone(rows["en-3"]["title_ko"])
+        st = cp.get_translate_stats()
+        self.assertEqual((st["translate_items"], st["translate_translated"], st["translate_failed"]), (4, 2, 2))
+        # 호출: gtx 1(4건 불일치) + gtx 2(절반 분할) + MyMemory 1(429) = 4회 (1건당 1회 호출 아님)
+        self.assertEqual(len([u for u in calls if "translate.googleapis.com" in u]), 3)
+        self.assertEqual(len([u for u in calls if "api.mymemory.translated.net" in u]), 1)
+        self.assertEqual(st["translate_api_calls"], 4)
+
+    def test_news_title_ko_google_429_falls_back_to_mymemory_batch(self):
+        """v2.2.3 — Google gtx 429 실패 시 MyMemory 폴백도 배치 1회 호출로 번역."""
+        cp.reset_translate_state(clear_cache=True)
+        titles = [f"Gold headline {i + 1}" for i in range(5)]
+        items = [_news_item(i, t) for i, t in enumerate(titles)]
+        orig_urlopen = cp.urllib.request.urlopen
+        calls: list[str] = []
+
+        def _fake_urlopen(req, timeout=0):
+            url = req.full_url
+            calls.append(url)
+            if "translate.googleapis.com" in url:
+                raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+            lines = _query_value(url).split("\n")
+            txt = "\n".join(f"메모리 번역 {i + 1}: {ln}" for i, ln in enumerate(lines))
+            return _FakeUrlopenResponse({"responseData": {"translatedText": txt}, "quotaFinished": None})
+
+        cp.urllib.request.urlopen = _fake_urlopen
+        try:
+            filled = cp.fill_title_ko_batch(items)
+        finally:
+            cp.urllib.request.urlopen = orig_urlopen
+        self.assertEqual(filled, 5)
+        self.assertEqual([it["title_ko"] for it in items],
+                         [f"메모리 번역 {i + 1}: {t}" for i, t in enumerate(titles)])
+        self.assertEqual(len([u for u in calls if "translate.googleapis.com" in u]), 1)
+        self.assertEqual(len([u for u in calls if "api.mymemory.translated.net" in u]), 1)
+        st = cp.get_translate_stats()
+        self.assertEqual((st["translate_api_calls"], st["translate_translated"], st["translate_failed"]), (2, 5, 0))
+
+    def test_news_title_ko_upsert_saves_generated_and_preserves_existing(self):
+        """v2.2.3 — upsert_news 는 생성된 title_ko 를 저장하고 기존 title_ko 를 NULL로 덮어쓰지 않는다."""
+        self.store.execute(
+            "INSERT INTO news (url_hash, title, title_ko, link, source, published_at, collected_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("n-existing", "Gold prices rise on weaker dollar", "기존 번역", "https://e.com/1", "Wire",
+             "2026-12-14T00:00:00+00:00", "2026-12-14T08:30:00+09:00"))
+        items = [
+            _news_item("n-existing", "Gold prices rise on weaker dollar", url_hash="n-existing", link="https://e.com/1", source="Wire", title_ko=None),
+            _news_item("n-new", "Fed holds rates steady as inflation cools", url_hash="n-new", link="https://e.com/2", source="Wire", title_ko="새 번역"),
+            _news_item("n-ko", "금값 소폭 상승하며 횡보", url_hash="n-ko", link="https://e.com/3", source="연합", lang="ko", title_ko=None),
+        ]
+        n = cp.upsert_news(self.store, items)
+        self.assertEqual(n, 3)
+        rows = {r["url_hash"]: r for r in self.store.query("SELECT url_hash, title, title_ko FROM news")}
+        self.assertEqual(rows["n-existing"]["title_ko"], "기존 번역")   # NULL 덮어쓰기 금지 · 기존 보존
+        self.assertEqual(rows["n-new"]["title_ko"], "새 번역")          # 생성된 title_ko 저장
+        self.assertIsNone(rows["n-ko"]["title_ko"])
+        # 같은 기사가 다른 링크(url_hash)·표기 변형으로 다시 들어오면 중복 저장하지 않는다
+        dup = dict(items[1], url_hash="n-new-dup", title="Fed holds rates steady as inflation cools!",
+                   published_at="2026-12-14T05:00:00+00:00")
+        self.assertEqual(cp.upsert_news(self.store, [dup]), 0)
+        self.assertEqual(self.store.query("SELECT COUNT(*) AS n FROM news")[0]["n"], 3)
+
+    def test_collect_news_batch_translates_english_and_skips_korean(self):
+        """v2.2.3 — 실제 collect_news 경로: 영문 3건 배치 1회 호출 · 한국어 2건 제외 · upsert 저장."""
         orig_collect = self._orig["collect_news"]
         orig_http = cp.http_get_bytes
         orig_enrich = cp.enrich_with_llm
         orig_urlopen = cp.urllib.request.urlopen
         orig_sleep = cp.time.sleep
-        calls = []
-        rss = (
-            "<rss version='2.0'><channel><title>t</title>"
-            "<item><title>Gold prices rise on weaker dollar - TestWire</title>"
-            "<link>https://example.com/news/en-1</link><source>TestWire</source>"
-            "<pubDate>Mon, 14 Dec 2026 00:00:00 GMT</pubDate></item>"
-            "<item><title>금값 소폭 상승하며 횡보</title>"
-            "<link>https://example.com/news/ko-1</link><source>연합</source>"
-            "<pubDate>Mon, 14 Dec 2026 01:00:00 GMT</pubDate></item>"
-            "</channel></rss>"
-        ).encode("utf-8")
+        calls: list[str] = []
 
-        def _no_urlopen(req, *a, **k):
-            calls.append(getattr(req, "full_url", str(req)))
-            raise AssertionError(f"외부 번역 요청이 발생했습니다: {calls[-1]}")
+        def _fake_urlopen(req, timeout=0):
+            calls.append(req.full_url)
+            return _FakeUrlopenResponse(_gtx_translated_payload(_query_value(req.full_url)))
 
-        cp.http_get_bytes = lambda url, retries=2, timeout=25: rss
+        cp.http_get_bytes = lambda url, retries=2, timeout=25: _MIXED_RSS
         cp.enrich_with_llm = lambda items: None
-        cp.urllib.request.urlopen = _no_urlopen
+        cp.urllib.request.urlopen = _fake_urlopen
         cp.time.sleep = lambda s: None
+        cp.reset_translate_state(clear_cache=True)
         try:
             items = orig_collect()
         finally:
@@ -913,50 +1153,81 @@ class TestV220LateGuardAndNews(unittest.TestCase):
             cp.enrich_with_llm = orig_enrich
             cp.urllib.request.urlopen = orig_urlopen
             cp.time.sleep = orig_sleep
-        self.assertEqual(calls, [])
-        titles = {it["title"] for it in items}
-        self.assertIn("Gold prices rise on weaker dollar", titles)
-        self.assertIn("금값 소폭 상승하며 횡보", titles)
-        self.assertTrue(all("title_ko" in it and it["title_ko"] is None for it in items))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(_query_value(calls[0]).split("\n"),
+                         ["Dollar index slips after jobs report", "Fed holds rates steady as inflation cools",
+                          "Gold prices rise on weaker dollar"])
+        by_title = {it["title"]: it for it in items}
+        self.assertEqual(by_title["Gold prices rise on weaker dollar"]["title_ko"], "번역 3: Gold prices rise on weaker dollar")
+        self.assertEqual(by_title["Fed holds rates steady as inflation cools"]["title_ko"], "번역 2: Fed holds rates steady as inflation cools")
+        self.assertEqual(by_title["Dollar index slips after jobs report"]["title_ko"], "번역 1: Dollar index slips after jobs report")
+        self.assertIsNone(by_title["금값 소폭 상승하며 횡보"]["title_ko"])
+        self.assertIsNone(by_title["국제 금 가격 전망과 달러 흐름"]["title_ko"])
+        st = cp.get_translate_stats()
+        self.assertEqual((st["translate_api_calls"], st["translate_chunks"], st["translate_items"],
+                          st["translate_translated"]), (1, 1, 3, 3))
+        self.assertEqual(cp.upsert_news(self.store, items), 5)
+        rows = {r["title"]: r["title_ko"] for r in self.store.query("SELECT title, title_ko FROM news")}
+        self.assertEqual(rows["Gold prices rise on weaker dollar"], "번역 3: Gold prices rise on weaker dollar")
+        self.assertIsNone(rows["금값 소폭 상승하며 횡보"])
 
-    def test_news_title_ko_none_and_duplicate_skip_on_upsert(self):
-        items = [
-            {"url_hash": "n-en", "title": "Gold prices rise on weaker dollar", "title_ko": "이전 번역", "link": "https://e.com/1", "source": "Wire",
-             "published_at": "2026-12-14T00:00:00+00:00", "query": "gold", "lang": "en", "summary": "", "sentiment_score": 5.0,
-             "sentiment_label": "중립", "keywords": "[]", "collected_at": "2026-12-14T08:30:00+09:00"},
-            {"url_hash": "n-ko", "title": "금값 소폭 상승하며 횡보", "link": "https://e.com/2", "source": "연합",
-             "published_at": "2026-12-14T01:00:00+00:00", "query": "금값", "lang": "ko", "summary": "", "sentiment_score": 0.0,
-             "sentiment_label": "중립", "keywords": "[]", "collected_at": "2026-12-14T08:30:00+09:00"},
-        ]
-        n = cp.upsert_news(self.store, items)
-        self.assertEqual(n, 2)
-        rows = {r["url_hash"]: r for r in self.store.query("SELECT url_hash, title, title_ko FROM news")}
-        self.assertIsNone(rows["n-en"]["title_ko"])
-        self.assertIsNone(rows["n-ko"]["title_ko"])
-        # 같은 기사가 다른 링크(url_hash)·표기 변형으로 다시 들어오면 중복 저장하지 않는다
-        dup = dict(items[0], url_hash="n-en-dup", title="Gold prices rise on weaker dollar!", published_at="2026-12-14T05:00:00+00:00")
-        self.assertEqual(cp.upsert_news(self.store, [dup]), 0)
-        self.assertEqual(self.store.query("SELECT COUNT(*) AS n FROM news")[0]["n"], 2)
-
-    def test_premarket_news_pipeline_makes_zero_external_translate_requests(self):
-        """v2.2.2 — 파이프라인(premarket) 뉴스 수집 저장 경로에서 외부 번역 요청 0건 · title_ko NULL."""
+    def _run_premarket_with_mixed_rss(self, urlopen_fn):
+        orig_collect = self._orig["collect_news"]
+        orig_http = cp.http_get_bytes
+        orig_enrich = cp.enrich_with_llm
         orig_urlopen = cp.urllib.request.urlopen
-        calls = []
-
-        def _rec(req, *a, **k):
-            calls.append(getattr(req, "full_url", str(req)))
-            raise AssertionError(f"파이프라인 외부 요청이 발생했습니다: {calls[-1]}")
-
-        cp.urllib.request.urlopen = _rec
+        orig_sleep = cp.time.sleep
+        self.now[0] = kst_at(FIRST, 8, 30)
+        cp.collect_news = orig_collect
+        cp.http_get_bytes = lambda url, retries=2, timeout=25: _MIXED_RSS
+        cp.enrich_with_llm = lambda items: None
+        cp.urllib.request.urlopen = urlopen_fn
+        cp.time.sleep = lambda s: None
+        cp.reset_translate_state(clear_cache=True)
         try:
-            out = cp.cmd_premarket(self.store, FIRST)
+            return cp.cmd_premarket(self.store, FIRST)
         finally:
+            cp.collect_news = lambda: [dict(x) for x in self.news]
+            cp.http_get_bytes = orig_http
+            cp.enrich_with_llm = orig_enrich
             cp.urllib.request.urlopen = orig_urlopen
+            cp.time.sleep = orig_sleep
+
+    def test_premarket_pipeline_batches_translation_and_logs_call_count(self):
+        """v2.2.3 — premarket 파이프라인: 영문 3건 배치 1회 호출 · summary.translate_api_calls=1 · DB 저장."""
+        calls: list[str] = []
+
+        def _fake_urlopen(req, timeout=0):
+            calls.append(req.full_url)
+            return _FakeUrlopenResponse(_gtx_translated_payload(_query_value(req.full_url)))
+
+        out = self._run_premarket_with_mixed_rss(_fake_urlopen)
         self.assertEqual(out["signal"], "hold")
-        self.assertEqual(calls, [])
+        self.assertEqual(out["translate_api_calls"], 1)
+        self.assertEqual(out["translate_items"], 3)
+        self.assertEqual(out["translate_chunks"], 1)
+        self.assertEqual(len(calls), 1, "영문 3건 → 배치 1회 호출 (1건당 1회 아님)")
+        row = self.store.query("SELECT summary FROM pipeline_runs WHERE job='premarket' ORDER BY id DESC LIMIT 1")[0]
+        self.assertEqual(json.loads(row["summary"])["translate_api_calls"], 1)
+        rows = {r["title"]: r["title_ko"] for r in self.store.query("SELECT title, title_ko FROM news")}
+        self.assertEqual(rows["Dollar index slips after jobs report"], "번역 1: Dollar index slips after jobs report")
+        self.assertIsNone(rows["국제 금 가격 전망과 달러 흐름"])
+
+    def test_premarket_pipeline_survives_translate_outage(self):
+        """v2.2.3 — gtx·MyMemory 모두 실패해도 파이프라인 계속 · 실패 건 title_ko=None · 호출은 2회에서 멈춤."""
+        calls: list[str] = []
+
+        def _failing_urlopen(req, timeout=0):
+            calls.append(req.full_url)
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+
+        out = self._run_premarket_with_mixed_rss(_failing_urlopen)
+        self.assertEqual(out["signal"], "hold")
+        self.assertEqual(out["translate_api_calls"], 2)   # gtx 1회 실패 → MyMemory 1회 실패 → 이후 호출 생략
+        self.assertEqual(out["translate_failed"], 3)
+        self.assertEqual(len(calls), 2)
         rows = self.store.query("SELECT title, title_ko FROM news")
-        self.assertTrue(rows)
-        self.assertIn("Gold holds steady ahead of data", {r["title"] for r in rows})
+        self.assertEqual(len(rows), 5)
         self.assertTrue(all(r["title_ko"] is None for r in rows))
 
 

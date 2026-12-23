@@ -1,7 +1,7 @@
 # GOLD SIGNAL DESK
 
 케이뱅크(NH투자증권 제휴) **KRX 금시장 1g 현물 투자**를 위한 가상 모의투자 · **실전 포워드 테스트** · 거시/뉴스 리서치 데스크.
-Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v2.2.2** (외부 뉴스 번역 API 제거 — Google gtx·MyMemory 호출 0건, 영문 뉴스는 원제 표시)
+Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v2.2.3** (영문 뉴스 제목 배치 최소 호출 번역 — 청크당 1회 호출로 한글 제목 title_ko 생성)
 
 > ⚠️ 실제 케이뱅크·NH투자증권 계좌 자동 주문 기능은 없습니다. 가상 모의투자·전략 검증용이며 투자 조언이 아닙니다.
 
@@ -95,7 +95,7 @@ Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 
 ### 뉴스 (Google News RSS)
 
 - 한국어·영문 8개 쿼리 (`금값 전망`, `KRX 금시장`, `FOMC 금리 달러`, `gold price forecast`, `gold price Federal Reserve` 등, `when:7d`) → 최대 80건, `url_hash`(SHA-256 앞 16자)로 중복 제거
-- **외부 번역 API 미사용(v2.2.2)**: 영문 뉴스는 번역하지 않고 원제 그대로 표시합니다(Google gtx·MyMemory 등 외부 번역 엔드포인트 호출 0건). 신규 수집 뉴스의 `title_ko` 는 NULL 로 저장합니다.
+- **영문 제목 배치 번역(v2.2.3)**: 영문 뉴스 제목을 청크(최대 20건·2,000자) 단위로 `\n`(줄바꿈) 묶음으로 모아 **청크당 1회 호출(1~2회)**로 한글 제목(`title_ko`)을 번역합니다. 1차 Google gtx, 실패·줄 수 불일치 시에만 청크 절반 분할 재시도 → MyMemory 폴백 → 그래도 실패한 항목만 `title_ko=NULL`(원제 표시)로 두고 수집은 계속합니다. 한국어 제목은 호출 대상에서 제외하고, 호출 횟수는 `translate_api_calls`로 요약·로그에 남깁니다.
 - 감성: `GEMINI_API_KEY` 또는 `GROQ_API_KEY` 가 있으면 LLM JSON 요약·점수로 보강, 없으면 한/영 금융 키워드 사전 휴리스틱으로 100% 동작
 - 최신성 가중(반감기 36시간) 평균 → 뉴스 감성 −100~+100
 
@@ -144,7 +144,7 @@ Cloudflare Pages (public/)  +  Pages Functions (functions/api/*)  +  D1 (gold-si
 - **일시정지·재개는 사용자별 상태(`user_bot_states`)**: 로그인한 사용자가 누르면 본인 계정 행만 바뀌고 공용 공식 자동매매 기록(`forward_accounts`·`forward_trades`·`forward_daily_snapshots`)은 누구도 직접 바꾸지 않습니다. `/api/forward`·`/api/risk` GET 은 로그인 상태일 때 본인 `my_bot_states`·`my_paused` 를 병합해 돌려줍니다. `resume` 은 본인 상태가 `paused=1` 인 봇에만 적용됩니다(`409 NOT_PAUSED`).
 - 기준가는 `latest_quote` 테이블을 단일 소스로 데스크·자동매매·수동매매·리스크가 함께 사용하며, 화면에 `price_as_of`(기준 시각/날짜)와 소스(`장전 이론가` / `장중 실시간` / `장마감 스냅샷`)를 표시합니다.
 - **수동매매 체결 기준가 통일(v2.2.0)**: 주문 POST `/api/portfolio` 는 `/api/quote` 와 같은 실시간 KRX 금현물 시세(`buildQuote`)로 체결 기준가를 잡습니다(실패 시에만 `latest_quote`·`daily_prices` 폴백). 응답에 `ref_price`·`ref_source`·`ref_time`·`price_changed` 를 돌려주고, 미리보기 기준가(`preview_ref_price`)와 체결 시점 호가가 다를 때만 메시지·토스트로 차이를 안내합니다. 주문 응답의 가격·손익분기·평가액도 같은 기준가를 사용합니다.
-- **뉴스 한글 제목·중복 제거·집계 기준(v2.2.0 → v2.2.2)**: `news.title_ko` 컬럼(`0006_news_title_ko.sql`)은 스키마 하위호환을 위해 유지합니다. v2.2.2 부터 외부 번역 API(Google gtx·MyMemory) 호출을 제거해 **신규 수집 뉴스의 `title_ko` 는 항상 NULL** 로 저장하며 영문 뉴스는 원제를 그대로 표시합니다(파이프라인 외부 번역 요청 0건, `scripts/backfill_title_ko.py` 삭제). v2.2.0 에서 이미 백필된 기존 `title_ko` 38건은 삭제하지 않고 보존합니다. 정규화 제목(공백·구두점·말줄임 정리)+출처+발행 시각 ±24시간 기준으로 중복 기사를 제거합니다(`scripts/dedupe_news.py`). 뉴스 탭의 감성 분포·점수는 복합 스코어 반영 대상인 채점 수집분 80건(`scored_window`) 기준으로 통일하고 전체 누적 건수는 보조 표기로 분리했습니다.
+- **뉴스 한글 제목·중복 제거·집계 기준(v2.2.0 → v2.2.3)**: `news.title_ko` 컬럼(`0006_news_title_ko.sql`)에 영문 기사의 한글 제목을 저장합니다. v2.2.3 부터 영문 제목을 청크(최대 20건·2,000자) 단위로 묶어 **배치 1~2회 호출**로 번역하고(1건당 1회 호출 금지), 실패 건만 NULL 폴백합니다. `upsert_news` 는 생성된 `title_ko` 를 저장하되 기존 행의 `title_ko` 가 있으면 보존합니다(NULL 덮어쓰기 금지 — v2.2.0 백필 38건 유지). 정규화 제목(공백·구두점·말줄임 정리)+출처+발행 시각 ±24시간 기준으로 중복 기사를 제거합니다(`scripts/dedupe_news.py`). 뉴스 탭의 감성 분포·점수는 복합 스코어 반영 대상인 채점 수집분 80건(`scored_window`) 기준으로 통일하고 전체 누적 건수는 보조 표기로 분리했습니다.
 - **백테스트 API/UI 정합(v2.2.0)**: `GET /api/backtest` 가 저장 결과 대신 UI 와 같은 엔진(`public/engine.js`)으로 재계산해 `results`·`equity`·`trades`를 돌려줍니다(로그인 사용자 `display_seed` 도 반영, 실패 시에만 시드 배율 폴백). `d1` saved run 은 `backtest.py --push` 재적재로 최신 `daily_prices` 기준입니다.
 - **/api/quote 보안 헤더(v2.2.0)**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cache-Control: no-store`.
 - **KRX 거래일 캘린더**(`shared/krx_holidays.json` · `scripts/krx_calendar.py` · `functions/_lib/krx-calendar.js`): 2025~2027 휴장일(설·추석·대체공휴일·근로자의날·연말휴장일 등). 휴장일에는 파이프라인이 예측·체결·정산을 건너뛰고 `holiday` 로그만 남긴 뒤 정상 종료(exit 0)합니다. 치명 오류는 exit 1 로 워크플로를 실패 표시합니다. `daily_prices` 는 삭제 대신 `is_trading_day` 플래그로 구분합니다.
@@ -180,7 +180,7 @@ pip install -r requirements.txt
 
 # 1) 도메인 단위 테스트 (수수료 0.22% · 10원 호가 · 1g 정수 · 슬리피지 · KRX 환산 공식 · 백테스트 · 리스크 4종
 #    · KRX 휴장일 · look-ahead 제거 · 자동 재개 · 수수료 창 · 뉴스 감성 v2.1 · 모순 문구 · 동시 주문 원자성 · 엣지 케이스
-#    · 쿨다운 off-by-one 재손절 refresh · pause→resume 상호작용 · 손익분기 통일 · 보안 감사 · 스트레스 · 아침 급등 목표가 익절 · 백테스트 익절/손절 범위 클램핑 · v2.2.0 지연 premarket 가드/뉴스 중복 · v2.2.2 외부 번역 미호출·title_ko=None) — 150개
+#    · 쿨다운 off-by-one 재손절 refresh · pause→resume 상호작용 · 손익분기 통일 · 보안 감사 · 스트레스 · 아침 급등 목표가 익절 · 백테스트 익절/손절 범위 클램핑 · v2.2.0 지연 premarket 가드/뉴스 중복 · v2.2.3 title_ko 배치 번역(15건 1회 호출·순서 매핑·분할 재시도·한국어 제외·기존 보존)) — 156개
 python3 -m unittest discover -s tests -v
 
 # 1-a) 파이프라인 4단계 E2E 시뮬레이션 (인메모리 SQLite · 12거래일 + 12/25 휴장일 + 과열 보류/진정 허용
@@ -188,7 +188,7 @@ python3 -m unittest discover -s tests -v
 python3 -m unittest tests.test_pipeline_e2e -v
 
 # 1-b) Pages Functions 통합 테스트 (node 22+: node:sqlite 로 D1 모의, 인증/Origin/CSRF·resume 가드·동시 주문 409·
-#      title_ko 패스스루 · 수수료 창 휴장일 경계 · 재개 직후 초기화 · 손익분기 통일 · 가입 초기 시드 · 아침 급등 목표가 설정 격리(유저 A 2.5% ↔ B 5.0%) · 회원가입 비밀번호 확인(password_confirm) · 백테스트 시드 연동·익절/손절 범위 · v2.2.0 실시간 체결 기준가·quote 보안헤더·scored_window·백테스트 엔진 재계산 · v2.2.1 뉴스 라벨·POST 응답 실시간 기준가 · v2.2.2 버전 2.2.2·index 푸터/?v=2.2.2 — 301 assertions)
+#      title_ko 패스스루 · 수수료 창 휴장일 경계 · 재개 직후 초기화 · 손익분기 통일 · 가입 초기 시드 · 아침 급등 목표가 설정 격리(유저 A 2.5% ↔ B 5.0%) · 회원가입 비밀번호 확인(password_confirm) · 백테스트 시드 연동·익절/손절 범위 · v2.2.0 실시간 체결 기준가·quote 보안헤더·scored_window·백테스트 엔진 재계산 · v2.2.1 뉴스 라벨·POST 응답 실시간 기준가 · v2.2.3 버전 2.2.3·index 푸터/?v=2.2.3 — 301 assertions)
 node tests/test_functions.mjs
 
 # 1-c) R4 스트레스 테스트 (극단 시나리오 4종 × 4전략 + 리스크 기제 발동/해제)
@@ -243,7 +243,7 @@ wrangler pages deploy public --project-name gold-signal-desk --branch main
 `0002_qa_hardening.sql` 은 `manual_account.version/last_op_id`, `daily_prices.is_trading_day`(+휴장일 0 표시), `latest_quote`, `admin_audit` 테이블·인덱스를 추가하며 기존 포워드·수동 계좌 데이터는 보존합니다.
 `0004_multi_user_auth.sql` 은 `users`·`sessions`·`user_manual_accounts`·`user_manual_trades`·`user_bot_states` 를 멱등(`CREATE TABLE IF NOT EXISTS`)으로 추가하며 기존 `manual_account`·`manual_trades` 와 공용 `forward_*` 기록은 건드리지 않습니다.
 `0005_morning_tp_target.sql` 은 `user_bot_states` 에 `morning_tp_enabled`(기본 1)·`morning_tp_pct`(기본 3.0) 컬럼과 `forward_morning_tp_signals` 테이블을 추가합니다(이미 적용된 DB 는 `apply_d1_migration.py` 가 PRAGMA 로 확인해 건너뜁니다).
-`0006_news_title_ko.sql` 은 `news` 에 `title_ko TEXT` 컬럼을 추가합니다(`apply_d1_migration.py` 가 PRAGMA table_info(news) 로 존재를 확인해 1회만 적용). v2.2.2 부터 이 컬럼은 하위호환으로만 유지하며 신규 수집분은 항상 NULL 입니다.
+`0006_news_title_ko.sql` 은 `news` 에 `title_ko TEXT` 컬럼을 추가합니다(`apply_d1_migration.py` 가 PRAGMA table_info(news) 로 존재를 확인해 1회만 적용). v2.2.3 부터 영문 제목은 배치 번역으로 이 컬럼에 저장하고(기존 값 보존), 번역 실패 항목만 NULL(원제 표시)입니다.
 `wrangler.toml` 에 `DB` → `gold-signal-desk-db` 바인딩이 들어 있습니다.
 
 ---
@@ -274,7 +274,7 @@ wrangler pages deploy public --project-name gold-signal-desk --branch main
   3. **전략 봇 & 안전장치 보드** — 4대 봇 요약 행(현재 자산·수익률·상태, 부제 `핵심 · 0g · 0건` 형식) · 3중 안전장치 상태(서킷브레이커·방어 모드·손절 쿨다운·수수료 브레이크) 여유/발동 한눈 표
   4. **최근 자동매매 · 금 뉴스 2단**(모바일 1단) — 최근 체결/관망 로그(이력 2건 이하면 오늘의 판단 요약: 복합 점수 · 기대 변동폭 vs 왕복 마찰비용 · 다음 체결 예정 시각 병기) · 최신 뉴스 3건(한글 제목/원제 + 감성 아이콘 필 배지)
   5. 하단 아코디언 — 수수료/본전 안내 · 시세 안내(지표·판단 근거는 카드로 이동해 중복 제거)
-- **외부 번역 API 제거(v2.2.2)**: 뉴스 수집 파이프라인(`scripts/collect_and_predict.py`)에서 외부 무료 번역 엔드포인트(Google gtx → MyMemory) 호출을 완전히 제거했습니다. 신규 수집 뉴스의 `title_ko` 는 항상 NULL 로 저장되고 영문 뉴스는 원제를 그대로 표시합니다(파이프라인 외부 번역 요청 0건, `scripts/backfill_title_ko.py` 삭제). D1 `news.title_ko` 컬럼은 스키마 하위호환을 위해 유지하고, v2.2.0 에서 이미 백필된 38건은 임의로 지우지 않고 보존합니다.
+- **뉴스 제목 배치 최소 호출 번역(v2.2.3)**: 뉴스 수집 파이프라인(`scripts/collect_and_predict.py`)이 영문 기사 중 `title_ko` 가 없는 제목을 청크(최대 20건·2,000자) 단위로 모아 `\n` 줄바꿈으로 묶은 뒤 **청크당 1회 호출**로 번역합니다(영문 20건 → 1~2회 호출). 1차 Google gtx 호출이 실패(HTTP 429·타임아웃)하면 이번 실행은 MyMemory 폴백으로 전환하고, 응답 줄 수가 입력 제목 수와 다르면 해당 청크를 절반 분할해 1회 재시도한 뒤 MyMemory 폴백 → 그래도 실패한 항목만 `title_ko=NULL` 로 두고 수집은 계속합니다. 한국어 제목은 번역 대상에서 제외하며, 호출 횟수는 `translate_api_calls`(·`translate_chunks`·`translate_items`·`translate_failed`)로 `collect_report.json`·`pipeline_runs.summary`·stderr 로그에 남습니다. `upsert_news` 는 생성된 `title_ko` 를 저장하고 기존 행의 `title_ko` 가 있으면 NULL 로 덮어쓰지 않고 보존합니다(v2.2.0 백필 38건 유지). v2.2.2 에서 잠시 제거했던 외부 번역 호출을 이 방식으로 복원했습니다.
 - **P3 관찰 2건 마감(v2.2.1)**: (1) 뉴스 탭의 집계 기준 문구 `최신 80건 기준`을 실제 집계(마지막 채점 수집분 80건, `scored_window.label`)에 맞게 `채점 수집분 80건 기준`(짧은 자리 `채점 80건 기준`)으로 정리했습니다. (2) 수동매매 상태 변경 POST 응답(`reset_daily`·`reset`·`set_seed`·`set_free_fill`, 주문 포함)도 `buildQuote()` 실시간 KRX 시세(실패 시에만 `latest_quote` 폴백)를 `price.ref`로 사용하고 `ref_price`·`ref_source`·`ref_time`·`ref_live`를 반환합니다. 프론트는 POST 응답의 실시간 기준가를 유지하고(`adoptPortfolioPost`), 폴백 응답일 때만 `/api/quote`를 다시 병합해 한도 리셋 직후 미리보기가 스냅샷으로 튀지 않습니다.
 - **QA P1~P3 마감(v2.2.0)**: (1) 수동매매 주문 체결 기준가를 `/api/quote` 와 같은 실시간 KRX 시세로 통일하고 응답에 `ref_price`·`ref_source`·`ref_time`·`price_changed` 를 반환(호가 변동 시에만 차이 안내) (2) GitHub Actions cron 지연 시 `premarket` 이 09:00 KST 이후면 기존 예측을 덮어쓰지 않고 `late_skipped` 기록·일봉 보존 (3) `GET /api/backtest` 엔진 재계산으로 API/UI 100% 정합 + `backtest.py --push` 재적재 (4) 뉴스 `title_ko` 한글 제목 생성·백필 + 중복 기사 2쌍 정리(정규화 제목·출처·±24h) (5) 자동매매 진행 카드 `오늘 예측 확정 · 다음 장전 신호` 문구 수정 (6) 다크 모드 수동매매 보조문구 명암 5.79:1 (7) 뉴스 감성 분포·점수를 채점 수집분 80건(`scored_window`) 기준으로 통일, 전체 누적은 보조 표기 (8) `/api/quote` 보안 헤더 보강.
 - **백테스트 시드·익절·손절 범위 개선(v2.1.3)**: 백테스트 탭 `초기 시드`(`#bt-cap`)가 로그인 사용자의 `user_manual_accounts.initial_seed`를 기본값으로 자동 적용합니다(미로그인 10,000,000원). 슬라이더 범위는 1,000,000 ~ `max(100,000,000, 내 시드)`원(step 1,000,000)으로 확장되어 시드가 1억을 넘으면 자동으로 늘어나고, `기본값으로` 버튼도 로그인 시 내 시드로 되돌립니다. `GET /api/backtest`가 `display_seed`·`seed_scale`·`base_seed`·`user_seed`와 `defaults.initial_capital`(내 시드) 및 `initial_capital_min/max`·`take_profit_min/max_pct`·`stop_loss_min/max_pct`를 내려주며, 로그인·회원가입·로그아웃·수동매매 초기 시드 변경 직후 새로고침 없이 `btParams.initial_capital`이 새 시드로 맞춰져 결과 자산·수익금·차트·체결 이력이 즉시 재계산됩니다(나머지 슬라이더 조정값은 유지). 익절(`#bt-tp`)은 `+0.5~+30.0%`, 손절(`#bt-sl`)은 `-0.5~-20.0%`(둘 다 step 0.5)로 확장하고 `public/engine.js`·`scripts/gold_core.py`의 `runBacktest`/`run_backtest`도 같은 범위로 클램핑해 UI·API·엔진이 일치합니다.

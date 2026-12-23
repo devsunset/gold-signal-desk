@@ -447,10 +447,70 @@ def _strip_html(s: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 뉴스 후처리 — 중복 제거(정규화 제목·출처·±24시간)
-#   v2.2.2: 외부 번역 API(Google gtx·MyMemory) 호출 제거 — 신규 수집 뉴스의 title_ko 는
-#           항상 None(NULL)으로 두고 영문 뉴스는 원제를 그대로 표시한다(외부 번역 요청 0건).
+# 뉴스 후처리 — 중복 제거(정규화 제목·출처·±24시간) + 한글 제목(title_ko) 배치 번역
+#   v2.2.3: 영문 제목을 청크(최대 20건·2,000자) 단위로 '\n' 줄바꿈 묶음으로 1~2회 배치 호출해
+#           한 번에 번역한다(1건당 1회 호출 금지). 실패·파싱 불일치 시에만 분할 재시도 →
+#           MyMemory 폴백 → 그래도 실패한 항목만 title_ko=None(원제 표시)으로 두고 수집은 계속.
 # ---------------------------------------------------------------------------
+_KOREAN_RE = re.compile(r"[가-힣]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+
+# 무료 번역 엔드포인트(키 불필요) — 배치(청크) 호출 설정
+TRANSLATE_TIMEOUT = 10
+TRANSLATE_CHUNK_MAX_CHARS = 2000   # 청크당 최대 글자 수 (1,500~2,500 범위)
+TRANSLATE_CHUNK_MAX_ITEMS = 20     # 청크당 최대 제목 수 (15~25 범위)
+TRANSLATE_MAX_ITEMS_PER_RUN = 80   # 1회 실행에서 번역 시도할 최대 항목 수
+MYMEMORY_CHUNK_MAX_CHARS = 420     # MyMemory q 한도(500자) 안전 여유
+GTX_URL = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ko&dt=t&q="
+MYMEMORY_URL = "https://api.mymemory.translated.net/get?"
+
+_translation_cache: dict[str, str] = {}
+
+
+def _new_translate_state() -> dict:
+    return {"api_calls": 0, "chunks": 0, "items": 0, "translated": 0, "failed": 0,
+            "existing": 0, "cache_hits": 0, "gtx_ok": True, "mymemory_ok": True}
+
+
+_translate_state: dict = _new_translate_state()
+
+
+def reset_translate_state(clear_cache: bool = False) -> None:
+    """번역 호출 횟수·가용 플래그 초기화(캐시는 clear_cache=True 일 때만 비움)."""
+    _translate_state.clear()
+    _translate_state.update(_new_translate_state())
+    if clear_cache:
+        _translation_cache.clear()
+
+
+def get_translate_stats() -> dict:
+    """이번 실행의 번역 호출 요약 — translate_api_calls 로 실제 호출 횟수를 남긴다."""
+    s = _translate_state
+    return {
+        "translate_api_calls": s["api_calls"],
+        "translate_chunks": s["chunks"],
+        "translate_items": s["items"],
+        "translate_translated": s["translated"],
+        "translate_failed": s["failed"],
+        "translate_existing": s["existing"],
+        "translate_cache_hits": s["cache_hits"],
+    }
+
+
+def korean_ratio(text: str) -> float:
+    """제목의 한글 비중(한글 글자 / 한글+라틴 글자). 0.3 이상이면 이미 한글 제목으로 본다."""
+    t = str(text or "")
+    ko = len(_KOREAN_RE.findall(t))
+    la = len(_LATIN_RE.findall(t))
+    if ko + la == 0:
+        return 0.0
+    return ko / float(ko + la)
+
+
+def is_korean_title(text: str) -> bool:
+    return korean_ratio(text) >= 0.3
+
+
 def normalize_news_title(title: str) -> str:
     """중복 비교용 정규화 제목 — NFKC·소문자·공백/구두점/말줄임 제거."""
     t = unicodedata.normalize("NFKC", _strip_html(title or "")).lower()
@@ -495,9 +555,198 @@ def dedupe_news_items(items: list[dict]) -> list[dict]:
     return kept
 
 
+class _TranslateError(Exception):
+    """번역 실패 공통 예외 — 수집 파이프라인 밖으로는 전파하지 않는다."""
+
+
+class _TranslateHttpError(_TranslateError):
+    """HTTP 429·타임아웃·네트워크·사용 불가 응답."""
+
+
+class _TranslateParseError(_TranslateError):
+    """응답 줄 수/형식이 입력 제목과 맞지 않음."""
+
+
+def _clean_title_line(text: str) -> str:
+    return re.sub(r"\s+", " ", _strip_html(str(text or ""))).strip()
+
+
+def _split_translated_lines(raw: str, expected: int) -> list[str]:
+    """번역 응답 텍스트를 '\n' 줄 단위로 나눠 입력 제목 수(expected)와 정확히 일치하는지 검증."""
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [_clean_title_line(x) for x in text.split("\n")]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    if len(lines) != expected or any(not x for x in lines):
+        raise _TranslateParseError(f"줄 수 불일치: 기대 {expected} · 응답 {len(lines)}")
+    return [x[:300] for x in lines]
+
+
+def _chunk_english_titles(titles: list[str], max_chars: int = TRANSLATE_CHUNK_MAX_CHARS,
+                          max_items: int = TRANSLATE_CHUNK_MAX_ITEMS) -> list[list[str]]:
+    """제목을 순서대로 묶어 글자 수·건수 한도(청크당 최대 2,000자·20건) 이내 청크로 나눈다."""
+    chunks: list[list[str]] = []
+    cur: list[str] = []
+    cur_len = 0
+    for t in titles:
+        add = len(t) + (1 if cur else 0)
+        if cur and (len(cur) >= max_items or cur_len + add > max_chars):
+            chunks.append(cur)
+            cur, cur_len = [], 0
+        cur.append(t)
+        cur_len += add
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _translate_http_json(url: str):
+    """번역 엔드포인트 1회 HTTP 호출 — 호출 횟수를 누적하고 실패는 _TranslateHttpError 로 올린다."""
+    _translate_state["api_calls"] += 1
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=TRANSLATE_TIMEOUT) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception as e:  # noqa: BLE001 — HTTP 429·타임아웃·JSON 오류 모두 폴백 대상
+        raise _TranslateHttpError(f"{type(e).__name__}: {e}") from e
+
+
+def _gtx_translate_batch(titles: list[str]) -> list[str]:
+    """Google gtx 1회 호출로 제목 묶음 전체를 번역한다('\n' 줄바꿈으로 묶음)."""
+    q = "\n".join(titles)
+    data = _translate_http_json(GTX_URL + urllib.parse.quote(q))
+    parts = data[0] if isinstance(data, list) and data else None
+    if not isinstance(parts, list) or not parts:
+        raise _TranslateParseError("gtx 응답 형식 불일치")
+    joined = "".join(str(p[0]) for p in parts if isinstance(p, list) and p and p[0])
+    return _split_translated_lines(joined, len(titles))
+
+
+def _mymemory_translate_batch(titles: list[str]) -> list[str]:
+    """MyMemory 폴백 1회 호출(청크 글자 수 ≤ 420자)."""
+    q = "\n".join(titles)
+    if len(q) > 450:  # 비정상적으로 긴 단건 제목도 MyMemory 쿼리 한도(500자) 안으로
+        q = q[:450]
+    data = _translate_http_json(MYMEMORY_URL + urllib.parse.urlencode({"q": q, "langpair": "en|ko"}))
+    if not isinstance(data, dict):
+        raise _TranslateParseError("MyMemory 응답 형식 불일치")
+    if data.get("quotaFinished"):
+        raise _TranslateHttpError("MyMemory quotaFinished")
+    txt = str((data.get("responseData") or {}).get("translatedText") or "")
+    up = txt.upper()
+    if not txt or "MYMEMORY WARNING" in up or "QUERY LENGTH LIMIT" in up or "INVALID" in up[:20]:
+        raise _TranslateHttpError("MyMemory 사용 불가 응답")
+    return _split_translated_lines(txt, len(titles))
+
+
+def _translate_batch_resilient(titles: list[str], allow_split: bool = True) -> list[str | None]:
+    """청크 하나를 번역: Google gtx 1회 → 파싱 불일치 시 절반 분할 1회 재시도 → MyMemory 폴백 → 실패 None."""
+    if not titles:
+        return []
+    if _translate_state["gtx_ok"]:
+        try:
+            return _gtx_translate_batch(titles)
+        except _TranslateParseError as e:
+            if allow_split and len(titles) > 1:
+                mid = len(titles) // 2
+                return (_translate_batch_resilient(titles[:mid], allow_split=False)
+                        + _translate_batch_resilient(titles[mid:], allow_split=False))
+            print(f"[news] gtx 줄 수 불일치({e}) — MyMemory 폴백", file=sys.stderr)
+        except _TranslateHttpError as e:
+            _translate_state["gtx_ok"] = False
+            print(f"[news] Google gtx 실패 — 이번 실행은 MyMemory 폴백: {e}", file=sys.stderr)
+    # 2차: MyMemory 폴백
+    return _mymemory_resilient(titles)
+
+
+def _mymemory_resilient(titles: list[str]) -> list[str | None]:
+    """MyMemory 폴백 — 420자 한도로 배치 청크 분할(줄 수 불일치 시 절반 분할). 실패 항목만 None."""
+    if not titles:
+        return []
+    if not _translate_state["mymemory_ok"]:
+        return [None] * len(titles)
+    total = sum(len(t) for t in titles) + max(0, len(titles) - 1)
+    if total > MYMEMORY_CHUNK_MAX_CHARS and len(titles) > 1:
+        out: list[str | None] = []
+        for group in _chunk_english_titles(titles, max_chars=MYMEMORY_CHUNK_MAX_CHARS, max_items=len(titles)):
+            out.extend(_mymemory_resilient(group))
+        return out
+    try:
+        return _mymemory_translate_batch(titles)
+    except _TranslateParseError:
+        if len(titles) > 1:
+            mid = len(titles) // 2
+            return _mymemory_resilient(titles[:mid]) + _mymemory_resilient(titles[mid:])
+        return [None]
+    except _TranslateHttpError as e:
+        _translate_state["mymemory_ok"] = False
+        print(f"[news] MyMemory 폴백 실패 — 남은 항목은 title_ko=None: {e}", file=sys.stderr)
+        return [None] * len(titles)
+
+
+def fill_title_ko_batch(items: list[dict], max_n: int = TRANSLATE_MAX_ITEMS_PER_RUN) -> int:
+    """영문 제목을 모아 배치(청크) 번역으로 title_ko 를 채운다(list 항목을 제자리 수정).
+
+    - 이미 title_ko 가 있는 항목은 보존(재번역 안 함), 한국어 제목은 호출 대상에서 제외(None 유지).
+    - 영문 제목은 순서대로 청크(최대 20건·2,000자)로 묶어 청크당 1회 호출한다.
+    - 실패·파싱 불일치 항목만 title_ko=None 폴백. 반환값은 title_ko 가 있는 항목 수.
+    """
+    reset_translate_state()
+    filled = 0
+    pending: list[tuple[dict, str]] = []
+    for it in items:
+        existing = it.get("title_ko")
+        if existing and str(existing).strip():
+            it["title_ko"] = str(existing).strip()
+            _translate_state["existing"] += 1
+            filled += 1
+            continue
+        title = _clean_title_line(str(it.get("title") or ""))
+        if not title or is_korean_title(title):
+            it["title_ko"] = None
+            continue
+        if len(pending) >= max_n:
+            it["title_ko"] = None
+            continue
+        pending.append((it, title))
+    if not pending:
+        return filled
+    _translate_state["items"] = len(pending)
+    results: list[str | None] = [None] * len(pending)
+    todo: list[tuple[int, str]] = []
+    for i, (_it, title) in enumerate(pending):
+        if title in _translation_cache:
+            results[i] = _translation_cache[title]
+            _translate_state["cache_hits"] += 1
+        else:
+            todo.append((i, title))
+    chunks = _chunk_english_titles([t for _, t in todo])
+    pos = 0
+    for chunk in chunks:
+        idxs = [i for i, _t in todo[pos:pos + len(chunk)]]
+        pos += len(chunk)
+        _translate_state["chunks"] += 1
+        outs = _translate_batch_resilient(chunk)
+        for i, ko in zip(idxs, outs):
+            results[i] = ko
+            if ko:
+                _translation_cache[pending[i][1]] = ko
+    for (it, _title), ko in zip(pending, results):
+        it["title_ko"] = ko
+        if ko:
+            _translate_state["translated"] += 1
+            filled += 1
+        else:
+            _translate_state["failed"] += 1
+    return filled
+
+
 def collect_news() -> list[dict]:
     import feedparser  # 지연 임포트
     items_by_hash: dict[str, dict] = {}
+    reset_translate_state()
     collected_at = now_iso()
     for lang, q in NEWS_QUERIES:
         if lang == "ko":
@@ -557,9 +806,17 @@ def collect_news() -> list[dict]:
     items = dedupe_news_items(items)
     items = items[:MAX_NEWS_ITEMS]
 
-    # v2.2.2 — 외부 번역 API 미사용: 신규 수집 뉴스의 title_ko 는 항상 NULL(영문 뉴스는 원제 표시).
+    # v2.2.3 — 영문 제목 배치 번역(title_ko): 청크당 1회 호출, 실패 건만 NULL 폴백 — 수집은 계속.
+    try:
+        fill_title_ko_batch(items)
+    except Exception as e:  # noqa: BLE001
+        print(f"[news] title_ko 배치 번역 건너뜀: {e}", file=sys.stderr)
     for it in items:
-        it["title_ko"] = None
+        it.setdefault("title_ko", None)
+    st = get_translate_stats()
+    print(f"[news] title_ko 배치 번역: 영문 {st['translate_items']}건 → 청크 {st['translate_chunks']}개 · "
+          f"API 호출 {st['translate_api_calls']}회 (성공 {st['translate_translated']} · 실패 {st['translate_failed']})",
+          file=sys.stderr)
 
     # 선택: LLM(Gemini/Groq)으로 상위 20건 요약·감성 보강 (실패해도 휴리스틱 유지)
     try:
@@ -630,13 +887,16 @@ def enrich_with_llm(items: list[dict]) -> None:
 
 
 def upsert_news(store: Store, items: list[dict]) -> int:
-    """뉴스 저장(v2.2.2: 신규 수집 title_ko 는 항상 NULL + 정규화 제목·출처·±24시간 중복 기사는 저장하지 않음)."""
+    """뉴스 저장(v2.2.3: 생성된 title_ko 저장·기존 title_ko 보존 + 정규화 제목·출처·±24시간 중복 기사는 저장하지 않음)."""
     if not items:
         return 0
     try:
-        existing = store.query("SELECT url_hash, title, source, published_at FROM news")
-    except Exception:  # noqa: BLE001
-        existing = []
+        existing = store.query("SELECT url_hash, title, source, published_at, title_ko FROM news")
+    except Exception:  # noqa: BLE001 — 0006 이전 스키마(title_ko 컬럼 없음) 호환
+        try:
+            existing = store.query("SELECT url_hash, title, source, published_at FROM news")
+        except Exception:  # noqa: BLE001
+            existing = []
     existing_by_hash = {r.get("url_hash"): r for r in existing}
     known = [r for r in existing if r.get("url_hash")]
     kept: list[dict] = []
@@ -657,8 +917,17 @@ def upsert_news(store: Store, items: list[dict]) -> int:
         return 0
     cols = ["url_hash", "title", "title_ko", "link", "source", "published_at", "query", "lang", "summary",
             "sentiment_score", "sentiment_label", "keywords", "collected_at"]
-    # title_ko 컬럼은 스키마 하위호환으로 유지하되, 신규 수집분은 외부 번역 없이 항상 NULL 로 저장한다.
-    rows = [[(None if c == "title_ko" else it.get(c)) for c in cols] for it in kept]
+    # v2.2.3 — 생성된 title_ko 를 저장하되, 기존 행의 title_ko 가 있으면 보존(NULL 덮어쓰기 금지).
+    rows: list[list] = []
+    for it in kept:
+        prev = existing_by_hash.get(it.get("url_hash")) or {}
+        new_ko = it.get("title_ko")
+        new_ko = str(new_ko).strip() if new_ko is not None and str(new_ko).strip() else None
+        prev_ko = prev.get("title_ko")
+        prev_ko = str(prev_ko).strip() if prev_ko is not None and str(prev_ko).strip() else ""
+        ko = prev_ko or new_ko
+        it["title_ko"] = ko
+        rows.append([ko if c == "title_ko" else it.get(c) for c in cols])
     return store.multi_insert("news", cols, rows, chunk=20)
 
 
@@ -990,12 +1259,14 @@ def collect_and_store(store: Store, protect_daily: bool = False) -> dict:
     ts = now_iso()
     rows = build_daily_rows()
     upsert_daily_prices(store, rows, ts, protect_existing=protect_daily)
+    reset_translate_state()
     try:
         items = collect_news()
     except Exception as e:  # noqa: BLE001 — 뉴스 소스 일부 실패해도 시세·신호 파이프라인은 계속
         print(f"[news] 수집 실패 — 이번 주기는 뉴스 없이 진행: {e}", file=sys.stderr)
         items = []
     upsert_news(store, items)
+    tstats = get_translate_stats()
     news_score = gc.aggregate_news_score(items, ts)
     latest = rows[-1]
     settings = get_settings(store)
@@ -1009,6 +1280,7 @@ def collect_and_store(store: Store, protect_daily: bool = False) -> dict:
         "daily_count": len(rows),
         "news_count": len(items),
         "news_score": news_score,
+        "translate": tstats,
         "signal": sig,
         "latest": {k: latest.get(k) for k in
                    ("trade_date", "gold_usd", "usdkrw", "dxy", "us10y", "vix", "gold_krw",
@@ -1019,7 +1291,8 @@ def collect_and_store(store: Store, protect_daily: bool = False) -> dict:
         "news": items[:30],
     }
     (DATA_DIR / "collect_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
-    return {"rows": rows, "items": items, "news_score": news_score, "latest": latest, "signal": sig, "settings": settings}
+    return {"rows": rows, "items": items, "news_score": news_score, "latest": latest, "signal": sig,
+            "settings": settings, "translate": tstats}
 
 
 def get_prediction(store: Store, date: str) -> dict | None:
@@ -1060,7 +1333,8 @@ def cmd_init(store: Store, date: str) -> dict:
                 (sid, date, equity, int(acct["cash_krw"]), int(acct["grams"]), price, cum, ts))
     summary = {"date": date, "daily_count": len(res["rows"]), "news_count": len(res["items"]),
                "latest_date": res["latest"]["trade_date"], "price": int(res["latest"]["gold_krw"]),
-               "signal": res["signal"]["signal"], "composite": res["signal"]["composite_score"]}
+               "signal": res["signal"]["signal"], "composite": res["signal"]["composite_score"],
+               "translate_api_calls": int((res.get("translate") or {}).get("translate_api_calls", 0))}
     log_pipeline_run(store, "init", date, "ok", summary)
     return summary
 
@@ -1135,10 +1409,15 @@ def cmd_premarket(store: Store, date: str) -> dict:
          sig["expected_signed_pct"], sig["expected_low_pct"], sig["expected_high_pct"],
          sig["fee_edge_pct"], sig["friction_pct"], sig["passes_fee"], sig["passes_friction"],
          sig["confidence"], sig["vol20_pct"], sig["reason1"], sig["reason2"], sig["reason3"]))
+    tstats = res.get("translate") or get_translate_stats()
     summary = {"date": date, "signal": sig["signal"], "signal_label": sig["signal_label"],
                "composite": sig["composite_score"], "quant": sig["quant_score"], "news": sig["news_score"],
                "price_basis": sig["price_basis"], "expected_move_pct": sig["expected_move_pct"],
-               "generated_at": ts, "news_count": len(res["items"])}
+               "generated_at": ts, "news_count": len(res["items"]),
+               "translate_api_calls": int(tstats.get("translate_api_calls", 0)),
+               "translate_items": int(tstats.get("translate_items", 0)),
+               "translate_chunks": int(tstats.get("translate_chunks", 0)),
+               "translate_failed": int(tstats.get("translate_failed", 0))}
     if is_late:
         summary["late"] = True
         summary["late_mode"] = "created_without_existing_prediction"

@@ -454,6 +454,7 @@ function openAuthModal(mode = 'login', notice = '') {
       <form id="auth-form" class="mt" novalidate>
         <div class="field"><label for="auth-username">아이디</label><input id="auth-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="24" required placeholder="영문 소문자·숫자·_·- 3~24자"></div>
         <div class="field"><label for="auth-password">비밀번호</label><input id="auth-password" name="password" type="password" autocomplete="current-password" maxlength="128" required placeholder="6자 이상"></div>
+        <div class="field" id="auth-password-confirm-field" hidden><label for="auth-password-confirm">비밀번호 확인</label><input id="auth-password-confirm" name="password_confirm" type="password" autocomplete="new-password" maxlength="128" placeholder="비밀번호 다시 입력"></div>
         <div class="field" id="auth-display-field" hidden><label for="auth-display">표시 이름 <span class="faint">(선택)</span></label><input id="auth-display" name="display_name" type="text" autocomplete="nickname" maxlength="30" placeholder="비워 두면 아이디로 표시"></div>
         <div class="field" id="auth-seed-field" hidden>
           <label for="auth-seed">초기 시드 (선택, 원)</label>
@@ -495,6 +496,11 @@ function openAuthModal(mode = 'login', notice = '') {
       if (seedField) seedField.hidden = curMode !== 'register';
       const pw = $('#auth-password');
       if (pw) pw.setAttribute('autocomplete', curMode === 'register' ? 'new-password' : 'current-password');
+      // v2.1.1 — 비밀번호 확인 칸은 회원가입 모드에서만 보이며, 탭 전환 시 입력값·오류를 비운다.
+      const pwConfirmField = $('#auth-password-confirm-field');
+      if (pwConfirmField) pwConfirmField.hidden = curMode !== 'register';
+      const pwConfirm = $('#auth-password-confirm');
+      if (pwConfirm) pwConfirm.value = '';
       showErr('');
     };
     $$('[data-auth-mode]', root).forEach((t) => { t.onclick = () => applyMode(t.dataset.authMode); });
@@ -513,6 +519,11 @@ function openAuthModal(mode = 'login', notice = '') {
       const displayName = ($('#auth-display')?.value || '').trim();
       if (!username || !password) { showErr('아이디와 비밀번호를 입력해 주세요.'); return; }
       if (curMode === 'register' && password.length < 6) { showErr('비밀번호는 6자 이상 입력해 주세요.'); return; }
+      const passwordConfirm = curMode === 'register' ? ($('#auth-password-confirm')?.value || '') : '';
+      if (curMode === 'register') {
+        if (!passwordConfirm) { showErr('비밀번호 확인을 입력해 주세요.'); const el = $('#auth-password-confirm'); if (el) el.focus(); return; }
+        if (password !== passwordConfirm) { showErr('비밀번호가 일치하지 않습니다.'); const el = $('#auth-password-confirm'); if (el) el.focus(); return; }
+      }
       let initialSeed;
       if (curMode === 'register') {
         const rawSeed = ($('#auth-seed')?.value || '').trim();
@@ -530,7 +541,7 @@ function openAuthModal(mode = 'login', notice = '') {
       showErr('');
       try {
         const payload = curMode === 'register'
-          ? { username, password, display_name: displayName, ...(initialSeed !== undefined ? { initial_seed: initialSeed } : {}) }
+          ? { username, password, password_confirm: passwordConfirm, display_name: displayName, ...(initialSeed !== undefined ? { initial_seed: initialSeed } : {}) }
           : { username, password };
         const path = curMode === 'register' ? '/api/auth/register' : '/api/auth/login';
         const res = await api(path, { method: 'POST', body: JSON.stringify(payload) });

@@ -148,6 +148,20 @@ section('자체 회원가입 · 로그인 · 세션 · 로그아웃');
     if (!(r.status === 400 && r.j.code === 'INVALID_PASSWORD')) { ok(`invalid password ${JSON.stringify(pw).slice(0, 20)} → 400`, false, `${r.status}/${r.j && r.j.code}`); }
   }
   ok('short/blank/oversized passwords rejected (400 INVALID_PASSWORD)', true);
+  // v2.1.1 — 회원가입 비밀번호 확인(password_confirm): 불일치·빈값·비문자열 → 400 PASSWORD_MISMATCH, 생략은 통과
+  r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: 'qa_pw_mismatch', password: 'pass1234', password_confirm: 'pass12345' } }) }));
+  ok('register password_confirm mismatch → 400 PASSWORD_MISMATCH (no user)', r.status === 400 && r.j.code === 'PASSWORD_MISMATCH' && r.j.message === '비밀번호가 일치하지 않습니다.' && !db.prepare('SELECT id FROM users WHERE username = ?').get('qa_pw_mismatch'), JSON.stringify(r.j));
+  const badConfirms = ['', null, 123456, true, ['pass1234'], { a: 1 }];
+  let badConfirmCount = 0;
+  for (const pc of badConfirms) {
+    const cr = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: `qa_pw_bad_${badConfirmCount}`, password: 'pass1234', password_confirm: pc } }) }));
+    const created = db.prepare('SELECT id FROM users WHERE username = ?').get(`qa_pw_bad_${badConfirmCount}`);
+    if (cr.status !== 400 || cr.j.code !== 'PASSWORD_MISMATCH' || created) ok(`invalid password_confirm ${JSON.stringify(pc)} → 400 PASSWORD_MISMATCH`, false, `${cr.status}/${cr.j && cr.j.code} created=${!!created}`);
+    badConfirmCount += 1;
+  }
+  ok('blank/non-string password_confirm → 400 PASSWORD_MISMATCH, no user created', true);
+  r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: 'qa_pw_match', password: 'pass1234', password_confirm: 'pass1234' } }) }));
+  ok('register password_confirm match → 200', r.status === 200 && r.j.ok === true && r.j.user && r.j.user.username === 'qa_pw_match' && !!db.prepare('SELECT id FROM users WHERE username = ?').get('qa_pw_match'), JSON.stringify(r.j));
   r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: 'qa_user_b', password: 'pass1234', display_name: 'ㄱ'.repeat(31) } }) }));
   ok('display_name > 30 chars → 400 INVALID_DISPLAY_NAME', r.status === 400 && r.j.code === 'INVALID_DISPLAY_NAME', JSON.stringify(r.j));
 
@@ -904,7 +918,7 @@ section('버전 · health');
 {
   const health = await import('../functions/api/health.js');
   const h = await jsonOf(await health.onRequestGet({ env: {} }));
-  ok('/api/health version 2.1.0', h.status === 200 && h.j.version === '2.1.0', JSON.stringify(h.j));
+  ok('/api/health version 2.1.1', h.status === 200 && h.j.version === '2.1.1', JSON.stringify(h.j));
 }
 
 console.log(`\n${passed} assertions passed${process.exitCode ? ' (with failures)' : ''}`);

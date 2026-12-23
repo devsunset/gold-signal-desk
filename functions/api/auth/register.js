@@ -35,6 +35,12 @@ export async function onRequestPost(context) {
   const username = uv.username;
   const pv = validatePassword(body.password);
   if (!pv.ok) return errorResponse('INVALID_PASSWORD', pv.message, 400);
+  // v2.1.1 — 비밀번호 확인. 프론트는 항상 password_confirm 을 보내지만, 생략한 기존 클라이언트는 통과시킨다.
+  if (body.password_confirm !== undefined) {
+    if (typeof body.password_confirm !== 'string' || body.password !== body.password_confirm) {
+      return errorResponse('PASSWORD_MISMATCH', '비밀번호가 일치하지 않습니다.', 400);
+    }
+  }
   const dv = normalizeDisplayName(body.display_name, username);
   if (!dv.ok) return errorResponse('INVALID_DISPLAY_NAME', dv.message, 400);
   const sv = parseInitialSeed(body.initial_seed);

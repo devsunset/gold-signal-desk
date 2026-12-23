@@ -15,7 +15,20 @@ const STRATEGY_IDS = ['buy_hold', 'ai_signal', 'fee_guard', 'momentum_dca'];
 const SID_ORDER = { buy_hold: 0, ai_signal: 1, fee_guard: 2, momentum_dca: 3 };
 const CHART_COLORS = { buy_hold: 'var(--faint)', ai_signal: 'var(--up)', fee_guard: 'var(--ink)', momentum_dca: 'var(--gold)' };
 const STATUS_BADGE = { NORMAL: 'st-normal', COOLDOWN: 'st-cooldown', DEFENSIVE: 'st-defensive', PAUSED: 'st-paused' };
-const SENT_CLS = (label) => (label === '호재' ? 'sent-pos' : label === '악재' ? 'sent-neg' : 'sent-neu');
+// v2.0.3 — 뉴스 감성 아이콘 배지 (호재 ▲ · 악재 ▼ · 중립 —). 뉴스 탭 기사 리스트와 데스크 금 뉴스 카드가 같은 컴포넌트를 쓴다.
+const SENT_ICON = {
+  pos: '<svg class="sent-ico" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true" focusable="false"><path d="M6 2.2 10.5 8.8H1.5Z" fill="currentColor"/></svg>',
+  neg: '<svg class="sent-ico" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true" focusable="false"><path d="M6 9.8 1.5 3.2h9Z" fill="currentColor"/></svg>',
+  neu: '<svg class="sent-ico" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true" focusable="false"><rect x="1.7" y="5" width="8.6" height="2" rx="1" fill="currentColor"/></svg>',
+};
+/** 감성 라벨(호재/악재/중립)과 점수를 아이콘 필 배지 HTML 로 반환. opts.compact = 데스크 카드용(패딩 2px 8px). */
+function sentBadgeHTML(label, score, opts = {}) {
+  const kind = String(label || '').trim() === '호재' ? 'pos' : String(label || '').trim() === '악재' ? 'neg' : 'neu';
+  const text = kind === 'pos' ? '호재' : kind === 'neg' ? '악재' : '중립';
+  const n = score === null || score === undefined || score === '' ? NaN : Number(score);
+  const scoreHTML = Number.isFinite(n) ? `<span class="num sent-score">${fmtSigned(n, 0)}</span>` : '';
+  return `<span class="sent-badge sent-${kind}${opts.compact ? ' is-compact' : ''}">${SENT_ICON[kind]}<span class="sent-label">${text}</span>${scoreHTML}</span>`;
+}
 const SID_NAME = { buy_hold: '단순 보유', ai_signal: '단순 AI', fee_guard: '수수료 방어', momentum_dca: '분할·모멘텀' };
 const HIST_BOTS = [['all', '전체'], ['buy_hold', '단순 보유'], ['ai_signal', '단순 AI'], ['fee_guard', '수수료 방어'], ['momentum_dca', '분할·모멘텀']];
 const HIST_KINDS = [['all', '전체'], ['buy', '매수'], ['sell', '매도'], ['hold', '관망·보류'], ['halt', '정지·쿨다운']];
@@ -1293,12 +1306,11 @@ function renderDesk(d) {
   // ---------------------------------------------------------------- 4b. 금 뉴스
   const newsItems = ((d.news_preview && d.news_preview.items) || []).slice(0, 3).map((n) => {
     const sent = n.sentiment_label || '중립';
-    const sClsN = sent === '호재' ? 'pos' : sent === '악재' ? 'neg' : 'neu';
     const ko = newsTitleKo(n);
     const orig = String(n.title || '');
     const main = ko || orig;
     return `<a class="nl-line" href="${esc(safeUrl(n.link))}" target="_blank" rel="noopener noreferrer">
-      <div class="nl-meta"><span class="nl-sent ${sClsN}">${esc(sent)}</span><span>${esc(n.source || '')}</span><span class="num">${esc(fmtDate(n.published_at))}</span></div>
+      <div class="nl-meta">${sentBadgeHTML(sent, n.sentiment_score, { compact: true })}<span>${esc(n.source || '')}</span><span class="num">${esc(fmtDate(n.published_at))}</span></div>
       <div class="nl-title" lang="${ko ? 'ko' : newsTitleLang(n, orig)}">${esc(main)}</div>
       ${ko && orig && orig !== ko ? `<div class="nl-orig" lang="${esc(n.lang || 'en')}">원제: ${esc(orig)}</div>` : ''}
     </a>`;
@@ -2416,6 +2428,18 @@ function renderNews(data) {
   });
   const shownItems = items.slice(0, state.newsLimit);
   const remaining = items.length - shownItems.length;
+  // v2.0.3: 뉴스 탭 상단 요약 4카드 + 한 줄 필터/감성 분포 바
+  const c = data.counts || {};
+  const nAll = Number(c.all) || 0, nPos = Number(c.pos) || 0, nNeu = Number(c.neu) || 0, nNeg = Number(c.neg) || 0;
+  const nKo = Number(c.ko) || 0, nEn = Number(c.en) || 0;
+  const distSegs = [[nPos, 'is-pos'], [nNeu, 'is-neu'], [nNeg, 'is-neg']]
+    .filter(([v]) => v > 0)
+    .map(([v, cls]) => `<i class="${cls}" style="flex:${v} 1 0"></i>`).join('');
+  const distLabel = `감성 분포 — 호재 ${nPos}건 · 중립 ${nNeu}건 · 악재 ${nNeg}건`;
+  const collectedTxt = data.collected_at ? fmtDateTime(data.collected_at) : '';
+  const [colDate, colTime] = collectedTxt ? collectedTxt.split(' ') : ['', ''];
+  const hasScore = data.news_score !== null && data.news_score !== undefined;
+  const scoreZone = !hasScore ? '' : (Number(data.news_score) >= 15 ? '호재 우세' : Number(data.news_score) <= -15 ? '악재 우세' : '중립권');
   const chip = (name, val, label, count) => `<button class="fchip" type="button" data-news-${name}="${val}" aria-pressed="${filt[name] === val}">${label}${count !== undefined ? ` <span class="num">${count}</span>` : ''}</button>`;
   const listHTML = shownItems.map((n) => {
     const ko = newsTitleKo(n);
@@ -2423,7 +2447,7 @@ function renderNews(data) {
     const main = ko || orig;
     return `<article class="news-item">
       <div class="news-top">
-        <span class="${SENT_CLS(n.sentiment_label)}">${esc(n.sentiment_label)} <span class="num">${fmtSigned(n.sentiment_score, 0)}</span></span>
+        ${sentBadgeHTML(n.sentiment_label, n.sentiment_score)}
         <span>${esc(n.source || '출처')}</span><span>·</span><span class="num">${esc(fmtDateTime(n.published_at))}</span>
         ${n.lang ? `<span>· ${n.lang === 'ko' ? '한국어' : 'English'}</span>` : ''}
       </div>
@@ -2444,27 +2468,52 @@ function renderNews(data) {
         <h1>뉴스</h1>
         <p class="page-desc">금·거시 뉴스 감성 점수 −100~+100 (금 가격 기준). 달러 강세·금리 인상은 악재, 달러 약세·금리 인하·지정학 위기는 호재로 채점합니다.</p>
       </div>
-      <div class="page-facts">
-        <div class="page-fact"><span>수집 시각</span><b class="num">${data.collected_at ? esc(fmtDateTime(data.collected_at)) : '—'}</b></div>
-        <div class="page-fact"><span>총 수집</span><b class="num">${fmtNum(data.total_count)}건</b></div>
-        <div class="page-fact"><span>뉴스 감성</span><b class="num ${retCls(data.news_score || 0)}">${data.news_score === null ? '—' : fmtSigned(data.news_score, 1)}</b></div>
-      </div>
     </header>
-    <section class="card">
-      <div class="filter-bar" style="margin-bottom:4px">
-        <div class="filter-chips">
-          ${chip('sentiment', 'all', '전체', data.counts.all)}
-          ${chip('sentiment', 'pos', '호재', data.counts.pos)}
-          ${chip('sentiment', 'neu', '중립', data.counts.neu)}
-          ${chip('sentiment', 'neg', '악재', data.counts.neg)}
+    <div class="stat-grid news-stat-grid">
+      <div class="stat-card">
+        <div class="k">수집 시각</div>
+        <div class="v num">${colTime ? `${esc(colTime)}<span class="unit">KST</span>` : '—'}</div>
+        <div class="s num">${colDate ? `${esc(colDate)} 수집` : '수집 시각 없음'}</div>
+      </div>
+      <div class="stat-card">
+        <div class="k">총 수집</div>
+        <div class="v num">${fmtNum(data.total_count)}<span class="unit">건</span></div>
+        <div class="s">한국어 ${fmtNum(nKo)} · English ${fmtNum(nEn)}</div>
+      </div>
+      <div class="stat-card">
+        <div class="k">뉴스 감성</div>
+        <div class="v num ${retCls(data.news_score || 0)}">${hasScore ? `${fmtSigned(data.news_score, 1)}<span class="unit">점</span>` : '—'}</div>
+        <div class="s">${scoreZone ? `${esc(scoreZone)} · ` : ''}복합 스코어 35% 반영</div>
+      </div>
+      <div class="stat-card nd-card">
+        <div class="k">감성 분포 <span class="k-sub">호재 · 중립 · 악재</span></div>
+        <div class="v num nd-v" aria-hidden="true">
+          <span class="nd-pos">${SENT_ICON.pos}${fmtNum(nPos)}</span>
+          <span class="nd-neu">${SENT_ICON.neu}${fmtNum(nNeu)}</span>
+          <span class="nd-neg">${SENT_ICON.neg}${fmtNum(nNeg)}</span>
         </div>
-        <div class="filter-chips">
+        <div class="nd-bar" role="img" aria-label="${distLabel}">${distSegs}</div>
+      </div>
+    </div>
+    <section class="card news-filter-card" aria-label="뉴스 필터">
+      <div class="news-filter-top">
+        <div class="filter-chips" role="group" aria-label="감성 필터">
+          ${chip('sentiment', 'all', '전체', c.all)}
+          ${chip('sentiment', 'pos', '호재', c.pos)}
+          ${chip('sentiment', 'neu', '중립', c.neu)}
+          ${chip('sentiment', 'neg', '악재', c.neg)}
+        </div>
+        <div class="filter-chips" role="group" aria-label="언어 필터">
           ${chip('lang', 'all', '전체 언어')}
-          ${chip('lang', 'ko', '한국어', data.counts.ko)}
-          ${chip('lang', 'en', 'English', data.counts.en)}
+          ${chip('lang', 'ko', '한국어', c.ko)}
+          ${chip('lang', 'en', 'English', c.en)}
         </div>
       </div>
-      ${data.news_meta ? `<div class="inline-note" style="margin-top:0">이 감성 집계는 오늘의 복합 스코어에 <b>35%</b> 반영 (호재 ${esc(data.news_meta.pos)} · 중립 ${esc(data.news_meta.neu)} · 악재 ${esc(data.news_meta.neg)} · ${esc(fmtDateTime(data.generated_at))})</div>` : ''}
+      <div class="news-dist">
+        ${data.news_meta ? `<div class="news-dist-note" title="복합 스코어 반영 시점 집계 — 호재 ${esc(data.news_meta.pos)} · 중립 ${esc(data.news_meta.neu)} · 악재 ${esc(data.news_meta.neg)}">복합 스코어 <b>35%</b> 반영 · <span class="num">${esc(fmtDateTime(data.generated_at))}</span> 기준</div>` : ''}
+        <div class="news-dist-bar" role="img" aria-label="${distLabel}">${distSegs}</div>
+        <div class="news-dist-legend" aria-hidden="true"><span class="lg-pos">호재 ${fmtNum(nPos)}</span><span class="lg-neu">중립 ${fmtNum(nNeu)}</span><span class="lg-neg">악재 ${fmtNum(nNeg)}</span></div>
+      </div>
     </section>
     <div class="news-list">${listHTML || '<div class="card"><div class="tbl-empty" style="padding:2px 0">조건에 맞는 뉴스가 없습니다. 필터를 바꿔 보세요.</div></div>'}</div>
     ${remaining > 0 ? `<button class="btn btn-block" id="news-more" type="button">뉴스 더 보기 (${remaining}건 남음)</button>` : ''}

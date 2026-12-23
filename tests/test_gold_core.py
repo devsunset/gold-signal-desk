@@ -1047,5 +1047,90 @@ class TestCooldownOffByOneAndResume(unittest.TestCase):
         self.assertFalse(r2["defensive"])
 
 
+class TestMorningGapTakeProfit(unittest.TestCase):
+    """v2.1.0 — 아침 급등 목표가 익절(오버나이트 갭 목표 익절) 규칙."""
+
+    def _acct(self, grams=10, avg_cost=150000.0):
+        acct = gc.new_account(10_000_000)
+        acct["grams"] = grams
+        acct["avg_cost"] = avg_cost
+        return acct
+
+    def _risk(self):
+        return {"paused": False, "blocked_buy": False, "defensive": False, "fee_brake": False, "liquidate": False}
+
+    def test_defaults_and_constants(self):
+        self.assertEqual(gc.DEFAULT_MORNING_TP_PCT, 3.0)
+        self.assertEqual(gc.DEFAULT_MORNING_TP_ENABLED, True)
+        self.assertEqual((gc.MORNING_TP_MIN_PCT, gc.MORNING_TP_MAX_PCT), (0.5, 20.0))
+
+    def test_morning_gap_tp_sells_managed_bot_at_target_or_above(self):
+        rules = gc.merge_risk_rules()
+        for sid in gc.RISK_MANAGED_STRATEGIES:
+            # 평단 150,000 × 1.03 = 154,500 → 154,500원 이상이면 익절
+            act = gc.decide_action(sid, self._acct(), {"score": 0, "expected_move_pct": 0, "price": 154500,
+                                                       "morning_tp_enabled": True, "morning_tp_pct": 3.0}, {}, rules, self._risk())
+            self.assertIsNotNone(act, sid)
+            self.assertEqual(act["side"], "sell")
+            self.assertEqual(act["grams"], 10)
+            self.assertEqual(act["reason"], "morning_gap_tp")
+            self.assertFalse(act["is_stop_loss"])
+            self.assertIn("아침 급등 목표 익절", act["note"])
+            # 목표 미만(+2.99%)이면 아침 익절이 아니다
+            self.assertIsNone(gc.decide_action(sid, self._acct(), {"score": 0, "expected_move_pct": 0, "price": 154480,
+                                                                   "morning_tp_enabled": True, "morning_tp_pct": 3.0}, {}, rules, self._risk()))
+
+    def test_buy_hold_benchmark_is_excluded(self):
+        rules = gc.merge_risk_rules()
+        self.assertIsNone(gc.decide_action("buy_hold", self._acct(), {"score": 0, "expected_move_pct": 0, "price": 200000,
+                                                                       "morning_tp_enabled": True, "morning_tp_pct": 3.0}, {}, rules, self._risk()))
+
+    def test_disabled_toggle_does_not_sell(self):
+        rules = gc.merge_risk_rules()
+        self.assertIsNone(gc.decide_action("fee_guard", self._acct(), {"score": 0, "expected_move_pct": 0, "price": 200000,
+                                                                       "morning_tp_enabled": False, "morning_tp_pct": 3.0}, {}, rules, self._risk()))
+        # ctx 에 morning_tp_enabled 자체가 없으면(기존 백테스트 기본) 아침 익절 없음
+        self.assertIsNone(gc.decide_action("fee_guard", self._acct(), {"score": 0, "price": 200000}, {}, rules, self._risk()))
+
+    def test_morning_signal_sells_even_if_price_fell_back(self):
+        rules = gc.merge_risk_rules()
+        act = gc.decide_action("ai_signal", self._acct(), {"score": 5, "expected_move_pct": 0, "price": 151000,
+                                                           "morning_tp_enabled": True, "morning_tp_pct": 3.0,
+                                                           "morning_tp_signal": True}, {}, rules, self._risk())
+        self.assertIsNotNone(act)
+        self.assertEqual(act["reason"], "morning_gap_tp")
+
+    def test_user_pct_applies(self):
+        rules = gc.merge_risk_rules()
+        act = gc.decide_action("momentum_dca", self._acct(), {"score": 0, "price": 153000,
+                                                              "morning_tp_enabled": True, "morning_tp_pct": 2.0}, {}, rules, self._risk())
+        self.assertEqual(act["reason"], "morning_gap_tp")   # +2.0% = 153,000 도달
+
+    def test_paused_bot_not_sold_unless_liquidate(self):
+        rules = gc.merge_risk_rules()
+        risk = {**self._risk(), "paused": True, "blocked_buy": True}
+        self.assertIsNone(gc.decide_action("fee_guard", self._acct(), {"score": 0, "price": 200000,
+                                                                       "morning_tp_enabled": True, "morning_tp_pct": 3.0}, {}, rules, risk))
+
+    def test_zeros_never_trigger(self):
+        rules = gc.merge_risk_rules()
+        self.assertIsNone(gc.decide_action("fee_guard", self._acct(grams=0, avg_cost=150000),
+                                           {"score": 0, "price": 200000, "morning_tp_enabled": True, "morning_tp_pct": 3.0}, {}, rules, self._risk()))
+        self.assertIsNone(gc.decide_action("fee_guard", self._acct(grams=10, avg_cost=0),
+                                           {"score": 0, "price": 200000, "morning_tp_enabled": True, "morning_tp_pct": 3.0}, {}, rules, self._risk()))
+
+    def test_backtest_morning_tp_flag(self):
+        days = [{"date": f"2026-01-{i + 1:02d}", "price": p, "quant_score": 30, "vol20_pct": 3.0}
+                for i, p in enumerate([150000, 150000, 150000, 156000, 156000])]
+        bt0 = gc.run_backtest(days, slippage_enabled=False, pause_resume_days=0, take_profit_pct=50.0, stop_loss_pct=10.0)
+        self.assertFalse([t for s in bt0["trades"].values() for t in s if t["reason"] == "morning_gap_tp"])
+        bt1 = gc.run_backtest(days, slippage_enabled=False, pause_resume_days=0, take_profit_pct=50.0, stop_loss_pct=10.0,
+                              morning_tp_enabled=True, morning_tp_pct=3.0)
+        hits = [t for s in bt1["trades"].values() for t in s if t["reason"] == "morning_gap_tp"]
+        self.assertTrue(hits)
+        self.assertTrue(all(t["side"] == "sell" for t in hits))
+        self.assertTrue(bt1["params"]["morning_tp_enabled"] is True and bt1["params"]["morning_tp_pct"] == 3.0)
+
+
 if __name__ == "__main__":
     unittest.main()

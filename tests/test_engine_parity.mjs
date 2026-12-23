@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { runBacktest, STRATEGY_IDS, endOfDayCooldown, registerSellOutcome, cooldownStartedToday, mergeRiskRules, newAccount, roundTripBreakEven, breakEvenSellRef, breakEvenText } from '../public/engine.js';
+import { runBacktest, STRATEGY_IDS, endOfDayCooldown, registerSellOutcome, cooldownStartedToday, mergeRiskRules, newAccount, roundTripBreakEven, breakEvenSellRef, breakEvenText, decideAction } from '../public/engine.js';
 import * as domain from '../functions/_lib/domain.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -134,6 +134,87 @@ const be154630 = roundTripBreakEven(154630, { slippage_enabled: true, slippage_p
 if (be154630.break_even_ref !== 155480 || be154630.rise_pct !== 0.55 || be154630.buy_fill !== 154710 || be154630.cost_1g !== 155050) {
   failures += 1; console.error(`BREAK-EVEN 154630 EXPECTED 155480/+0.55%: got ${JSON.stringify(be154630)}`);
 }
+
+// ---- v2.1.0: 아침 급등 목표가 익절 — Python ↔ JS decide_action 동일 의미 확인 ----
+const mtpCases = [
+  { sid: 'ai_signal', grams: 10, avg: 150000, cash: 8500000, ctx: { score: 0, price: 154500, morning_tp_enabled: true, morning_tp_pct: 3.0 } },        // 정확히 도달 → sell
+  { sid: 'fee_guard', grams: 10, avg: 150000, cash: 8500000, ctx: { score: 0, price: 154490, morning_tp_enabled: true, morning_tp_pct: 3.0 } },        // 목표 미달 → null
+  { sid: 'momentum_dca', grams: 10, avg: 150000, cash: 8500000, ctx: { score: 0, price: 153000, morning_tp_enabled: true, morning_tp_pct: 2.0 } },     // 사용자 +2.0% 도달 → sell
+  { sid: 'ai_signal', grams: 10, avg: 150000, cash: 8500000, ctx: { score: 5, price: 151000, morning_tp_enabled: true, morning_tp_pct: 3.0, morning_tp_signal: true } }, // 09:40 신호 → sell
+  { sid: 'buy_hold', grams: 10, avg: 150000, cash: 8500000, ctx: { score: 0, price: 200000, morning_tp_enabled: true, morning_tp_pct: 3.0 } },        // 기준선 제외 → null
+  { sid: 'fee_guard', grams: 10, avg: 150000, cash: 8500000, ctx: { score: 0, price: 200000, morning_tp_enabled: false, morning_tp_pct: 3.0 } },       // 꺼짐 → null
+];
+const pyMtpScript = `
+import json, sys
+sys.path.insert(0, 'scripts')
+import gold_core as gc
+cases = json.loads(${JSON.stringify(JSON.stringify(mtpCases))})
+out = []
+for c in cases:
+    acct = gc.new_account(10000000)
+    acct['grams'] = c['grams']; acct['avg_cost'] = c['avg']; acct['cash_krw'] = c['cash']
+    ctx = dict(c['ctx']); ctx.setdefault('expected_move_pct', 0)
+    risk = {'paused': False, 'blocked_buy': False, 'defensive': False, 'fee_brake': False, 'liquidate': False}
+    act = gc.decide_action(c['sid'], acct, ctx, {}, gc.merge_risk_rules(), risk)
+    out.append(None if act is None else {'side': act['side'], 'grams': act.get('grams'), 'reason': act['reason']})
+print(json.dumps(out, ensure_ascii=False))
+`;
+const pyMtp = JSON.parse(execFileSync('python3', ['-c', pyMtpScript], { cwd: root }).toString());
+const jsMtp = mtpCases.map((c) => {
+  const acct = newAccount(10000000);
+  acct.grams = c.grams; acct.avg_cost = c.avg; acct.cash_krw = c.cash;
+  const ctx = { expected_move_pct: 0, ...c.ctx };
+  const risk = { paused: false, blocked_buy: false, defensive: false, fee_brake: false, liquidate: false };
+  const act = decideAction(c.sid, acct, ctx, {}, mergeRiskRules(), risk);
+  return act === null ? null : { side: act.side, grams: act.grams === undefined ? null : act.grams, reason: act.reason || null };
+});
+pyMtp.forEach((p, i) => {
+  if (JSON.stringify(p) !== JSON.stringify(jsMtp[i])) {
+    failures += 1; console.error(`MORNING TP MISMATCH case ${i}: py=${JSON.stringify(p)} js=${JSON.stringify(jsMtp[i])}`);
+  }
+});
+const mtpExpect = ['sell', null, 'sell', 'sell', null, null];
+mtpExpect.forEach((e, i) => {
+  const got = jsMtp[i] ? jsMtp[i].reason : null;
+  if (e && (got !== 'morning_gap_tp' || jsMtp[i].side !== 'sell' || jsMtp[i].grams !== 10)) { failures += 1; console.error(`MORNING TP EXPECT case ${i}: got ${JSON.stringify(jsMtp[i])}`); }
+  if (!e && jsMtp[i] !== null) { failures += 1; console.error(`MORNING TP EXPECT null case ${i}: got ${JSON.stringify(jsMtp[i])}`); }
+});
+
+// ---- v2.1.0: 아침 급등 목표 익절 백테스트 옵션 — Python ↔ JS 동일 결과 ----
+const pyMtpBtScript = `
+import json, sys
+sys.path.insert(0, 'scripts')
+import gold_core as gc
+fx = json.loads(open('tests/fixtures/backtest_days.json', encoding='utf-8').read())
+o = fx['opts']
+bt = gc.run_backtest(fx['days'], o['initial_capital'], o['fee_guard_margin_pct'], o['take_profit_pct'], o['stop_loss_pct'],
+                     o['slippage_enabled'], o['slippage_pct'], o['slippage_min_krw'], rules=o.get('rules'),
+                     pause_resume_days=o.get('pause_resume_days', 10), morning_tp_enabled=True, morning_tp_pct=3.0)
+print(json.dumps(bt, ensure_ascii=False))
+`;
+const pyMtpBt = JSON.parse(execFileSync('python3', ['-c', pyMtpBtScript], { cwd: root, maxBuffer: 64 * 1024 * 1024 }).toString());
+const jsMtpBt = runBacktest(fx.days, {
+  initial_capital: o.initial_capital, fee_guard_margin_pct: o.fee_guard_margin_pct, take_profit_pct: o.take_profit_pct,
+  stop_loss_pct: o.stop_loss_pct, slippage_enabled: o.slippage_enabled, slippage_pct: o.slippage_pct,
+  slippage_min_krw: o.slippage_min_krw, pause_resume_days: o.pause_resume_days, rules: o.rules,
+  morning_tp_enabled: true, morning_tp_pct: 3.0,
+});
+for (const sid of STRATEGY_IDS) {
+  const ta = pyMtpBt.trades[sid], tb = jsMtpBt.trades[sid];
+  if (ta.length !== tb.length) { failures += 1; console.error(`MTP BT TRADE COUNT MISMATCH ${sid}: py=${ta.length} js=${tb.length}`); }
+  for (let i = 0; i < Math.min(ta.length, tb.length); i += 1) {
+    for (const k of ['date', 'side', 'grams', 'ref_price', 'fill_price', 'fee_krw', 'net_krw', 'realized_pnl_krw', 'reason']) {
+      if ((ta[i][k] ?? null) !== (tb[i][k] ?? null)) {
+        failures += 1; console.error(`MTP BT TRADE MISMATCH ${sid}[${i}].${k}: py=${ta[i][k]} js=${tb[i][k]} (${ta[i].date})`);
+      }
+    }
+  }
+  for (const k of ['final_value', 'return_pct', 'total_fees_krw', 'trade_count']) {
+    if (pyMtpBt.results[sid][k] !== jsMtpBt.results[sid][k]) { failures += 1; console.error(`MTP BT METRIC MISMATCH ${sid}.${k}: py=${pyMtpBt.results[sid][k]} js=${jsMtpBt.results[sid][k]}`); }
+  }
+}
+const mtpBtHits = STRATEGY_IDS.reduce((n, sid) => n + pyMtpBt.trades[sid].filter((t) => t.reason === 'morning_gap_tp').length, 0);
+if (mtpBtHits < 1) { failures += 1; console.error('MORNING TP BACKTEST COVERAGE: no morning_gap_tp trade in fixture'); }
 
 if (failures) {
   console.error(`FAILED: ${failures} mismatches`);

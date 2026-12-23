@@ -13,6 +13,9 @@ export const DEFAULT_INITIAL_CAPITAL = 10000000;
 export const DEFAULT_FEE_GUARD_MARGIN_PCT = 1.0;
 export const DEFAULT_TAKE_PROFIT_PCT = 5.0;
 export const DEFAULT_STOP_LOSS_PCT = 3.0;
+// v2.1.0 — 아침 급등 목표가 익절 (보유 중 관리 봇이 평단 대비 +N%에 닿으면 전량 익절)
+export const DEFAULT_MORNING_TP_ENABLED = true;
+export const DEFAULT_MORNING_TP_PCT = 3.0;
 export const DEFAULT_SLIPPAGE_ENABLED = true;
 export const DEFAULT_SLIPPAGE_PCT = 0.05;
 export const DEFAULT_SLIPPAGE_MIN_KRW = 10;
@@ -323,12 +326,22 @@ export function decideAction(strategyId, acct, ctx, params, rules, risk) {
   const grams = Math.trunc(acct.grams || 0);
   const cash = Math.trunc(acct.cash_krw || 0);
   const initial = Math.trunc(acct.initial_capital || 0);
+  const avgCost = Number(acct.avg_cost || 0);
 
   if (risk.paused) {
     if (risk.liquidate && grams > 0) {
       return { side: 'sell', grams, reason: 'circuit_liquidate', note: '서킷브레이커 발동 · 전량 현금화 설정', is_stop_loss: false };
     }
     return null;
+  }
+
+  // v2.1.0 — 아침 급등 목표 익절: 보유 중인 관리 봇(기준선 buy_hold 제외)이 평단 대비 +목표%에 닿으면 전량 익절
+  if (ctx.morning_tp_enabled && strategyId !== 'buy_hold' && grams > 0 && avgCost > 0) {
+    const mtp = Number(ctx.morning_tp_pct === undefined || ctx.morning_tp_pct === null ? DEFAULT_MORNING_TP_PCT : ctx.morning_tp_pct) || DEFAULT_MORNING_TP_PCT;
+    const mtpTarget = avgCost * (1 + mtp / 100);
+    if (price >= mtpTarget || Boolean(ctx.morning_tp_signal)) {
+      return { side: 'sell', grams, reason: 'morning_gap_tp', note: `아침 급등 목표 익절: 현재가 ${price.toLocaleString('en-US')}원 ≥ 평단 ${avgCost.toLocaleString('en-US')}원 +${mtp.toFixed(1)}% → 전량 매도`, is_stop_loss: false };
+    }
   }
   const blockedBuy = Boolean(risk.blocked_buy) || openOverheat;
   const defensive = Boolean(risk.defensive);
@@ -440,6 +453,8 @@ export function runBacktest(days, opts = {}) {
   const slippageMinKrw = opts.slippage_min_krw === undefined ? DEFAULT_SLIPPAGE_MIN_KRW : Math.trunc(opts.slippage_min_krw);
   const rules = mergeRiskRules(opts.rules);
   const resumeDays = Math.max(0, Math.trunc(opts.pause_resume_days === undefined ? 10 : Number(opts.pause_resume_days)));
+  const morningTpEnabled = opts.morning_tp_enabled === undefined ? false : Boolean(opts.morning_tp_enabled);
+  const morningTpPct = opts.morning_tp_pct === undefined ? DEFAULT_MORNING_TP_PCT : Number(opts.morning_tp_pct);
   const dates = days.map((d) => String(d.date));
   const prices = days.map((d) => Number(d.price));
   const results = {}, equityCurves = {}, tradesByStrategy = {};
@@ -467,7 +482,7 @@ export function runBacktest(days, opts = {}) {
         dayRet = i >= 2 ? (prices[i - 1] / prices[i - 2] - 1) * 100 : 0;
         sma20 = sma(prices, i - 1, 20);
       }
-      const ctx = { score, expected_move_pct: eMove, price, day_ret_pct: dayRet, sma20, open_overheat: false };
+      const ctx = { score, expected_move_pct: eMove, price, day_ret_pct: dayRet, sma20, open_overheat: false, morning_tp_enabled: morningTpEnabled, morning_tp_pct: morningTpPct };
       let risk, cooldownBlockedToday = false;
       if (isManaged) {
         if (pausedAtI !== null && String(pausedCode || '').startsWith('CIRCUIT') && resumeDays > 0 && (i - pausedAtI) >= resumeDays) {
@@ -538,7 +553,7 @@ export function runBacktest(days, opts = {}) {
     results[sid].excess_vs_hold_krw = results[sid].final_value - results.buy_hold.final_value;
   }
   return {
-    params: { initial_capital: initialCapital, ...params, slippage_enabled: slippageEnabled, slippage_pct: slippagePct, slippage_min_krw: slippageMinKrw, pause_resume_days: resumeDays },
+    params: { initial_capital: initialCapital, ...params, slippage_enabled: slippageEnabled, slippage_pct: slippagePct, slippage_min_krw: slippageMinKrw, pause_resume_days: resumeDays, morning_tp_enabled: morningTpEnabled, morning_tp_pct: morningTpPct },
     start_date: days.length ? days[0].date : null,
     end_date: days.length ? days[days.length - 1].date : null,
     trading_days: days.length,

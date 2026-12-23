@@ -4,6 +4,7 @@
 import {
   VERSION, MANAGED_IDS, DEFAULT_RISK_RULES, SCHEDULE, normalizeRules, kstIso,
   jsonResponse, errorResponse, serverError, readSettings,
+  DEFAULT_MORNING_TP_ENABLED, DEFAULT_MORNING_TP_PCT, MORNING_TP_MIN_PCT, MORNING_TP_MAX_PCT,
 } from '../_lib/domain.js';
 import { loadCore } from '../_lib/forward.js';
 import { guardUserWrite, getSessionUser, logAdminAudit } from '../_lib/auth.js';
@@ -21,6 +22,7 @@ async function buildPayload(env, user = null) {
     schedule: SCHEDULE,
     user: user ? { id: user.id, username: user.username, display_name: user.display_name } : null,
     my_bot_states: core.my_bot_states,
+    morning_tp: core.morning_tp,
   };
 }
 
@@ -230,6 +232,65 @@ export async function onRequestPost(context) {
         updated, skipped,
         data: await buildPayload(env, user),
       });
+    }
+
+    if (action === 'set_morning_tp' || action === 'SET_MORNING_TP') {
+      // v2.1.0 — 아침 급등 목표가 익절 설정. 반드시 로그인한 본인(session.user.id)의 user_bot_states 행만 변경한다.
+      const rawTarget = body.bot_id !== undefined ? body.bot_id : body.strategy_id;
+      let targets;
+      if (rawTarget === undefined || rawTarget === null || rawTarget === 'all') targets = MANAGED_IDS.slice();
+      else if (typeof rawTarget === 'string' && MANAGED_IDS.includes(rawTarget)) targets = [rawTarget];
+      else return errorResponse('INVALID_BOT', '대상은 all, ai_signal, fee_guard, momentum_dca 중 하나여야 합니다.', 400);
+
+      let enabled = null;
+      if (body.morning_tp_enabled !== undefined) {
+        const ev = body.morning_tp_enabled;
+        if (!(typeof ev === 'boolean' || ev === 0 || ev === 1)) {
+          return errorResponse('INVALID_MORNING_TP', 'morning_tp_enabled 는 true/false 또는 0/1 이어야 합니다.', 400);
+        }
+        enabled = ev ? 1 : 0;
+      }
+      let pct = null;
+      if (body.morning_tp_pct !== undefined) {
+        const v = clampNum(body.morning_tp_pct, MORNING_TP_MIN_PCT, MORNING_TP_MAX_PCT);
+        if (v === null) {
+          return errorResponse('INVALID_MORNING_TP', `아침 급등 목표가는 ${MORNING_TP_MIN_PCT}~${MORNING_TP_MAX_PCT}% 범위여야 합니다.`, 400);
+        }
+        pct = Math.round(v * 100) / 100;
+      }
+      if (enabled === null && pct === null) {
+        return errorResponse('INVALID_MORNING_TP', 'morning_tp_enabled 또는 morning_tp_pct 중 하나가 필요합니다.', 400);
+      }
+
+      const rowsRes = await env.DB.prepare('SELECT bot_id, morning_tp_enabled, morning_tp_pct FROM user_bot_states WHERE user_id = ?').bind(user.id).all();
+      const bySid = {};
+      (rowsRes.results || []).forEach((r) => { bySid[r.bot_id] = r; });
+      const stmts = [];
+      const saved = [];
+      for (const sid of targets) {
+        const cur = bySid[sid];
+        const curEn = cur && cur.morning_tp_enabled !== null && cur.morning_tp_enabled !== undefined ? Number(cur.morning_tp_enabled) : (DEFAULT_MORNING_TP_ENABLED ? 1 : 0);
+        const curPct = cur && cur.morning_tp_pct !== null && cur.morning_tp_pct !== undefined && Number.isFinite(Number(cur.morning_tp_pct))
+          ? Number(cur.morning_tp_pct) : DEFAULT_MORNING_TP_PCT;
+        const nextEn = enabled === null ? curEn : enabled;
+        const nextPct = pct === null ? curPct : pct;
+        // 새 행이면 paused=0 으로 생성, 기존 행이면 paused·custom_note 는 그대로 두고 목표가 컬럼만 갱신한다.
+        stmts.push(env.DB.prepare(
+          `INSERT INTO user_bot_states (user_id, bot_id, paused, custom_note, morning_tp_enabled, morning_tp_pct, updated_at)
+           VALUES (?, ?, 0, NULL, ?, ?, ?)
+           ON CONFLICT(user_id, bot_id) DO UPDATE SET
+             morning_tp_enabled=excluded.morning_tp_enabled, morning_tp_pct=excluded.morning_tp_pct, updated_at=excluded.updated_at`
+        ).bind(user.id, sid, nextEn, nextPct, now));
+        saved.push({ bot_id: sid, morning_tp_enabled: nextEn, morning_tp_pct: nextPct });
+      }
+      await env.DB.batch(stmts);
+      await logAdminAudit(env, request, 'USER_MORNING_TP_UPDATE', `user=${user.username} ${JSON.stringify(saved)}`);
+      const head = saved[0];
+      const who = targets.length > 1 ? '자동매매 봇 3종 ' : '';
+      const message = head.morning_tp_enabled
+        ? `${who}아침 급등 목표가를 +${head.morning_tp_pct}%로 저장했습니다.`
+        : `${who}아침 급등 목표 익절을 꺼 두었습니다.`;
+      return jsonResponse({ ok: true, message, updated: saved, data: await buildPayload(env, user) });
     }
 
     return errorResponse('UNKNOWN_ACTION', `알 수 없는 action: ${typeof action === 'string' ? action.slice(0, 40) : typeof action}`, 400);

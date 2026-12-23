@@ -2,7 +2,8 @@
 import {
   STRATEGY_IDS, MANAGED_IDS, STRATEGY_META, STATUS_LABELS, SCHEDULE,
   normalizeRules, mddPct, kstDateStr, marketStatus, readSettings, VERSION, nextPredictionDate,
-  krxHolidayName,
+  krxHolidayName, roundTripBreakEven, frictionPct,
+  DEFAULT_MORNING_TP_ENABLED, DEFAULT_MORNING_TP_PCT, MORNING_TP_MIN_PCT, MORNING_TP_MAX_PCT, MORNING_TP_QUICK_PCTS,
 } from './domain.js';
 import { loadReferencePrice } from './price.js';
 
@@ -33,24 +34,92 @@ export function feeWindowTradingDates(dates, today) {
   return [...set].sort();
 }
 
-/** 로그인 사용자의 개인 봇 상태(user_bot_states) — 일시정지/재개는 계정별로만 저장된다. */
+/** 로그인 사용자의 개인 봇 상태(user_bot_states) — 일시정지/재개·아침 급등 목표가는 계정별로만 저장된다. */
 export async function loadUserBotStates(env, userId) {
   const map = {};
   if (!userId) return map;
-  const res = await env.DB.prepare('SELECT bot_id, paused, custom_note, updated_at FROM user_bot_states WHERE user_id = ?').bind(userId).all();
-  for (const r of (res.results || [])) {
+  for (const r of await selectUserBotStates(env, userId)) {
     map[r.bot_id] = {
       bot_id: r.bot_id, paused: Number(r.paused || 0),
       custom_note: r.custom_note || null, updated_at: r.updated_at || null,
+      morning_tp_enabled: Number(r.morning_tp_enabled === null || r.morning_tp_enabled === undefined ? 1 : r.morning_tp_enabled),
+      morning_tp_pct: round2Or(r.morning_tp_pct, DEFAULT_MORNING_TP_PCT),
     };
   }
   return map;
 }
 
+/** user_bot_states 조회 — 0005 마이그레이션 전(컬럼 없음) DB 에서도 기본값으로 안전하게 동작한다. */
+async function selectUserBotStates(env, userId) {
+  try {
+    const res = await env.DB.prepare(
+      'SELECT bot_id, paused, custom_note, morning_tp_enabled, morning_tp_pct, updated_at FROM user_bot_states WHERE user_id = ?'
+    ).bind(userId).all();
+    return res.results || [];
+  } catch (e) {
+    const res = await env.DB.prepare(
+      'SELECT bot_id, paused, custom_note, updated_at FROM user_bot_states WHERE user_id = ?'
+    ).bind(userId).all();
+    return res.results || [];
+  }
+}
+
+function round2Or(v, dflt) {
+  const n = Number(v);
+  return Number.isFinite(n) && v !== null && v !== undefined && v !== '' ? Math.round(n * 100) / 100 : dflt;
+}
+
+/**
+ * 아침 급등 목표가 설정 요약 (v2.1.0)
+ *  - 로그인: 본인 user_bot_states 의 morning_tp_enabled · morning_tp_pct 병합 (설정 행이 없으면 기본 +3.0%)
+ *  - 비로그인: 기본 +3.0% 표시
+ *  - net_pct: 목표 수익률에서 실제 왕복 마찰(손익분기 상승률 · 10원 호가 반올림 반영)을 뺀 예상 순수익률
+ */
+export function buildMorningTp(myBotStates, settings, price, user) {
+  const byBot = {};
+  for (const sid of MANAGED_IDS) {
+    const mine = myBotStates && myBotStates[sid];
+    const hasRow = !!(user && mine);
+    const en = hasRow && mine.morning_tp_enabled !== null && mine.morning_tp_enabled !== undefined ? Number(mine.morning_tp_enabled) : null;
+    const p = hasRow ? mine.morning_tp_pct : null;
+    const pct = (hasRow && Number.isFinite(Number(p)) && Number(p) >= MORNING_TP_MIN_PCT && Number(p) <= MORNING_TP_MAX_PCT)
+      ? Math.round(Number(p) * 100) / 100 : DEFAULT_MORNING_TP_PCT;
+    byBot[sid] = { enabled: en === null ? DEFAULT_MORNING_TP_ENABLED : en === 1, pct, saved: hasRow };
+  }
+  // 대표값: 본인 설정 행 중 가장 최근에 저장된 값(없으면 기본값)
+  let source = 'default';
+  let enabled = DEFAULT_MORNING_TP_ENABLED;
+  let pct = DEFAULT_MORNING_TP_PCT;
+  if (user) {
+    const rows = MANAGED_IDS.map((sid) => (myBotStates && myBotStates[sid] ? { sid, ...myBotStates[sid] } : null)).filter(Boolean)
+      .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+    if (rows.length) {
+      const r = rows[0];
+      source = 'user';
+      enabled = Number(r.morning_tp_enabled === null || r.morning_tp_enabled === undefined ? 1 : r.morning_tp_enabled) === 1;
+      const v = Number(r.morning_tp_pct);
+      if (Number.isFinite(v) && v >= MORNING_TP_MIN_PCT && v <= MORNING_TP_MAX_PCT) pct = Math.round(v * 100) / 100;
+    }
+  }
+  const be = price ? roundTripBreakEven(price, settings) : null;
+  const friction = round2(frictionPct(settings && settings.slippage_pct, settings && settings.slippage_enabled !== false));
+  const breakEvenPct = be && Number.isFinite(Number(be.rise_pct)) ? Number(be.rise_pct) : friction;
+  return {
+    enabled, pct, source,
+    default_enabled: DEFAULT_MORNING_TP_ENABLED,
+    default_pct: DEFAULT_MORNING_TP_PCT, min_pct: MORNING_TP_MIN_PCT, max_pct: MORNING_TP_MAX_PCT,
+    quick_pcts: MORNING_TP_QUICK_PCTS,
+    friction_pct: friction, break_even_pct: breakEvenPct,
+    net_pct: Math.round((pct - breakEvenPct) * 100) / 100,
+    by_bot: byBot,
+    can_edit: !!user,
+  };
+}
+
 export async function loadCore(env, user = null) {
   const today = kstDateStr();
   const [
-    accounts, snapRows, ruleRows, settings, sellRows, feeRows, eventRows, ref, myStateRows,
+    accounts, snapRows, ruleRows, settings, sellRows, feeRows, eventRows, ref,
   ] = await Promise.all([
     bq(env, [['SELECT * FROM forward_accounts', []]]).then((x) => x[0]),
     bq(env, [['SELECT strategy_id, trade_date, equity_krw, cash_krw, grams, price_krw, daily_return_pct, cum_return_pct FROM forward_daily_snapshots ORDER BY trade_date ASC, strategy_id ASC', []]]).then((x) => x[0]),
@@ -61,13 +130,15 @@ export async function loadCore(env, user = null) {
     bq(env, [['SELECT strategy_id, trade_date, fee_krw FROM forward_trades', []]]).then((x) => x[0]),
     bq(env, [['SELECT * FROM risk_events ORDER BY id DESC LIMIT 25', []]]).then((x) => x[0]),
     loadReferencePrice(env),
-    user ? bq(env, [['SELECT bot_id, paused, custom_note, updated_at FROM user_bot_states WHERE user_id = ?', [user.id]]]).then((x) => x[0]) : Promise.resolve([]),
   ]);
+  const myStateRows = user ? await selectUserBotStates(env, user.id) : [];
   const myBotStates = {};
   for (const r of myStateRows) {
     myBotStates[r.bot_id] = {
       bot_id: r.bot_id, paused: Number(r.paused || 0),
       custom_note: r.custom_note || null, updated_at: r.updated_at || null,
+      morning_tp_enabled: Number(r.morning_tp_enabled === null || r.morning_tp_enabled === undefined ? 1 : r.morning_tp_enabled),
+      morning_tp_pct: round2Or(r.morning_tp_pct, DEFAULT_MORNING_TP_PCT),
     };
   }
 
@@ -174,7 +245,7 @@ export async function loadCore(env, user = null) {
     a.excess_vs_hold_krw = bh ? a.equity - bh.equity : 0;
   }
 
-  // 내 상태(계정별) 병합 — 공용 공식 계좌·상태는 그대로 두고, 내 일시정지 여부만 따로 얹는다.
+  // 내 상태(계정별) 병합 — 공용 공식 계좌·상태는 그대로 두고, 내 일시정지 여부·아침 목표가만 따로 얹는다.
   for (const sid of STRATEGY_IDS) {
     const a = baseAccounts[sid];
     if (!a) continue;
@@ -182,7 +253,10 @@ export async function loadCore(env, user = null) {
     a.my_paused = mine ? Number(mine.paused || 0) : 0;
     a.my_paused_at = mine && mine.paused ? mine.updated_at : null;
     a.my_custom_note = mine && mine.paused ? mine.custom_note : null;
+    a.my_morning_tp_enabled = mine ? Number(mine.morning_tp_enabled) : (DEFAULT_MORNING_TP_ENABLED ? 1 : 0);
+    a.my_morning_tp_pct = mine ? Number(mine.morning_tp_pct) : DEFAULT_MORNING_TP_PCT;
   }
+  const morningTp = buildMorningTp(myBotStates, settings, price, user);
 
   // 리스크 상태 (자동매매 봇 3종)
   const riskStates = [];
@@ -266,6 +340,7 @@ export async function loadCore(env, user = null) {
     schedule: SCHEDULE,
     today: today,
     my_bot_states: myBotStates,
+    morning_tp: morningTp,
   };
 }
 
@@ -296,8 +371,27 @@ export async function loadPredictions(env) {
     actual_return_pct: p.actual_return_pct, actual_direction: p.actual_direction,
     hit: p.hit === null || p.hit === undefined ? null : Number(p.hit), evaluated_at: p.evaluated_at,
   }));
+  // v2.1.0 — 09:40 개장 체크의 아침 급등 목표 익절 신호(forward_morning_tp_signals)를 날짜별로 묶어 open_checks 에 붙인다.
+  let mtpRows = [];
+  try {
+    const res = await env.DB.prepare(
+      'SELECT trade_date, strategy_id, checked_at, check_price, avg_cost, target_pct, target_price, rise_pct, status, note FROM forward_morning_tp_signals ORDER BY trade_date DESC, strategy_id ASC LIMIT 60'
+    ).all();
+    mtpRows = res.results || [];
+  } catch (e) { mtpRows = []; }
+  const mtpByDate = {};
+  for (const r of mtpRows) {
+    if (!mtpByDate[r.trade_date]) mtpByDate[r.trade_date] = [];
+    mtpByDate[r.trade_date].push({
+      strategy_id: r.strategy_id, strategy_name: (STRATEGY_META[r.strategy_id] || {}).name || r.strategy_id,
+      checked_at: r.checked_at, check_price: Number(r.check_price), avg_cost: Number(r.avg_cost),
+      target_pct: Number(r.target_pct), target_price: r.target_price === null ? null : Number(r.target_price),
+      rise_pct: Number(r.rise_pct), status: r.status, note: r.note,
+    });
+  }
+  const openChecks = openRows.map((o) => ({ ...o, morning_tp: mtpByDate[o.trade_date] || [], morning_tp_hits: (mtpByDate[o.trade_date] || []).map((x) => x.strategy_id) }));
   const todayPrediction = predictions.find((p) => p.predict_date === today) || null;
-  const todayOpenCheck = openRows.find((o) => o.trade_date === today) || null;
+  const todayOpenCheck = openChecks.find((o) => o.trade_date === today) || null;
   const tradesTodayBy = {}; todayTradeRows.forEach((r) => { tradesTodayBy[r.strategy_id] = Number(r.n); });
   return {
     predictions,
@@ -305,7 +399,7 @@ export async function loadPredictions(env) {
       total, evaluated, hits, pending: total - evaluated,
       hit_rate_pct: evaluated > 0 ? round2(hits / evaluated * 100) : null,
     },
-    open_checks: openRows,
+    open_checks: openChecks,
     today: {
       date: today,
       prediction: todayPrediction,
@@ -364,6 +458,7 @@ export async function buildForwardPayload(env, user = null) {
     },
     price_meta: core.price_meta,
     settings: core.settings,
+    morning_tp: core.morning_tp,
     calendar: { today: core.today, next_prediction_date: core.next_prediction_date, next_trading_day: ms.next_trading_day },
     schedule: core.schedule,
     accounts: core.accounts,

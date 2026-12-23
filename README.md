@@ -1,7 +1,7 @@
 # GOLD SIGNAL DESK
 
 케이뱅크(NH투자증권 제휴) **KRX 금시장 1g 현물 투자**를 위한 가상 모의투자 · **실전 포워드 테스트** · 거시/뉴스 리서치 데스크.
-Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v2.0.5** (자동매매 현황 `오늘의 자동매매` 4단계 핀테크 타임라인 개편 — 가로 진행 트랙·원형 노드·화이트 카드·골드 카운트다운 바 + 경과율 진행률 바)
+Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v2.1.0** (아침 급등 목표가 익절 — 전날 산 1g이 다음날 09:40 개장 체크에서 평단 대비 목표가에 닿으면 아침 급등 익절 · 목표가(%)는 로그인 후 사용자별 설정 · 기본 +3.0%)
 
 > ⚠️ 실제 케이뱅크·NH투자증권 계좌 자동 주문 기능은 없습니다. 가상 모의투자·전략 검증용이며 투자 조언이 아닙니다.
 
@@ -47,7 +47,7 @@ Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 
 | 단계 | 규칙 시각 (KST) | GitHub cron (UTC) | 하는 일 |
 | --- | --- | --- | --- |
 | 1. 장전 리서치·예측 | **08:30** | `23 23 * * 0-4` (08:23 KST) | 밤사이 뉴스·국제 금·환율 수집 → 오늘의 복합 스코어·신호를 `forward_predictions` 에 **미리 확정 저장** (룩어헤드 차단) |
-| 2. 개장 40분 진정 체크 | **09:40** | `40 0 * * 1-5` | 08:30 기준가 대비 **±1.5% 이상 급등락**이면 "변동성 과열 → 추격매수 보류(관망)"로 자동 방어, `forward_open_checks` 에 기록 |
+| 2. 개장 40분 진정 체크 | **09:40** | `40 0 * * 1-5` | 08:30 기준가 대비 **±1.5% 이상 급등락**이면 "변동성 과열 → 추격매수 보류(관망)"로 자동 방어, `forward_open_checks` 에 기록 · **아침 급등 목표가 익절**: 보유 중인 관리 봇이 평단 대비 목표(`+N%`, 기본 +3.0%)에 닿으면 `forward_morning_tp_signals` 에 신호 기록 → 15:10 최종 판단에서 `morning_gap_tp`(아침 급등 익절) 로 전량 매도 |
 | 3. 최종 판단·체결 | **15:10** (마감 20분 전) | `8 6 * * 1-5` (15:08 KST) | 하루 최대 1회 · 애매하면 매매 없음. **슬리피지 반영 체결가**로 4대 봇 가상 체결 (`forward_trades`). cron 지연으로 15:30 이후 실행되면 `timing='delayed'` + **"지연 체결(장외)"** 배지 |
 | 4. 장마감 종가 정산 | **15:45** | `43 6 * * 1-5` (15:43 KST) | 종가 기준 일별 자산 스냅샷(`forward_daily_snapshots`), 08:30 예측의 적중 여부 정산(`actual_close`, `actual_return_pct`, `hit`) |
 
@@ -120,7 +120,7 @@ Cloudflare Pages (public/)  +  Pages Functions (functions/api/*)  +  D1 (gold-si
   GET  /api/dashboard   데스크 데이터
   GET  /api/forward     포워드 리더보드 (계좌·스냅샷·예측 적중·체결·리스크 상태)
   GET  /api/risk        리스크 기준·상태·이력
-  POST /api/risk        update_rules | reset_rules | update_settings | pause | resume
+  POST /api/risk        update_rules | reset_rules | update_settings | pause | resume | set_morning_tp (아침 급등 목표가 설정 · 로그인 필수)
   GET  /api/portfolio   내 수동 모의계좌 상태
   POST /api/portfolio   buy | sell | sell_all | reset | set_seed | reset_daily | set_free_fill
   GET  /api/backtest    과거 참고 백테스트(기본 run + 일봉 + 체결)
@@ -157,7 +157,8 @@ Cloudflare Pages (public/)  +  Pages Functions (functions/api/*)  +  D1 (gold-si
 - **리스크**: `risk_rules` · `risk_events`
 - **사용자·인증**: `users` · `sessions`
 - **사용자별 수동 모의계좌**: `user_manual_accounts` · `user_manual_trades` (레거시 공용 `manual_account` · `manual_trades` 는 보존만 하고 신규 로그인 사용자는 사용하지 않음)
-- **사용자별 봇 상태**: `user_bot_states`
+- **사용자별 봇 상태**: `user_bot_states` (`paused` · `custom_note` + v2.1.0 `morning_tp_enabled` · `morning_tp_pct`)
+- **아침 급등 목표가 익절 신호**: `forward_morning_tp_signals` (09:40 개장 체크에서 목표가 도달한 보유 봇 · 평단 · 목표가 · 상승률)
 - **시세/뉴스/신호**: `daily_prices` · `news` · `market_signal`
 - **과거 참고 백테스트**: `backtest_runs` · `backtest_strategy_results` · `backtest_equity_curve` · `backtest_trades`
 - **기타**: `app_settings`(슬리피지·개장 급변 가드) · `pipeline_runs`
@@ -173,7 +174,7 @@ pip install -r requirements.txt
 
 # 1) 도메인 단위 테스트 (수수료 0.22% · 10원 호가 · 1g 정수 · 슬리피지 · KRX 환산 공식 · 백테스트 · 리스크 4종
 #    · KRX 휴장일 · look-ahead 제거 · 자동 재개 · 수수료 창 · 뉴스 감성 v2.1 · 모순 문구 · 동시 주문 원자성 · 엣지 케이스
-#    · 쿨다운 off-by-one 재손절 refresh · pause→resume 상호작용 · 손익분기 통일 · 보안 감사 · 스트레스) — 129개
+#    · 쿨다운 off-by-one 재손절 refresh · pause→resume 상호작용 · 손익분기 통일 · 보안 감사 · 스트레스 · 아침 급등 목표가 익절) — 142개
 python3 -m unittest discover -s tests -v
 
 # 1-a) 파이프라인 4단계 E2E 시뮬레이션 (인메모리 SQLite · 12거래일 + 12/25 휴장일 + 과열 보류/진정 허용
@@ -181,7 +182,7 @@ python3 -m unittest discover -s tests -v
 python3 -m unittest tests.test_pipeline_e2e -v
 
 # 1-b) Pages Functions 통합 테스트 (node 22+: node:sqlite 로 D1 모의, 인증/Origin/CSRF·resume 가드·동시 주문 409·
-#      title_ko 패스스루 · 수수료 창 휴장일 경계 · 재개 직후 초기화 · 손익분기 통일 · 가입 초기 시드 — 195 assertions)
+#      title_ko 패스스루 · 수수료 창 휴장일 경계 · 재개 직후 초기화 · 손익분기 통일 · 가입 초기 시드 · 아침 급등 목표가 설정 격리(유저 A 2.5% ↔ B 5.0%) — 225 assertions)
 node tests/test_functions.mjs
 
 # 1-c) R4 스트레스 테스트 (극단 시나리오 4종 × 4전략 + 리스크 기제 발동/해제)
@@ -201,7 +202,7 @@ python3 scripts/collect_and_predict.py --job settle     --local-db local.sqlite 
 # 3) Python ↔ JS 백테스트 엔진 일치 검증 (node 22+, 픽스처 기반 — data/ 불필요)
 node tests/test_engine_parity.mjs
 
-# 3-b) 거래 사유·리스크 코드 한글 매핑 커버리지 (v2.0.2 — 57 assertions)
+# 3-b) 거래 사유·리스크 코드 한글 매핑 커버리지 (v2.0.2 · morning_gap_tp → 아침 급등 익절 — 59 assertions)
 node tests/test_reason_mapping.mjs
 
 # 4) D1 뉴스 감성 재점수화 (v2.1 휴리스틱, --dry-run 으로 변경 내역만 확인)
@@ -228,11 +229,13 @@ bash scripts/deploy_pending.sh
 wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0001_init.sql
 wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0002_qa_hardening.sql   # 기존 DB 업그레이드
 wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0004_multi_user_auth.sql  # v2.0.0 자체 로그인·사용자별 분리
+wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0005_morning_tp_target.sql  # v2.1.0 아침 급등 목표가 익절
 wrangler pages deploy public --project-name gold-signal-desk --branch main
 ```
 
 `0002_qa_hardening.sql` 은 `manual_account.version/last_op_id`, `daily_prices.is_trading_day`(+휴장일 0 표시), `latest_quote`, `admin_audit` 테이블·인덱스를 추가하며 기존 포워드·수동 계좌 데이터는 보존합니다.
 `0004_multi_user_auth.sql` 은 `users`·`sessions`·`user_manual_accounts`·`user_manual_trades`·`user_bot_states` 를 멱등(`CREATE TABLE IF NOT EXISTS`)으로 추가하며 기존 `manual_account`·`manual_trades` 와 공용 `forward_*` 기록은 건드리지 않습니다.
+`0005_morning_tp_target.sql` 은 `user_bot_states` 에 `morning_tp_enabled`(기본 1)·`morning_tp_pct`(기본 3.0) 컬럼과 `forward_morning_tp_signals` 테이블을 추가합니다(이미 적용된 DB 는 `apply_d1_migration.py` 가 PRAGMA 로 확인해 건너뜁니다).
 `wrangler.toml` 에 `DB` → `gold-signal-desk-db` 바인딩이 들어 있습니다.
 
 ---
@@ -263,6 +266,7 @@ wrangler pages deploy public --project-name gold-signal-desk --branch main
   3. **전략 봇 & 안전장치 보드** — 4대 봇 요약 행(현재 자산·수익률·상태, 부제 `핵심 · 0g · 0건` 형식) · 3중 안전장치 상태(서킷브레이커·방어 모드·손절 쿨다운·수수료 브레이크) 여유/발동 한눈 표
   4. **최근 자동매매 · 금 뉴스 2단**(모바일 1단) — 최근 체결/관망 로그(이력 2건 이하면 오늘의 판단 요약: 복합 점수 · 기대 변동폭 vs 왕복 마찰비용 · 다음 체결 예정 시각 병기) · 최신 뉴스 3건(한글 제목/원제 + 감성 아이콘 필 배지)
   5. 하단 아코디언 — 수수료/본전 안내 · 시세 안내(지표·판단 근거는 카드로 이동해 중복 제거)
+- **아침 급등 목표가 익절(v2.1.0)**: 전날 매수해 둔 1g이 다음날 아침 급등해 목표가에 닿으면 익절하는 오버나이트 갭 전략입니다. 자동매매 탭에 `아침 급등 목표가 익절 · 내 목표가 설정` 컴팩트 카드를 두었습니다 — 로그인 시 토글(ON/OFF) + 숫자 입력(+0.5~20%, 기본 +3.0%) + 빠른 선택(`+1.5% / +2% / +3% / +5%`) + `저장`(44px 균형), 예상 순수익 미리보기(`+3.0% → 실질 순수익 약 +2.45%`, 왕복 마찰 0.55% 차감 = 10원 호가 반올림 반영 손익분기 상승률 기준). 비로그인 시에는 기본 `+3.0%` 와 `로그인 후 변경` 버튼만 표시합니다. 저장은 `POST /api/risk { action:'set_morning_tp', bot_id:'all'|strategy_id, morning_tp_enabled, morning_tp_pct }` — 로그인 필수(미로그인 401), 범위 밖 400, **본인 `user_bot_states` 행만** 변경해 다른 사용자와 섞이지 않습니다(일시정지 상태는 유지). 09:40 개장 체크는 기존 ±1.5% 과열 가드와 함께 보유 중인 관리 봇(기준선 `buy_hold` 제외)의 평단 대비 상승률을 평가해 목표가 도달 시 `forward_morning_tp_signals` 에 `triggered` 신호를 남기고, 15:10 최종 판단에서 `morning_gap_tp`(사유 라벨 `아침 급등 익절`)로 전량 매도합니다(아침에 신호가 났으면 15:10 시세가 목표 밑으로 되돌려도 익절). 공용 벤치마크 봇에는 로그인 사용자 설정 중 가장 최근 저장값이 적용되고, 설정이 없으면 기본 +3.0% 입니다. 타임라인 09:40 보조 문구는 `±1.5% 급변 가드 · 목표가 익절`, 신호가 있은 날은 `기준가 대비 +x.xx% · 아침 급등 익절 N건` 으로 표시됩니다.
 - **오늘의 자동매매 타임라인 개편(v2.0.5)**: 자동매매 현황 `오늘의 자동매매` 카드의 4단계 카드와 카운트다운 바를 핀테크 타임라인으로 다시 만들었습니다. 카드 상단의 굵은 색상 보더(`border-top`)를 없애고, 카드 위를 가로로 잇는 연결 진행선과 단계별 원형 노드(완료 = 그린 체크 원, 미집계 = 점선 회색 원, 다음 실행 = 골드 이중 링 펄스, 대기 = 연한 회색 원)를 두었습니다. 완료 구간까지 연결선을 컬러로 채워 하루의 흐름이 한눈에 보입니다. 카드는 화이트(다크 `#1A202C`) + 옅은 보더 + 은은한 그림자로 정리하고, 현재/다음 실행 단계만 은은한 골드 틴트와 또렷한 골드 보더로 시선을 모읍니다. 상태(`완료`·`미집계`·`다음 실행`·`대기`)는 작은 필 배지, 시각은 `tabular-nums` 17px Bold, 제목 15.5px Bold, 보조 문구 13px로 정리했습니다. 하단 카운트다운은 좌측 `다음 자동 실행 · 최종 체결 15:10(12/23)` / 우측 30px `tabular-nums` 타이머로 통합하고, 아래에 `08:30`~`15:45` 기준 경과율을 보여 주는 얇은 골드 진행률 바를 붙였습니다(1초마다 타이머·진행률만 갱신해 펄스 애니메이션이 끊기지 않음). 모바일(720px 이하)은 좌측 세로 연결선 + 노드 / 우측 카드의 세로 타임라인으로 바뀝니다.
 - **이력 필터 정렬 · `단순 보유` 버그 수정 · 수동매매 로그인 카드 · 자동매매 현황 상단(v2.0.4)**: `과거 참고 체결 이력`·`자동매매 이력` 필터 바를 데스크톱에서 한 줄 좌(전략)·우(구분) 양끝 정렬하고 아래 얇은 구분선으로 표와 분리했습니다(모바일 2줄 스택). 카드 제목은 좌측, 건수 메타는 우측 끝 정렬(`hist-head`). 백테스트 `기본값으로` 초기화가 필터 상태 키를 `side`로 잘못 넣어 `단순 보유 1` 선택 시 이력이 비어 보이던 버그를 `kind: 'all'`로 고치고, 필터 상태를 항상 `all` 기본값으로 정규화했습니다. 건수 뱃지는 반대쪽 축의 현재 필터와의 교집합 기준이라 선택한 조합에 실제로 보이는 건수와 일치합니다. 수동매매 비로그인 `내 모의 계좌` 카드는 중앙 정렬·골드 계좌 아이콘·스펙 한 줄(`기본 1,000만 원 · 시드 직접 설정`)·44px 로그인/회원가입 버튼으로 채우고, 좌측 시세 카드에 `실시간 · KRX` 미니 배지와 골드 톤 손익분기 강조를 넣었습니다. 자동매매 현황 상단은 뉴스 탭과 같은 전폭 4열 `stat-card`(진행 · KRX 기준가 · 봇 시드 · 운용 상태)로 바꾸고 중복 배너를 제거해 다음 실행 카운트다운을 `오늘의 자동매매` 카드 안에 통합했으며, 완료 단계는 그린 체크·연한 그린 톤, 다음 단계는 골드 보더·하이라이트로 위계를 강화했습니다.
 - **뉴스 감성 아이콘 필 배지 · 뉴스 탭 상단 개선(v2.0.3)**: 뉴스 탭 전체 기사 리스트와 데스크 `금 뉴스` 카드(3건)의 감성 라벨을 같은 `sentBadgeHTML()` 컴포넌트로 통일했습니다. 호재는 레드 톤 배경·텍스트 + 상승 삼각형 SVG(`▲ 호재 +20`), 악재는 블루 톤 + 하락 삼각형 SVG(`▼ 악재 -38`), 중립은 쿨그레이 톤 + 수평 바 SVG(`— 중립 -10`). `border-radius: 999px` 필 배지, 데스크 카드는 컴팩트 패딩(`2px 8px`), 다크 모드 고대비 색상(`#FF7B7D` · `#6EA8FE` · `#CBD5E1`)을 따로 둡니다. 뉴스 탭 상단은 수동매매 `stat-card` 4열 그리드(수집 시각 · 총 수집 · 뉴스 감성 · 감성 분포), 필터는 데스크톱 한 줄 좌우 정렬(좌: 감성 · 우: 언어) + 하단 `복합 스코어 35% 반영` 안내와 호재·중립·악재 감성 분포 바로 재구성했습니다(모바일 2×2 카드 · 필터 2줄 스택).

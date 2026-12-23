@@ -72,6 +72,12 @@ def is_multi_user_auth_applied(store: Store) -> bool:
     return {"users", "sessions", "user_manual_accounts", "user_manual_trades", "user_bot_states"} <= tables
 
 
+def is_morning_tp_applied(store: Store) -> bool:
+    cols = {r.get("name") for r in store.query("PRAGMA table_info(user_bot_states)")}
+    tables = {r.get("name") for r in store.query("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    return {"morning_tp_enabled", "morning_tp_pct"} <= cols and "forward_morning_tp_signals" in tables
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("sql_file", nargs="?", default=str(ROOT / "db" / "migrations" / "0002_qa_hardening.sql"))
@@ -92,6 +98,9 @@ def main(argv=None) -> int:
             return 0
         if path.name.startswith("0004") and is_multi_user_auth_applied(store):
             print("[migrate] 0004_multi_user_auth 는 이미 적용되어 있습니다 — 건너뜀")
+            return 0
+        if path.name.startswith("0005") and is_morning_tp_applied(store):
+            print("[migrate] 0005_morning_tp_target 은 이미 적용되어 있습니다 — 건너뜀")
             return 0
         stmts = split_statements(sql)
         print(f"[migrate] {path.name}: {len(stmts)}개 문장 적용 시작")

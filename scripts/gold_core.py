@@ -38,6 +38,11 @@ DEFAULT_SLIPPAGE_PCT = 0.05           # 0.05%
 DEFAULT_SLIPPAGE_MIN_KRW = 10         # 최소 10원/g
 
 DEFAULT_OPEN_GAP_GUARD_PCT = 1.5      # 09:40 개장 40분 후 진정 체크 ±1.5%
+# v2.1.0 — 아침 급등 목표가 익절(오버나이트 갭 목표 익절): 보유 1g이 평단 대비 +N%에 닿으면 익절
+DEFAULT_MORNING_TP_ENABLED = True
+DEFAULT_MORNING_TP_PCT = 3.0
+MORNING_TP_MIN_PCT = 0.5
+MORNING_TP_MAX_PCT = 20.0
 DEFAULT_INITIAL_CAPITAL = 10_000_000
 DEFAULT_FEE_GUARD_MARGIN_PCT = 1.0
 DEFAULT_TAKE_PROFIT_PCT = 5.0
@@ -718,12 +723,24 @@ def decide_action(strategy_id: str, acct: dict, ctx: dict, params: dict, rules: 
     grams = int(acct.get("grams", 0))
     cash = int(acct.get("cash_krw", 0))
     initial = int(acct.get("initial_capital", 0))
+    avg_cost = float(acct.get("avg_cost", 0.0) or 0.0)
 
     if risk.get("paused"):
         if risk.get("liquidate") and grams > 0:
             return {"side": "sell", "grams": grams, "reason": "circuit_liquidate",
                     "note": "서킷브레이커 발동 · 전량 현금화 설정", "is_stop_loss": False}
         return None
+
+    # v2.1.0 — 아침 급등 목표 익절: 보유 중인 관리 봇(기준선 buy_hold 제외)이 평단 대비 +목표%에 닿으면 전량 익절
+    # (09:40 개장 체크에서 포착한 morning_tp_signal 이 있으면 15:10 시세가 목표 밑으로 내려와도 익절한다)
+    if (bool(ctx.get("morning_tp_enabled")) and strategy_id in RISK_MANAGED_STRATEGIES
+            and grams > 0 and avg_cost > 0):
+        mtp = float(ctx.get("morning_tp_pct") or DEFAULT_MORNING_TP_PCT)
+        mtp_target = avg_cost * (1.0 + mtp / 100.0)
+        if price >= mtp_target or bool(ctx.get("morning_tp_signal")):
+            return {"side": "sell", "grams": grams, "reason": "morning_gap_tp",
+                    "note": f"아침 급등 목표 익절: 현재가 {price:,}원 ≥ 평단 {avg_cost:,.0f}원 +{mtp:.1f}% → 전량 매도",
+                    "is_stop_loss": False}
 
     blocked_buy = bool(risk.get("blocked_buy")) or open_overheat
     defensive = bool(risk.get("defensive"))
@@ -1234,6 +1251,8 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
                  slippage_min_krw: int = DEFAULT_SLIPPAGE_MIN_KRW,
                  rules: dict | None = None,
                  pause_resume_days: int = 10,
+                 morning_tp_enabled: bool = False,
+                 morning_tp_pct: float = DEFAULT_MORNING_TP_PCT,
                  trace: bool = False):
     """days: 날짜 오름차순 리스트 [{date, price, quant_score, vol20_pct}, ...].
 
@@ -1286,6 +1305,7 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
             ctx = {
                 "score": score, "expected_move_pct": e_move, "price": price,
                 "day_ret_pct": day_ret, "sma20": sma20, "open_overheat": False,
+                "morning_tp_enabled": bool(morning_tp_enabled), "morning_tp_pct": float(morning_tp_pct),
             }
 
             day_events: list[dict] = []
@@ -1423,6 +1443,8 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
             "slippage_pct": float(slippage_pct),
             "slippage_min_krw": int(slippage_min_krw),
             "pause_resume_days": resume_days,
+            "morning_tp_enabled": bool(morning_tp_enabled),
+            "morning_tp_pct": float(morning_tp_pct),
         },
         "start_date": days[0]["date"] if days else None,
         "end_date": days[-1]["date"] if days else None,

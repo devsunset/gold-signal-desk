@@ -571,5 +571,164 @@ class TestPipelineE2E(unittest.TestCase):
         store.close()
 
 
+class TestMorningTpPipeline(unittest.TestCase):
+    """v2.1.0 — 09:40 아침 급등 목표 익절 신호 → 15:10 morning_gap_tp 매도 + 사용자 설정 반영."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._orig = {
+            "build_daily_rows": cp.build_daily_rows,
+            "collect_news": cp.collect_news,
+            "fetch_live_quote": cp.fetch_live_quote,
+            "now_kst": cp.now_kst,
+            "DATA_DIR": cp.DATA_DIR,
+        }
+        self.store = make_store(self.tmp.name)
+        for name in ("0004_multi_user_auth.sql", "0005_morning_tp_target.sql"):
+            self.store.conn.executescript((ROOT / "db/migrations" / name).read_text(encoding="utf-8"))
+        self.store.conn.commit()
+        self.now = [kst_at(FIRST, 8, 30)]
+        self.live = {"price": 0}
+        cp.DATA_DIR = Path(self.tmp.name) / "data"
+        cp.now_kst = lambda: self.now[0]
+        cp.build_daily_rows = self._fake_rows
+        cp.collect_news = lambda: []
+        cp.fetch_live_quote = self._fake_quote
+
+    def tearDown(self):
+        for k, v in self._orig.items():
+            setattr(cp, k, v)
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _row(self, ds: str) -> dict:
+        close, _, _, score = SERIES.get(ds, (150000, 0, 0, 0))
+        return {
+            "trade_date": ds, "gold_usd": 3600.0, "usdkrw": 1338.0, "dxy": 104.0,
+            "us10y": 4.2, "vix": 16.0, "gold_krw": close, "gold_krw_krx": None, "gold_krw_theory": close,
+            "premium_pct": None, "price_source": "theoretical",
+            "mom5_pct": 0.5, "mom20_pct": 1.0, "fx10_pct": 0.1, "dxy10_pct": -0.1,
+            "us10y_bp": -1.0, "vol20_pct": 3.0, "quant_score": score, "is_trading_day": 1,
+        }
+
+    def _fake_rows(self):
+        today = self.now[0].date().isoformat()
+        out, d = [], dt.date(2026, 12, 1)
+        while d < dt.date.fromisoformat(today):
+            ds = d.isoformat()
+            if krx.is_trading_day(ds):
+                out.append(self._row(ds))
+            d += dt.timedelta(days=1)
+        if not out:
+            out.append(self._row(today))
+        return out
+
+    def _fake_quote(self, store=None):
+        return {
+            "price": int(self.live["price"]), "gold_usd": 3600.0, "usdkrw": 1338.0,
+            "quote_time": self.now[0].isoformat(timespec="seconds"),
+            "quote_hm": self.now[0].strftime("%H:%M"),
+            "source": "theoretical_live", "source_label": "이론 환산가 (테스트)",
+            "fetched_at": self.now[0].isoformat(timespec="seconds"),
+        }
+
+    def _step(self, job: str, date: str, hh: int, mm: int, price: int) -> dict:
+        self.now[0] = kst_at(date, hh, mm)
+        self.live["price"] = price
+        return getattr(cp, f"cmd_{job}")(self.store, date)
+
+    def _prepare_holdings(self):
+        """d1(12-14) 4단계를 돌리고 관리 봇 2종에 전날 매수해 둔 10g · 평단 150,000원을 주입한다."""
+        d1 = "2026-12-14"
+        self._step("premarket", d1, 8, 30, SERIES[d1][0])
+        self._step("open_check", d1, 9, 40, SERIES[d1][1])
+        self._step("trade", d1, 15, 10, SERIES[d1][2])
+        self._step("settle", d1, 15, 45, SERIES[d1][0])
+        for sid in ("ai_signal", "fee_guard"):
+            self.store.execute(
+                "UPDATE forward_accounts SET grams=10, avg_cost=150000.0, cash_krw=8500000 WHERE strategy_id=?", (sid,))
+
+    def _add_user(self, bot_id: str, enabled: int, pct: float, updated_at: str):
+        self.store.execute(
+            "INSERT OR IGNORE INTO users (id, username, display_name, password_hash, password_salt, created_at) "
+            "VALUES ('u1', 'qa_tp', '목표', 'h', 's', '2026-12-15T08:00:00+09:00')")
+        self.store.execute(
+            "INSERT INTO user_bot_states (user_id, bot_id, paused, morning_tp_enabled, morning_tp_pct, updated_at) "
+            "VALUES ('u1', ?, 0, ?, ?, ?)", (bot_id, enabled, pct, updated_at))
+
+    def test_morning_gap_tp_signal_then_sell(self):
+        d2 = "2026-12-15"
+        self._prepare_holdings()
+        # 로그인 사용자가 목표를 +2.0% 로 설정 (가장 최근 저장값이 공용 봇 목표가로 적용)
+        self._add_user("ai_signal", 1, 2.0, "2026-12-15T08:05:00+09:00")
+        self._step("premarket", d2, 8, 30, SERIES[d2][0])
+        oc = self._step("open_check", d2, 9, 40, SERIES[d2][1])   # 09:40 153,000 = 150,000 × 1.02
+        self.assertEqual(oc["status"], "overheated")             # 08:30 기준가 150,200 대비 +1.86% → 과열 가드 동시 동작
+        self.assertEqual(oc["morning_tp"]["pct"], 2.0)
+        self.assertEqual(oc["morning_tp"]["source"], "user")
+        self.assertTrue(oc["morning_tp"]["enabled"])
+        self.assertEqual({h["strategy_id"] for h in oc["morning_tp"]["hits"]}, {"ai_signal", "fee_guard"})
+        sigs = self.store.query(
+            "SELECT strategy_id, target_price, check_price, target_pct, rise_pct FROM forward_morning_tp_signals WHERE trade_date=? ORDER BY strategy_id", (d2,))
+        self.assertEqual([r["strategy_id"] for r in sigs], ["ai_signal", "fee_guard"])
+        self.assertTrue(all(r["target_price"] == 153000 and r["check_price"] == 153000 and r["target_pct"] == 2.0 for r in sigs))
+        self.assertAlmostEqual(sigs[0]["rise_pct"], 2.0, places=4)
+        oc_note = self.store.query("SELECT note FROM forward_open_checks WHERE trade_date=?", (d2,))[0]["note"]
+        self.assertIn("아침 급등 목표 익절 2건", oc_note)
+        # 15:10 150,200원 — 목표 밑으로 되돌려도 09:40 아침 신호가 있으면 morning_gap_tp 로 전량 익절
+        tr = self._step("trade", d2, 15, 10, SERIES[d2][2])
+        sells = [a for a in tr["actions"] if a["reason"] == "morning_gap_tp"]
+        self.assertEqual({a["strategy"] for a in sells}, {"ai_signal", "fee_guard"})
+        self.assertTrue(all(a["side"] == "sell" and a["grams"] == 10 for a in sells))
+        self.assertEqual(tr["morning_tp"]["signals"], ["ai_signal", "fee_guard"])
+        rows = self.store.query(
+            "SELECT strategy_id, side, grams, reason FROM forward_trades WHERE trade_date=? AND reason='morning_gap_tp' ORDER BY strategy_id", (d2,))
+        self.assertEqual([(r["strategy_id"], r["side"], r["grams"]) for r in rows],
+                         [("ai_signal", "sell", 10), ("fee_guard", "sell", 10)])
+        # buy_hold(기준선)는 아침 익절 대상이 아니다
+        self.assertFalse(self.store.query(
+            "SELECT 1 AS x FROM forward_morning_tp_signals WHERE trade_date=? AND strategy_id='buy_hold'", (d2,)))
+        for sid in ("ai_signal", "fee_guard"):
+            self.assertEqual(int(self.store.query("SELECT grams FROM forward_accounts WHERE strategy_id=?", (sid,))[0]["grams"]), 0)
+
+    def test_default_3pct_not_hit_at_2pct(self):
+        d2 = "2026-12-15"
+        self._prepare_holdings()
+        self._step("premarket", d2, 8, 30, SERIES[d2][0])
+        oc = self._step("open_check", d2, 9, 40, SERIES[d2][1])   # +2.0% < 기본 +3.0%
+        self.assertEqual(oc["morning_tp"]["pct"], 3.0)
+        self.assertEqual(oc["morning_tp"]["source"], "default")
+        self.assertEqual(oc["morning_tp"]["hits"], [])
+        self.assertEqual(self.store.query("SELECT 1 AS x FROM forward_morning_tp_signals WHERE trade_date=?", (d2,)), [])
+        tr = self._step("trade", d2, 15, 10, SERIES[d2][2])
+        self.assertFalse([a for a in tr["actions"] if a["reason"] == "morning_gap_tp"])
+
+    def test_morning_tp_disabled_toggle_blocks_signal_and_sell(self):
+        d2 = "2026-12-15"
+        self._prepare_holdings()
+        self._add_user("ai_signal", 0, 2.0, "2026-12-15T08:05:00+09:00")   # 토글 OFF
+        self._step("premarket", d2, 8, 30, SERIES[d2][0])
+        oc = self._step("open_check", d2, 9, 40, SERIES[d2][1])   # +2.0% 도달이지만 꺼져 있음
+        self.assertFalse(oc["morning_tp"]["enabled"])
+        self.assertEqual(oc["morning_tp"]["hits"], [])
+        self.assertEqual(self.store.query("SELECT 1 AS x FROM forward_morning_tp_signals WHERE trade_date=?", (d2,)), [])
+        tr = self._step("trade", d2, 15, 10, SERIES[d2][2])
+        self.assertFalse([a for a in tr["actions"] if a["reason"] == "morning_gap_tp"])
+
+    def test_effective_morning_tp_resolution(self):
+        self.assertEqual(cp.effective_morning_tp(self.store), {"enabled": True, "pct": 3.0, "source": "default"})
+        self._add_user("ai_signal", 1, 2.0, "2026-12-15T08:05:00+09:00")
+        r = cp.effective_morning_tp(self.store)
+        self.assertEqual((r["enabled"], r["pct"], r["source"]), (True, 2.0, "user"))
+        # 더 최근에 끈 설정이 있으면 꺼짐
+        self._add_user("fee_guard", 0, 2.5, "2026-12-15T08:10:00+09:00")
+        r = cp.effective_morning_tp(self.store)
+        self.assertEqual((r["enabled"], r["pct"], r["source"]), (False, 2.5, "user"))
+        # 범위 밖 값은 무시하고 기본값으로 폴백
+        self._add_user("momentum_dca", 1, 99.0, "2026-12-15T08:20:00+09:00")
+        r = cp.effective_morning_tp(self.store)
+        self.assertEqual((r["enabled"], r["pct"], r["source"]), (True, 3.0, "default"))
+
+
 if __name__ == "__main__":
     unittest.main()

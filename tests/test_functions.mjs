@@ -38,6 +38,7 @@ function makeEnv() {
   db.exec(readFileSync(join(root, 'db/migrations/0002_qa_hardening.sql'), 'utf8'));
   db.exec(readFileSync(join(root, 'db/migrations/0003_krx_price.sql'), 'utf8'));
   db.exec(readFileSync(join(root, 'db/migrations/0004_multi_user_auth.sql'), 'utf8'));
+  db.exec(readFileSync(join(root, 'db/migrations/0005_morning_tp_target.sql'), 'utf8'));
   // 테스트용 거래일 2개 — KRX 실제 종가(155,900원 · 157,520원) + Yahoo 이론 환산가(155,510원 · 156,920원)
   db.exec(`INSERT INTO daily_prices (trade_date, gold_usd, usdkrw, gold_krw, gold_krw_krx, gold_krw_theory, premium_pct, price_source, is_trading_day, updated_at) VALUES
     ('2026-12-21', 3635.9, 1342.4, 157520, 157520, 156920, 0.3824, 'krx', 1, '2026-12-21T08:00:00+09:00'),
@@ -800,11 +801,110 @@ section('v1.2: /api/quote — KRX 실거래가 + 이론가 + 괴리율 + 폴백'
 }
 
 // ---------------------------------------------------------------------------
+section('v2.1: 아침 급등 목표가 익절 — 사용자별 설정·격리·검증');
+{
+  const { env, db } = makeEnv();
+  const getF = async (cookie) => jsonOf(await forward.onRequestGet({ env, request: req('/api/forward', { method: 'GET', cookie }) }));
+  const getR = async (cookie) => jsonOf(await risk.onRequestGet({ env, request: req('/api/risk', { method: 'GET', cookie }) }));
+  const postR = async (body, cookie) => jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body, cookie }) }));
+
+  // 1) 비로그인 → 기본값 +3.0% (GET /api/forward · /api/risk)
+  let f = await getF();
+  ok('비로그인 /api/forward morning_tp 기본 +3.0%', f.status === 200 && f.j.morning_tp && f.j.morning_tp.enabled === true && f.j.morning_tp.pct === 3 && f.j.morning_tp.source === 'default' && f.j.morning_tp.can_edit === false, JSON.stringify(f.j && f.j.morning_tp));
+  ok('morning_tp 예상 순수익 net_pct 2.45 (마찰 0.55 차감 · 155,900원 기준)', f.j.morning_tp.net_pct === 2.45 && f.j.morning_tp.break_even_pct === 0.55 && f.j.morning_tp.friction_pct === 0.54, JSON.stringify(f.j.morning_tp));
+  ok('morning_tp 범위·빠른선택 · 적용 봇 3종 by_bot (buy_hold 제외)', f.j.morning_tp.min_pct === 0.5 && f.j.morning_tp.max_pct === 20 && JSON.stringify(f.j.morning_tp.quick_pcts) === JSON.stringify([1.5, 2, 3, 5]) && Object.keys(f.j.morning_tp.by_bot).length === 3 && !('buy_hold' in f.j.morning_tp.by_bot), JSON.stringify(f.j.morning_tp));
+  let r = await getR();
+  ok('비로그인 /api/risk morning_tp 기본 +3.0%', r.status === 200 && r.j.morning_tp && r.j.morning_tp.pct === 3 && r.j.morning_tp.enabled === true && r.j.morning_tp.source === 'default', JSON.stringify(r.j && r.j.morning_tp));
+
+  // 2) 미로그인 쓰기 → 401 UNAUTHENTICATED
+  r = await postR({ action: 'set_morning_tp', bot_id: 'all', morning_tp_enabled: 1, morning_tp_pct: 2.5 });
+  ok('미로그인 set_morning_tp → 401 UNAUTHENTICATED', r.status === 401 && r.j.code === 'UNAUTHENTICATED', `${r.status}/${r.j && r.j.code}`);
+  r = await postR({ action: 'SET_MORNING_TP', bot_id: 'all', morning_tp_pct: 2.5 });
+  ok('미로그인 SET_MORNING_TP(별칭) → 401', r.status === 401 && r.j.code === 'UNAUTHENTICATED', `${r.status}/${r.j && r.j.code}`);
+
+  // 3) 두 사용자 가입 → A +2.5% · B +5.0% 완전 격리
+  const a = await reg(env, 'qa_tp_a', 'pass1234', '목표A');
+  const b = await reg(env, 'qa_tp_b', 'pass1234', '목표B');
+  ok('qa_tp_a · qa_tp_b 가입', a.status === 200 && b.status === 200 && a.cookie && b.cookie);
+
+  r = await postR({ action: 'set_morning_tp', bot_id: 'all', morning_tp_enabled: 1, morning_tp_pct: 2.5 }, a.cookie);
+  ok('A +2.5% 저장 200', r.status === 200 && r.j.ok === true && /\+2.5%/.test(r.j.message), JSON.stringify(r.j && r.j.message));
+  ok('A 저장 응답 morning_tp 2.5% · source user · by_bot 3종 · net 1.95', r.j.data.morning_tp.pct === 2.5 && r.j.data.morning_tp.enabled === true && r.j.data.morning_tp.source === 'user' && r.j.data.morning_tp.net_pct === 1.95 && ['ai_signal', 'fee_guard', 'momentum_dca'].every((sid) => r.j.data.morning_tp.by_bot[sid].pct === 2.5 && r.j.data.morning_tp.by_bot[sid].enabled === true), JSON.stringify(r.j.data.morning_tp));
+
+  r = await postR({ action: 'set_morning_tp', bot_id: 'all', morning_tp_enabled: 1, morning_tp_pct: 5.0 }, b.cookie);
+  ok('B +5.0% 저장 200', r.status === 200 && r.j.data.morning_tp.pct === 5 && r.j.data.morning_tp.net_pct === 4.45, JSON.stringify(r.j.data.morning_tp));
+
+  const aF = await getF(a.cookie), bF = await getF(b.cookie);
+  ok('A GET /api/forward → 내 목표 2.5% (B 5.0% 와 안 섞임)', aF.j.morning_tp.pct === 2.5 && aF.j.morning_tp.source === 'user' && aF.j.user.username === 'qa_tp_a', JSON.stringify(aF.j.morning_tp));
+  ok('B GET /api/forward → 내 목표 5.0%', bF.j.morning_tp.pct === 5 && bF.j.morning_tp.source === 'user' && bF.j.user.username === 'qa_tp_b', JSON.stringify(bF.j.morning_tp));
+  ok('A·B 각 관리 봇(3종) 계정에 내 목표가 병합 · buy_hold 는 기본값', aF.j.accounts.filter((x) => x.strategy_id !== 'buy_hold').every((x) => x.my_morning_tp_pct === 2.5) && bF.j.accounts.filter((x) => x.strategy_id !== 'buy_hold').every((x) => x.my_morning_tp_pct === 5) && aF.j.accounts.find((x) => x.strategy_id === 'buy_hold').my_morning_tp_pct === 3, JSON.stringify(aF.j.accounts.map((x) => [x.strategy_id, x.my_morning_tp_pct])));
+  const aRows = db.prepare('SELECT bot_id, morning_tp_pct, morning_tp_enabled, paused FROM user_bot_states WHERE user_id = ? ORDER BY bot_id').all(a.j.user.id);
+  const bRows = db.prepare('SELECT bot_id, morning_tp_pct, morning_tp_enabled, paused FROM user_bot_states WHERE user_id = ? ORDER BY bot_id').all(b.j.user.id);
+  ok('DB A행 3개 모두 2.5 · B행 3개 모두 5.0 (paused 0)', aRows.length === 3 && aRows.every((x) => Number(x.morning_tp_pct) === 2.5 && Number(x.morning_tp_enabled) === 1 && Number(x.paused) === 0) && bRows.length === 3 && bRows.every((x) => Number(x.morning_tp_pct) === 5 && Number(x.paused) === 0), JSON.stringify({ aRows, bRows }));
+  const aR = await getR(a.cookie), bR = await getR(b.cookie);
+  ok('GET /api/risk 도 본인 값 반환 (A 2.5 · B 5)', aR.j.morning_tp.pct === 2.5 && bR.j.morning_tp.pct === 5, JSON.stringify([aR.j.morning_tp.pct, bR.j.morning_tp.pct]));
+
+  // 4) 토글 OFF — pct 생략 시 기존 값 유지
+  r = await postR({ action: 'set_morning_tp', bot_id: 'all', morning_tp_enabled: 0 }, a.cookie);
+  ok('A 토글 OFF (pct 생략 → 기존 2.5 유지)', r.status === 200 && r.j.data.morning_tp.enabled === false && r.j.data.morning_tp.pct === 2.5, JSON.stringify(r.j.data.morning_tp));
+  const bOff = await getF(b.cookie);
+  ok('A OFF 가 B 에 영향 0 (B enabled true · 5.0)', bOff.j.morning_tp.enabled === true && bOff.j.morning_tp.pct === 5);
+  r = await postR({ action: 'set_morning_tp', bot_id: 'all', morning_tp_enabled: 1, morning_tp_pct: 2.5 }, a.cookie);
+  ok('A 다시 ON +2.5%', r.status === 200 && r.j.data.morning_tp.enabled === true);
+
+  // 5) 단일 봇 지정 — 그 봇만 변경
+  r = await postR({ action: 'set_morning_tp', bot_id: 'fee_guard', morning_tp_enabled: 1, morning_tp_pct: 1.5 }, a.cookie);
+  ok('A fee_guard 만 +1.5% 변경', r.status === 200 && r.j.data.morning_tp.by_bot.fee_guard.pct === 1.5 && r.j.data.morning_tp.by_bot.ai_signal.pct === 2.5 && r.j.data.morning_tp.by_bot.momentum_dca.pct === 2.5, JSON.stringify(r.j.data.morning_tp.by_bot));
+  const bStill = await getF(b.cookie);
+  ok('B 는 여전히 5.0% (A 부분 변경도 격리)', bStill.j.morning_tp.pct === 5);
+
+  // 6) 범위 밖 · 타입 오류 → 400 INVALID_MORNING_TP
+  const bad = [];
+  for (const v of [0.4, 20.1, 0, -1, 100, '3', '2.5', null, true, [3], {}]) {
+    const rr = await postR({ action: 'set_morning_tp', bot_id: 'all', morning_tp_pct: v }, a.cookie);
+    if (!(rr.status === 400 && rr.j.code === 'INVALID_MORNING_TP')) bad.push(`${JSON.stringify(v)}=>${rr.status}/${rr.j && rr.j.code}`);
+  }
+  ok('범위 밖/비숫자 morning_tp_pct → 400 INVALID_MORNING_TP', bad.length === 0, bad.join(', '));
+  const badEn = [];
+  for (const v of ['true', 2, -1, null, '1']) {
+    const rr = await postR({ action: 'set_morning_tp', bot_id: 'all', morning_tp_enabled: v }, a.cookie);
+    if (!(rr.status === 400 && rr.j.code === 'INVALID_MORNING_TP')) badEn.push(`${JSON.stringify(v)}=>${rr.status}/${rr.j && rr.j.code}`);
+  }
+  ok('잘못된 morning_tp_enabled → 400 INVALID_MORNING_TP', badEn.length === 0, badEn.join(', '));
+  ok('enabled·pct 둘 다 없으면 400', (await postR({ action: 'set_morning_tp', bot_id: 'all' }, a.cookie)).status === 400);
+  const badBot = [];
+  for (const t of ['buy_hold', 'nope', 123, ['ai_signal'], "ai_signal' OR 1=1"]) {
+    const rr = await postR({ action: 'set_morning_tp', bot_id: t, morning_tp_pct: 3 }, a.cookie);
+    if (!(rr.status === 400 && rr.j.code === 'INVALID_BOT')) badBot.push(`${JSON.stringify(t)}=>${rr.status}/${rr.j && rr.j.code}`);
+  }
+  ok('대상 bot_id 검증 → 400 INVALID_BOT', badBot.length === 0, badBot.join(', '));
+  let edgeOk = true;
+  for (const v of [0.5, 20]) { const rr = await postR({ action: 'set_morning_tp', bot_id: 'all', morning_tp_pct: v }, b.cookie); if (rr.status !== 200 || rr.j.data.morning_tp.pct !== v) edgeOk = false; }
+  ok('경계값 0.5% · 20.0% 허용', edgeOk);
+  await postR({ action: 'set_morning_tp', bot_id: 'all', morning_tp_pct: 5 }, b.cookie);
+
+  // 7) 목표가 저장은 내 일시정지 상태를 풀지 않는다
+  r = await postR({ action: 'pause', strategy_id: 'ai_signal' }, a.cookie);
+  ok('A ai_signal 일시정지', r.status === 200);
+  r = await postR({ action: 'set_morning_tp', bot_id: 'all', morning_tp_enabled: 1, morning_tp_pct: 2.0 }, a.cookie);
+  const aPauseRow = db.prepare('SELECT paused, morning_tp_pct FROM user_bot_states WHERE user_id = ? AND bot_id = ?').get(a.j.user.id, 'ai_signal');
+  ok('목표가 저장 후에도 A ai_signal paused=1 유지', r.status === 200 && Number(aPauseRow.paused) === 1 && Number(aPauseRow.morning_tp_pct) === 2, JSON.stringify(aPauseRow));
+  const aF2 = await getF(a.cookie);
+  ok('A /api/forward my_paused=1 · 목표 2.0% 동시 병합', aF2.j.accounts.find((x) => x.strategy_id === 'ai_signal').my_paused === 1 && aF2.j.morning_tp.pct === 2, JSON.stringify(aF2.j.morning_tp));
+
+  // 8) B 에는 A 의 저장·일시정지 흔적 0
+  const bF2 = await getF(b.cookie);
+  ok('B 는 A 일시정지·목표 변경에 영향 0', bF2.j.accounts.every((x) => x.my_paused === 0) && bF2.j.morning_tp.pct === 5 && bF2.j.morning_tp.enabled === true, JSON.stringify(bF2.j.morning_tp));
+  const totalRows = db.prepare('SELECT COUNT(*) AS n FROM user_bot_states').get().n;
+  ok('user_bot_states 행 수 = A 3 + B 3', Number(totalRows) === 6, String(totalRows));
+}
+
+// ---------------------------------------------------------------------------
 section('버전 · health');
 {
   const health = await import('../functions/api/health.js');
   const h = await jsonOf(await health.onRequestGet({ env: {} }));
-  ok('/api/health version 2.0.5', h.status === 200 && h.j.version === '2.0.5', JSON.stringify(h.j));
+  ok('/api/health version 2.1.0', h.status === 200 && h.j.version === '2.1.0', JSON.stringify(h.j));
 }
 
 console.log(`\n${passed} assertions passed${process.exitCode ? ' (with failures)' : ''}`);

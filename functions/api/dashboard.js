@@ -57,6 +57,15 @@ export async function onRequestGet(context) {
     const todayPred = r(4)[0] || null;
     const recentPreds = r(5).slice().reverse();
     const todayCheck = r(6)[0] || null;
+    // v2.1.0 — 오늘 09:40 개장 체크의 아침 급등 목표 익절 신호(있으면 데스크 타임라인에 건수 표시)
+    let mtpHitsToday = [];
+    try {
+      const mtpRes = await env.DB.prepare('SELECT strategy_id FROM forward_morning_tp_signals WHERE trade_date = ?').bind(today).all();
+      mtpHitsToday = (mtpRes.results || []).map((x) => x.strategy_id);
+    } catch (e) { mtpHitsToday = []; }
+    const todayCheckOut = todayCheck
+      ? { ...todayCheck, morning_tp: mtpHitsToday.map((sid) => ({ strategy_id: sid })), morning_tp_hits: mtpHitsToday }
+      : null;
     const predCount = r(7)[0] || { total: 0, evaluated: 0, hits: 0 };
     const accounts = r(8);
     const ruleRows = r(9);
@@ -294,7 +303,7 @@ export async function onRequestGet(context) {
         },
         today: {
           date: today, prediction: todayPred ? { signal: todayPred.signal, signal_label: todayPred.signal_label, composite_score: Number(todayPred.composite_score), generated_at: todayPred.generated_at } : null,
-          open_check: todayCheck, trades_today: tradesToday,
+          open_check: todayCheckOut, trades_today: tradesToday,
           trade_run_status: tradeRun ? tradeRun.status : null,
           phases,
         },

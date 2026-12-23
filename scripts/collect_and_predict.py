@@ -696,6 +696,73 @@ def ensure_risk_rules(store: Store, now: str | None = None) -> None:
         store.execute("INSERT OR IGNORE INTO risk_rules (strategy_id, updated_at) VALUES (?, ?)", (sid, now))
 
 
+def _table_exists(store: Store, name: str) -> bool:
+    try:
+        rows = store.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", (name,))
+        return bool(rows)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def effective_morning_tp(store: Store) -> dict:
+    """공용 자동매매 봇에 적용되는 아침 급등 목표가 (v2.1.0).
+
+    로그인 사용자 설정(user_bot_states.morning_tp_enabled · morning_tp_pct) 중 가장 최근에 저장된 값을 쓰고,
+    설정이 없으면 기본 +3.0%(활성)를 쓴다. 공용 벤치마크 계좌는 하나의 규칙으로 운용되므로 '가장 최근 저장된 목표가'가 적용된다.
+    """
+    default = {"enabled": bool(gc.DEFAULT_MORNING_TP_ENABLED), "pct": float(gc.DEFAULT_MORNING_TP_PCT), "source": "default"}
+    if not _table_exists(store, "user_bot_states"):
+        return default
+    try:
+        rows = store.query(
+            "SELECT morning_tp_enabled, morning_tp_pct, updated_at FROM user_bot_states "
+            "WHERE morning_tp_pct IS NOT NULL ORDER BY updated_at DESC, bot_id ASC LIMIT 1")
+    except Exception:  # noqa: BLE001 — 0005 마이그레이션 전(컬럼 없음)
+        return default
+    if not rows:
+        return default
+    r = rows[0]
+    try:
+        pct = float(r["morning_tp_pct"])
+    except Exception:  # noqa: BLE001
+        return default
+    if not (gc.MORNING_TP_MIN_PCT <= pct <= gc.MORNING_TP_MAX_PCT):
+        return default
+    en = r.get("morning_tp_enabled")
+    return {"enabled": True if en is None else bool(int(en)), "pct": round(pct, 2), "source": "user"}
+
+
+def evaluate_morning_tp(store: Store, date: str, price: int, ts: str, mtp: dict) -> list[dict]:
+    """09:40 개장 체크 — 보유 중인 관리 봇(기준선 buy_hold 제외)이 평단 대비 +목표% 이상이면
+    '아침 급등 목표 익절(morning_gap_tp)' 신호를 forward_morning_tp_signals 에 기록한다."""
+    if not mtp.get("enabled") or not _table_exists(store, "forward_morning_tp_signals"):
+        return []
+    hits: list[dict] = []
+    pct = float(mtp.get("pct") or gc.DEFAULT_MORNING_TP_PCT)
+    for st in gc.STRATEGIES:
+        if st["id"] not in gc.RISK_MANAGED_STRATEGIES:
+            continue
+        acct = load_account(store, st["id"])
+        grams = int(acct.get("grams") or 0)
+        avg_cost = float(acct.get("avg_cost") or 0.0)
+        if grams <= 0 or avg_cost <= 0 or not price:
+            continue
+        target = avg_cost * (1.0 + pct / 100.0)
+        if price < target:
+            continue
+        rise = round((price / avg_cost - 1.0) * 100.0, 4)
+        target_price = int(round(target))
+        note = (f"아침 급등 목표 익절 신호: {st['name']} 보유 {grams}g 평단 {avg_cost:,.0f}원 대비 "
+                f"{rise:+.2f}% (목표 +{pct:.1f}% · {target_price:,}원) 도달 → 15:10 익절 매도")
+        store.execute(
+            """INSERT OR REPLACE INTO forward_morning_tp_signals
+               (trade_date, strategy_id, checked_at, check_price, avg_cost, target_pct, target_price, rise_pct, status, note)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'triggered', ?)""",
+            (date, st["id"], ts, int(price), round(avg_cost, 2), pct, target_price, rise, note))
+        hits.append({"strategy_id": st["id"], "rise_pct": rise, "target_pct": pct, "target_price": target_price, "note": note})
+    return hits
+
+
 def ensure_manual_account(store: Store, now: str | None = None) -> None:
     now = now or now_iso()
     store.execute(
@@ -1004,6 +1071,12 @@ def cmd_open_check(store: Store, date: str) -> dict:
     settings = get_settings(store)
     threshold = float(settings["open_check_gap_pct"])
     pred = get_prediction(store, date)
+    # v2.1.0 — 아침 급등 목표 익절: ±1.5% 과열 가드와 별개로, 보유 중인 관리 봇이 평단 대비 +목표%에 닿으면 익절 신호 기록
+    mtp = effective_morning_tp(store)
+    mtp_hits = evaluate_morning_tp(store, date, price, ts, mtp)
+    mtp_note = f" · 아침 급등 목표 익절 {len(mtp_hits)}건" if mtp_hits else ""
+    mtp_summary = {"enabled": bool(mtp["enabled"]), "pct": mtp["pct"], "source": mtp["source"],
+                   "hits": [{"strategy_id": h["strategy_id"], "rise_pct": h["rise_pct"]} for h in mtp_hits]}
     if pred:
         basis = int(pred["price_basis"])
         gap = round((price - basis) / basis * 100, 4) if basis else 0.0
@@ -1020,15 +1093,16 @@ def cmd_open_check(store: Store, date: str) -> dict:
             """INSERT OR REPLACE INTO forward_open_checks
                (trade_date, checked_at, price_basis, check_price, gap_pct, threshold_pct, status, note)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (date, ts, basis, price, gap, threshold, status, note))
-        summary = {"date": date, "status": status, "gap_pct": gap, "check_price": price, "basis": basis}
+            (date, ts, basis, price, gap, threshold, status, note + mtp_note))
+        summary = {"date": date, "status": status, "gap_pct": gap, "check_price": price, "basis": basis,
+                   "morning_tp": mtp_summary}
     else:
         store.execute(
             """INSERT OR REPLACE INTO forward_open_checks
                (trade_date, checked_at, price_basis, check_price, gap_pct, threshold_pct, status, note)
                VALUES (?, ?, NULL, ?, NULL, ?, 'no_prediction', ?)""",
-            (date, ts, price, threshold, "08:30 장전 예측이 없어 개장 진정 체크를 건너뜁니다."))
-        summary = {"date": date, "status": "no_prediction", "check_price": price}
+            (date, ts, price, threshold, "08:30 장전 예측이 없어 개장 진정 체크를 건너뜁니다." + mtp_note))
+        summary = {"date": date, "status": "no_prediction", "check_price": price, "morning_tp": mtp_summary}
     log_pipeline_run(store, "open_check", date, "ok", summary)
     return summary
 
@@ -1124,6 +1198,15 @@ def cmd_trade(store: Store, date: str) -> dict:
             guard_note = f"15:10 재평가: 08:30 기준가 대비 {gap_now:+.2f}% (±{gap_threshold:.1f}% 이내) → 매수 허용"
     guard = {"threshold_pct": gap_threshold, "gap_vs_basis_pct": gap_now, "open_check_status": oc_status,
              "action": guard_action, "note": guard_note}
+    # v2.1.0 — 09:40 아침 급등 목표 익절 신호(forward_morning_tp_signals) + 사용자별 목표가 설정
+    mtp = effective_morning_tp(store)
+    mtp_signal_sids: set[str] = set()
+    if _table_exists(store, "forward_morning_tp_signals"):
+        try:
+            mtp_signal_sids = {r["strategy_id"] for r in
+                               store.query("SELECT strategy_id FROM forward_morning_tp_signals WHERE trade_date = ?", (date,))}
+        except Exception:  # noqa: BLE001
+            mtp_signal_sids = set()
     sma20, day_ret = _sma_context(store, ref_price)
 
     actions_summary = []
@@ -1137,6 +1220,8 @@ def cmd_trade(store: Store, date: str) -> dict:
         ctx = {
             "score": float(pred["composite_score"]), "expected_move_pct": float(pred["expected_move_pct"] or 0),
             "price": ref_price, "day_ret_pct": day_ret, "sma20": sma20, "open_overheat": open_overheat,
+            "morning_tp_enabled": bool(mtp["enabled"]), "morning_tp_pct": mtp["pct"],
+            "morning_tp_signal": sid in mtp_signal_sids,
         }
         cooldown_blocked_today = False
         cooldown_started_flag = False
@@ -1207,7 +1292,9 @@ def cmd_trade(store: Store, date: str) -> dict:
 
     summary = {"date": date, "ref_price": ref_price, "price_source": live["source"], "timing": timing,
                "timing_note": timing_note, "signal": pred["signal"], "open_overheat": open_overheat,
-               "guard": guard, "actions": actions_summary}
+               "guard": guard, "actions": actions_summary,
+               "morning_tp": {"enabled": bool(mtp["enabled"]), "pct": mtp["pct"], "source": mtp["source"],
+                              "signals": sorted(mtp_signal_sids)}}
     log_pipeline_run(store, "trade", date, "ok", summary)
     return summary
 

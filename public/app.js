@@ -7,7 +7,7 @@ const view = $('#view');
 
 const SCHEDULE = [
   { key: 'premarket', time: '08:30', cron: '08:23', label: '장전 예측', short: '장전 예측', desc: '뉴스·지표 수집 → 오늘의 신호 확정 저장' },
-  { key: 'open_check', time: '09:40', cron: '09:40', label: '개장 체크', short: '개장 체크', desc: '08:30 기준가 대비 급변 시 추격매수 보류' },
+  { key: 'open_check', time: '09:40', cron: '09:40', label: '개장 체크', short: '개장 체크', desc: '급변 가드 · 목표가 익절' },
   { key: 'trade', time: '15:10', cron: '15:08', label: '최종 체결', short: '최종 체결', desc: '하루 최대 1회 · 09:40 가드 재평가 · 슬리피지 반영' },
   { key: 'settle', time: '15:45', cron: '15:43', label: '종가 정산', short: '종가 정산', desc: '종가 스냅샷 · 예측 적중 정산' },
 ];
@@ -51,6 +51,7 @@ const REASON_KO = {
   dca_add: '분할 추가 매수',
   stop_loss: '손절 매도',
   take_profit: '익절 매도',
+  morning_gap_tp: '아침 급등 익절',
   trailing_stop: '추적 손절',
   circuit_liquidate: '서킷 정지 전량 매도',
   defense_cut: '방어 모드 축소',
@@ -754,6 +755,16 @@ function timelineCountdownModel(now = new Date(), todayState = null) {
 
 const TL_CHECK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.6l4.2 4.2L19 6.8"/></svg>';
 
+/** 개장 체크(09:40) 보조 문구 — 급변 가드 + 아침 급등 목표가 익절(v2.1.0) */
+function openCheckDetail(oc, phases, g) {
+  const hits = oc && Array.isArray(oc.morning_tp) ? oc.morning_tp.length
+    : (oc && Array.isArray(oc.morning_tp_hits) ? oc.morning_tp_hits.length : 0);
+  const hitTxt = hits ? ` · 아침 급등 익절 ${hits}건` : '';
+  if (phases.open_check === 'overheated' && oc) return `${fmtSigned(oc.gap_pct, 2)}% 급변 → 매수 보류${hitTxt}`;
+  if (phases.open_check === 'done' && oc) return `기준가 대비 ${fmtSigned(oc.gap_pct, 2)}%${hitTxt}`;
+  return `±${g}% 급변 가드 · 목표가 익절`;
+}
+
 /**
  * v2.0.5 — 자동매매 현황 '오늘의 자동매매' 4단계 타임라인.
  * 카드 위 가로 트랙(데스크톱) / 좌측 세로 트랙(모바일) 위에 단계별 원형 노드를 두고,
@@ -769,9 +780,7 @@ function timelineHTML(t) {
     premarket: phases.premarket === 'done' && pred
       ? `${esc(pred.signal_label || '')} ${pred.composite_score !== undefined ? fmtSigned(pred.composite_score, 1) : ''}`
       : (t.date && !isTradingDate(t.date) ? '휴장일 — 자동 실행 없음' : '08:30 자동 실행'),
-    open_check: phases.open_check === 'overheated' && oc
-      ? `${fmtSigned(oc.gap_pct, 2)}% 급변 → 매수 보류`
-      : phases.open_check === 'done' && oc ? `기준가 대비 ${fmtSigned(oc.gap_pct, 2)}%` : `±${g}% 급변 가드`,
+    open_check: openCheckDetail(oc, phases, g),
     trade: phases.trade === 'done' ? `${tradesToday}건 체결` : phases.trade === 'no_trade' ? '매매 없음 (관망)' : '하루 최대 1회',
     settle: phases.settle === 'done' ? '스냅샷 · 적중 정산' : '종가 자산 스냅샷',
   };
@@ -1168,9 +1177,7 @@ function deskStepperHTML(t, compact = true) {
     premarket: phases.premarket === 'done' && pred
       ? `${pred.signal_label || ''} ${pred.composite_score !== undefined ? fmtSigned(pred.composite_score, 1) : ''}`
       : (t.date && !isTradingDate(t.date) ? '휴장일 — 자동 실행 없음' : '08:30 자동 실행'),
-    open_check: phases.open_check === 'overheated' && oc
-      ? `${fmtSigned(oc.gap_pct, 2)}% 급변 → 매수 보류`
-      : phases.open_check === 'done' && oc ? `기준가 대비 ${fmtSigned(oc.gap_pct, 2)}%` : `±${g}% 급변 가드`,
+    open_check: openCheckDetail(oc, phases, g),
     trade: phases.trade === 'done' ? `${tradesToday}건 체결` : phases.trade === 'no_trade' ? '매매 없음 (관망)' : '하루 최대 1회',
     settle: phases.settle === 'done' ? '스냅샷 · 적중 정산' : '종가 자산 스냅샷',
   };
@@ -1775,6 +1782,65 @@ function riskPanelHTML(risk) {
   </section>`;
 }
 
+function morningTpPreviewTxt(pct, friction) {
+  const v = Number(pct);
+  const fr = Number(friction) || 0;
+  if (!Number.isFinite(v)) return '';
+  const net = Math.round((v - fr) * 100) / 100;
+  return `실질 순수익 약 ${net >= 0 ? '+' : ''}${net.toFixed(2)}% (왕복 마찰 ${fr.toFixed(2)}% 차감)`;
+}
+
+/** v2.1.0 — 아침 급등 목표가 익절: 내 목표가 설정 컴팩트 패널 (로그인 시 편집 · 비로그인 시 기본 +3.0% 고지) */
+function morningTpHtml(mtp, user) {
+  const tp = mtp || {};
+  const logged = !!user;
+  const pct = Number(tp.pct !== undefined ? tp.pct : (tp.default_pct !== undefined ? tp.default_pct : 3.0));
+  const enabled = tp.enabled !== undefined ? !!tp.enabled : true;
+  const friction = Number(tp.break_even_pct !== undefined ? tp.break_even_pct : (tp.friction_pct !== undefined ? tp.friction_pct : 0.55));
+  const quick = Array.isArray(tp.quick_pcts) ? tp.quick_pcts : [1.5, 2, 3, 5];
+  const min = Number(tp.min_pct !== undefined ? tp.min_pct : 0.5);
+  const max = Number(tp.max_pct !== undefined ? tp.max_pct : 20);
+  if (!logged) {
+    return `<section class="card compact tp-card" id="morning-tp-panel" aria-labelledby="mtp-title">
+      <div class="card-head hist-head">
+        <h2 class="card-title" id="mtp-title">아침 급등 목표가 익절 <span class="title-sub">· 내 목표가 설정</span></h2>
+        <span class="card-meta">기본 +${pct.toFixed(1)}%</span>
+      </div>
+      <div class="tp-guest">
+        <div class="tp-guest-main">
+          <span class="tp-guest-v num">+${pct.toFixed(1)}<span class="unit">%</span></span>
+          <span class="tp-preview">${esc(morningTpPreviewTxt(pct, friction))}</span>
+        </div>
+        <button class="btn btn-sm btn-primary" type="button" data-open-auth="login">로그인 후 변경</button>
+      </div>
+    </section>`;
+  }
+  return `<section class="card compact tp-card" id="morning-tp-panel" aria-labelledby="mtp-title">
+    <div class="card-head hist-head">
+      <h2 class="card-title" id="mtp-title">아침 급등 목표가 익절 <span class="title-sub">· 내 목표가 설정</span></h2>
+      <span class="card-meta">적용 봇 3종 · ${tp.source === 'user' ? '내 설정' : '기본값'}</span>
+    </div>
+    <form id="morning-tp-form" class="tp-form" data-friction="${esc(friction)}" data-min="${esc(min)}" data-max="${esc(max)}" novalidate>
+      <div class="tp-form-row">
+        <label class="toggle tp-toggle"><input type="checkbox" id="mtp-enabled" name="morning_tp_enabled" ${enabled ? 'checked' : ''}>아침 급등 익절</label>
+        <span class="tp-state ${enabled ? 'is-on' : 'is-off'}" id="mtp-state">${enabled ? 'ON' : 'OFF'}</span>
+      </div>
+      <div class="tp-input-row">
+        <div class="tp-field">
+          <label class="sr-only" for="mtp-pct">아침 급등 목표가 (%)</label>
+          <input id="mtp-pct" name="morning_tp_pct" type="number" inputmode="decimal" min="${esc(min)}" max="${esc(max)}" step="0.1" value="${esc(pct.toFixed(1))}" autocomplete="off">
+          <span class="tp-unit" aria-hidden="true">%</span>
+        </div>
+        <button class="btn btn-primary tp-save" type="submit">저장</button>
+      </div>
+      <div class="quick-chips tp-quick" role="group" aria-label="목표가 빠른 선택">
+        ${quick.map((q) => `<button type="button" data-tp-quick="${esc(q)}" aria-pressed="${Number(q) === pct}">+${esc(String(Number(q)))}%</button>`).join('')}
+      </div>
+      <div class="tp-preview" id="mtp-preview" aria-live="polite">${esc(morningTpPreviewTxt(pct, friction))}</div>
+    </form>
+  </section>`;
+}
+
 function renderForward(d) {
   const p = d.progress;
   const accounts = d.accounts.slice().sort((a, b) => b.cum_return_pct - a.cum_return_pct);
@@ -1837,6 +1903,8 @@ function renderForward(d) {
       <div class="card-head"><h2 class="card-title">4대 봇 현재 성과</h2><span class="card-meta">수익률 순 · 동일 시드 10,000,000원</span></div>
       <div class="bot-list">${accounts.map((a, i) => forwardBotCardHTML(a, i)).join('')}</div>
     </section>
+
+    ${morningTpHtml(d.morning_tp, d.user || state.auth.user)}
 
     ${riskPanelHTML(d.risk)}
 
@@ -1953,6 +2021,53 @@ function wireRiskControls(root) {
       } catch (e) { await onWriteError(e); }
     };
   }
+}
+
+// ---------------------------------------------------------------------------
+// v2.1.0 — 아침 급등 목표가 설정 패널 와이어링
+// ---------------------------------------------------------------------------
+function wireMorningTpPanel(root = document) {
+  const form = $('#morning-tp-form', root);
+  if (!form) return;
+  const input = $('#mtp-pct', form);
+  const chk = $('#mtp-enabled', form);
+  const preview = $('#mtp-preview', form);
+  const stateEl = $('#mtp-state', form);
+  if (!input || !chk) return;
+  const friction = Number(form.dataset.friction) || 0.55;
+  const min = Number(form.dataset.min) || 0.5;
+  const max = Number(form.dataset.max) || 20;
+  const upd = () => {
+    const raw = String(input.value).trim();
+    const v = Number(raw);
+    if (preview) preview.textContent = raw !== '' && Number.isFinite(v) ? morningTpPreviewTxt(v, friction) : '목표가를 입력해 주세요.';
+    if (stateEl) { stateEl.textContent = chk.checked ? 'ON' : 'OFF'; stateEl.className = `tp-state ${chk.checked ? 'is-on' : 'is-off'}`; }
+    $$('[data-tp-quick]', form).forEach((b) => b.setAttribute('aria-pressed', String(raw !== '' && Number(b.dataset.tpQuick) === v)));
+  };
+  input.addEventListener('input', upd);
+  chk.addEventListener('change', upd);
+  $$('[data-tp-quick]', form).forEach((b) => {
+    b.onclick = () => { input.value = String(Number(b.dataset.tpQuick)); upd(); input.focus(); };
+  });
+  upd();
+  form.onsubmit = async (ev) => {
+    ev.preventDefault();
+    const raw = String(input.value).trim();
+    const v = Number(raw);
+    if (raw === '' || !Number.isFinite(v) || v < min || v > max) {
+      toast(`목표가는 ${min}~${max}% 범위로 입력해 주세요.`, 'err');
+      input.focus();
+      return;
+    }
+    const pct = Math.round(v * 100) / 100;
+    const btn = $('.tp-save', form);
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api('/api/risk', { method: 'POST', body: JSON.stringify({ action: 'set_morning_tp', bot_id: 'all', morning_tp_enabled: chk.checked ? 1 : 0, morning_tp_pct: pct }) });
+      toast(res.message || '아침 급등 목표가를 저장했습니다.', 'ok');
+      await refreshCurrent(true);
+    } catch (e) { await onWriteError(e); if (btn) btn.disabled = false; }
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2705,6 +2820,7 @@ function renderTab(tab, data) {
   } else if (tab === 'forward') {
     view.innerHTML = renderForward(data);
     wireRiskControls(view);
+    wireMorningTpPanel(view);
     wireHistoryFilters();
   } else if (tab === 'portfolio') {
     view.innerHTML = renderPortfolio(data);

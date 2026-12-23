@@ -57,8 +57,8 @@ for (const c of codes) {
   ok(`${c} → 한국어`, ko && !/[A-Za-z]/.test(ko.replace(/MDD/g, '').replace(/AI/g, '')), ko);
 }
 
-// 3) 제보 스크린샷의 코드명 5종
-const shot = { initial_buy: '최초 매수', signal_buy: '신호 매수', dca_initial: '분할 1차 매수', stop_loss: '손절 매도', take_profit: '익절 매도' };
+// 3) 제보 스크린샷의 코드명 5종 + v2.1.0 아침 급등 목표 익절
+const shot = { initial_buy: '최초 매수', signal_buy: '신호 매수', dca_initial: '분할 1차 매수', stop_loss: '손절 매도', take_profit: '익절 매도', morning_gap_tp: '아침 급등 익절' };
 for (const [k, v] of Object.entries(shot)) ok(`스크린샷 코드 ${k} → ${v}`, formatReasonKo(k) === v, formatReasonKo(k));
 
 // 4) 미등록 영문 스네이크 코드는 화면에 원문을 내보내지 않는다(안전한 한글 기본값).

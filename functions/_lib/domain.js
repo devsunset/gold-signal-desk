@@ -2,7 +2,7 @@
 // 1g 정수 · 10원 호가 · 수수료 0.22%/0.22% · 슬리피지 0.05%(최소 10원) · 하루 최대 1회
 import { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay } from './krx-calendar.js';
 
-export const VERSION = '2.0.5';
+export const VERSION = '2.1.0';
 export { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay };
 
 export const TICK = 10;
@@ -14,6 +14,12 @@ export const DEFAULT_SLIPPAGE_ENABLED = true;
 export const DEFAULT_SLIPPAGE_PCT = 0.05;
 export const DEFAULT_SLIPPAGE_MIN_KRW = 10;
 export const DEFAULT_OPEN_GAP_GUARD_PCT = 1.5;
+// v2.1.0 — 아침 급등 목표가 익절 (평단 대비 +N% 도달 시 익절 · 사용자별 설정 · 기본 +3.0%)
+export const DEFAULT_MORNING_TP_ENABLED = true;
+export const DEFAULT_MORNING_TP_PCT = 3.0;
+export const MORNING_TP_MIN_PCT = 0.5;
+export const MORNING_TP_MAX_PCT = 20.0;
+export const MORNING_TP_QUICK_PCTS = [1.5, 2, 3, 5];
 export const DEFAULT_INITIAL_CAPITAL = 10000000;
 export const MIN_SEED = 1000000;
 export const MAX_SEED = 1000000000;
@@ -196,7 +202,7 @@ export async function readSettings(env) {
 // 포워드 스케줄 (규칙 시각 / GitHub cron 실행 시각 — cron 은 지연 대비 오프셋)
 export const SCHEDULE = [
   { key: 'premarket', label: '장전 리서치·예측 확정', ruleTime: '08:30', cronTime: '08:23', desc: '밤사이 뉴스·지표 수집 → 오늘의 신호를 미리 저장 (룩어헤드 차단 · KRX 휴장일은 건너뜀)' },
-  { key: 'open_check', label: '개장 진정 체크', ruleTime: '09:40', cronTime: '09:40', desc: '08:30 기준가 대비 ±1.5% 이상 급등락이면 추격매수 보류(관망) — 15:10에도 당일 시세로 재평가' },
+  { key: 'open_check', label: '개장 진정 체크', ruleTime: '09:40', cronTime: '09:40', desc: '08:30 기준가 대비 ±1.5% 이상 급등락이면 추격매수 보류(관망) · 보유 봇이 평단 대비 아침 목표가(+N%)에 닿으면 급등 익절 신호 — 15:10에도 당일 시세로 재평가' },
   { key: 'trade', label: '최종 판단·체결', ruleTime: '15:10', cronTime: '15:08', desc: '마감 15:30 전 · 하루 최대 1회 · 09:40 가드 재평가(당일 급변 시 보류) · 슬리피지 반영' },
   { key: 'settle', label: '장마감 종가 정산', ruleTime: '15:45', cronTime: '15:43', desc: '종가 기준 자산 스냅샷 · 08:30 예측 적중 여부 정산' },
 ];

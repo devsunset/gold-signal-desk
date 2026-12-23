@@ -2,7 +2,7 @@
 // 1g 정수 · 10원 호가 · 수수료 0.22%/0.22% · 슬리피지 0.05%(최소 10원) · 하루 최대 1회
 import { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay } from './krx-calendar.js';
 
-export const VERSION = '2.1.1';
+export const VERSION = '2.1.2';
 export { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay };
 
 export const TICK = 10;
@@ -23,6 +23,66 @@ export const MORNING_TP_QUICK_PCTS = [1.5, 2, 3, 5];
 export const DEFAULT_INITIAL_CAPITAL = 10000000;
 export const MIN_SEED = 1000000;
 export const MAX_SEED = 1000000000;
+
+// ---------------------------------------------------------------------------
+// v2.1.2 — 로그인 사용자 초기 시드 기준 환산 표시
+//   공용 벤치마크(forward_accounts · forward_daily_snapshots · forward_trades)는 읽기 전용 10,000,000원 기준을 유지하고,
+//   응답을 만들 때만 scale = 사용자 initial_seed / 각 계좌 initial_capital 로 금액(원)·보유 g 을 환산한다.
+//   수익률 % · MDD % · Alpha %p · 승률 · 거래 건수 · 단가(원/g)는 환산하지 않는다.
+// ---------------------------------------------------------------------------
+export function computeSeedScale(userSeed, baseSeed = DEFAULT_INITIAL_CAPITAL) {
+  const base = Number(baseSeed) > 0 ? Number(baseSeed) : DEFAULT_INITIAL_CAPITAL;
+  const us = Number(userSeed);
+  const hasUser = userSeed !== null && userSeed !== undefined && Number.isFinite(us) && us > 0;
+  return {
+    userSeed: hasUser ? us : null,
+    baseSeed: base,
+    scale: hasUser ? us / base : 1,
+    displaySeed: hasUser ? us : base,
+  };
+}
+
+/** 원 금액 환산 — null/undefined 는 그대로, 숫자는 반올림 정수 */
+export function scaleKrw(value, scale) {
+  if (value === null || value === undefined) return value;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(n * (Number(scale) || 1));
+}
+
+/** 보유 g 환산 — 0g 은 0g, 아주 작은 보유량이 0으로 뭉개지면 최소 1g 유지 */
+export function scaleGrams(value, scale) {
+  const g = Number(value) || 0;
+  if (g === 0) return 0;
+  const out = Math.round(g * (Number(scale) || 1));
+  return out === 0 ? 1 : out;
+}
+
+/** 로그인 사용자의 user_manual_accounts.initial_seed (없으면 null → 기본 벤치마크 시드) */
+export async function loadUserInitialSeed(env, user) {
+  if (!user || !user.id) return null;
+  try {
+    const row = await env.DB.prepare('SELECT initial_seed FROM user_manual_accounts WHERE user_id = ?').bind(user.id).first();
+    const n = Number(row && row.initial_seed);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch (e) { return null; }
+}
+
+/** 체결 이력(forward_trades 행) 금액·수량 환산 — 단가(ref_price·fill_price·slippage_krw)는 원/g 이므로 그대로 둔다. */
+export function scaleTradeRow(t, scale) {
+  const sc = Number(scale) || 1;
+  if (sc === 1) return { ...t };
+  return {
+    ...t,
+    grams: scaleGrams(t.grams, sc),
+    gross_krw: scaleKrw(t.gross_krw, sc),
+    fee_krw: scaleKrw(t.fee_krw, sc),
+    net_krw: scaleKrw(t.net_krw, sc),
+    realized_pnl_krw: t.realized_pnl_krw === null || t.realized_pnl_krw === undefined ? t.realized_pnl_krw : scaleKrw(t.realized_pnl_krw, sc),
+    cash_after: scaleKrw(t.cash_after, sc),
+    grams_after: scaleGrams(t.grams_after, sc),
+  };
+}
 
 export function roundTick(x) {
   return Math.round(Number(x) / TICK) * TICK;

@@ -145,6 +145,11 @@ function safeUrl(u) {
   return /^https?:\/\//i.test(s) ? s : '#';
 }
 const fmtNum = (n) => (n === null || n === undefined || !Number.isFinite(Number(n)) ? '—' : Math.round(Number(n)).toLocaleString('ko-KR'));
+/** v2.1.2 — 표시 기준 시드(로그인 사용자 initial_seed · 미로그인 10,000,000원) */
+const displaySeedOf = (d) => {
+  const n = Number(d && d.display_seed);
+  return Number.isFinite(n) && n > 0 ? n : 10000000;
+};
 const fmtWon = (n) => (n === null || n === undefined || !Number.isFinite(Number(n)) ? '—' : `${fmtNum(n)}원`);
 const fmtSigned = (n, digits = 0) => {
   if (n === null || n === undefined || !Number.isFinite(Number(n))) return '—';
@@ -407,8 +412,16 @@ function confirmModal({ title, body, confirmLabel = '확인', cancelLabel = '취
 // 자체 로그인 UI (회원가입·로그인 모달 · 헤더 계정 표시)
 // ---------------------------------------------------------------------------
 function setAuth(user) {
+  const prevId = state.auth && state.auth.user ? state.auth.user.id : null;
+  const nextId = user && user.id ? user.id : null;
   state.auth = { user: user || null, loaded: true };
+  // v2.1.2 — 로그인/로그아웃 시 시드 기준이 달라지므로 데스크·자동매매 캐시를 비운다(다음 조회 즉시 환산 반영).
+  if (prevId !== nextId) invalidateSeedViews();
   renderAuthArea();
+}
+/** 로그인 사용자 시드가 바뀔 때(로그인·로그아웃·초기 시드 변경) 데스크·자동매매 캐시를 무효화한다. */
+function invalidateSeedViews() {
+  state.desk = null; state.dash = null; state.forward = null;
 }
 async function loadAuth() {
   try {
@@ -1359,7 +1372,7 @@ function renderDesk(d) {
   const botsPanel = `<section class="card bots-card" aria-labelledby="bots-title">
     <div class="card-head">
       <h2 class="card-title" id="bots-title">전략 봇 <span class="title-sub">· 안전장치</span></h2>
-      <span class="card-meta">${esc(f.day_label || `D+${f.trading_days_completed}`)} · 시드 각 10,000,000원</span>
+      <span class="card-meta">${esc(f.day_label || `D+${f.trading_days_completed}`)} · 시드 각 ${fmtNum(displaySeedOf(d))}원</span>
     </div>
     <div class="bot-board">
       <div class="bb-head"><span>전략</span><span class="r">현재 자산</span><span class="r">수익률</span><span class="r">상태</span></div>
@@ -1860,8 +1873,9 @@ function renderForward(d) {
   const dates = d.equity_series.map((r) => r.date);
   const equitySeries = STRATEGY_IDS.map((sid) => ({ key: sid, name: (byId[sid] || {}).name || SID_NAME[sid] || formatReasonKo(sid, '전략'), color: CHART_COLORS[sid], values: d.equity_series.map((r) => r[sid]) }));
   const latestEquity = {}; STRATEGY_IDS.forEach((sid) => { const a = byId[sid]; latestEquity[sid] = a ? a.equity : null; });
+  const seedWon = displaySeedOf(d);
   const chartHTML = dates.length
-    ? `<div class="chart-wrap">${multiLineChart(dates, equitySeries, { height: 280, includeBaseline: 10000000, ariaLabel: '자동매매 4대 봇 자산 곡선' })}</div>
+    ? `<div class="chart-wrap">${multiLineChart(dates, equitySeries, { height: 280, includeBaseline: seedWon, ariaLabel: '자동매매 4대 봇 자산 곡선' })}</div>
        <div class="legend">${equitySeries.map((s) => `<span class="legend-item"><i class="legend-swatch" style="background:${s.color}"></i>${esc(s.name)} <span class="v num">${latestEquity[s.key] === null ? '—' : `${fmtNum(latestEquity[s.key])}원`}</span></span>`).join('')}</div>
        ${dates.length < 2 ? `<div class="inline-note">아직 정산 포인트가 1개(D+0)입니다. 첫 정산(${esc(nextTradingDate(dates[0] || d.calendar?.today || d.today?.date, false))} 15:45)부터 자산 곡선이 쌓입니다.</div>` : ''}`
     : '<div class="tbl-empty">자동매매 자산 곡선은 첫 정산부터 쌓입니다.</div>';
@@ -1895,7 +1909,7 @@ function renderForward(d) {
       </div>
       <div class="stat-card">
         <div class="k">봇 시드</div>
-        <div class="v num">각 ${fmtNum(10000000)}<span class="unit">원</span></div>
+        <div class="v num">각 ${fmtNum(seedWon)}<span class="unit">원</span></div>
         <div class="s">4개 전략 봇 · 동일 시드</div>
       </div>
       <div class="stat-card fwd-run-card">
@@ -1911,7 +1925,7 @@ function renderForward(d) {
     </section>
 
     <section class="card">
-      <div class="card-head"><h2 class="card-title">4대 봇 현재 성과</h2><span class="card-meta">수익률 순 · 동일 시드 10,000,000원</span></div>
+      <div class="card-head"><h2 class="card-title">4대 봇 현재 성과</h2><span class="card-meta">수익률 순 · 동일 시드 ${fmtNum(seedWon)}원</span></div>
       <div class="bot-list">${accounts.map((a, i) => forwardBotCardHTML(a, i)).join('')}</div>
     </section>
 
@@ -1920,7 +1934,7 @@ function renderForward(d) {
     ${riskPanelHTML(d.risk)}
 
     <section class="card">
-      <div class="card-head"><h2 class="card-title">자산 곡선</h2><span class="card-meta">기준선 10,000,000원</span></div>
+      <div class="card-head"><h2 class="card-title">자산 곡선</h2><span class="card-meta">기준선 ${fmtNum(seedWon)}원</span></div>
       ${chartHTML}
       <details class="fold"><summary>누적 지불 수수료 비교</summary><div class="fold-body">${feeBarsHTML(resultsById)}</div></details>
     </section>
@@ -2439,7 +2453,10 @@ function wirePortfolio(data) {
     if (!ok) return;
     try {
       const res = await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'set_seed', seed_krw: seed }) });
-      state.portfolio = res; state.pf.grams = 1; toast(res.message, 'ok'); renderTab('portfolio', res);
+      state.portfolio = res; state.pf.grams = 1;
+      // v2.1.2 — 초기 시드가 바뀌면 데스크·자동매매도 새 시드 기준으로 다시 조회되게 캐시를 비운다.
+      invalidateSeedViews();
+      toast(res.message, 'ok'); renderTab('portfolio', res);
     } catch (e) { await onWriteError(e); }
   };
 }

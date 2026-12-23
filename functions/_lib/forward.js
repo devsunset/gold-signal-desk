@@ -4,6 +4,7 @@ import {
   normalizeRules, mddPct, kstDateStr, marketStatus, readSettings, VERSION, nextPredictionDate,
   krxHolidayName, roundTripBreakEven, frictionPct,
   DEFAULT_MORNING_TP_ENABLED, DEFAULT_MORNING_TP_PCT, MORNING_TP_MIN_PCT, MORNING_TP_MAX_PCT, MORNING_TP_QUICK_PCTS,
+  DEFAULT_INITIAL_CAPITAL, computeSeedScale, scaleKrw, scaleGrams, loadUserInitialSeed, scaleTradeRow,
 } from './domain.js';
 import { loadReferencePrice } from './price.js';
 
@@ -132,6 +133,8 @@ export async function loadCore(env, user = null) {
     loadReferencePrice(env),
   ]);
   const myStateRows = user ? await selectUserBotStates(env, user.id) : [];
+  // v2.1.2 — 로그인 사용자의 initial_seed 기준 환산(공용 벤치마크 DB 는 그대로)
+  const userSeed = await loadUserInitialSeed(env, user);
   const myBotStates = {};
   for (const r of myStateRows) {
     myBotStates[r.bot_id] = {
@@ -144,6 +147,16 @@ export async function loadCore(env, user = null) {
 
   const acctBySid = {};
   for (const a of accounts) acctBySid[a.strategy_id] = a;
+  const baseSeed = accounts.length && Number(accounts[0].initial_capital) > 0 ? Number(accounts[0].initial_capital) : DEFAULT_INITIAL_CAPITAL;
+  const seedInfo = computeSeedScale(userSeed, baseSeed);
+  const globalScale = seedInfo.scale;
+  const scaleFor = (a) => {
+    if (!userSeed) return 1;
+    const b = Number(a && a.initial_capital) > 0 ? Number(a.initial_capital) : baseSeed;
+    return b > 0 ? userSeed / b : globalScale;
+  };
+  const seedScales = {};
+  for (const sid of STRATEGY_IDS) seedScales[sid] = scaleFor(acctBySid[sid]);
   const ruleBySid = {};
   for (const r of ruleRows) ruleBySid[r.strategy_id] = normalizeRules(r);
   const commonRules = normalizeRules(ruleRows.find((r) => r.strategy_id === 'fee_guard') || ruleRows[0] || {});
@@ -179,7 +192,9 @@ export async function loadCore(env, user = null) {
     const row = { date: d };
     for (const sid of STRATEGY_IDS) {
       const pt = seriesBySid[sid].find((x) => x.date === d);
-      row[sid] = pt ? pt.equity : null;
+      if (!pt) { row[sid] = null; continue; }
+      const sc = seedScales[sid] || 1;
+      row[sid] = sc === 1 ? pt.equity : scaleKrw(pt.equity, sc);
     }
     return row;
   });
@@ -189,16 +204,24 @@ export async function loadCore(env, user = null) {
   for (const sid of STRATEGY_IDS) {
     const a = acctBySid[sid] || null;
     if (!a) continue;
-    const initial = Number(a.initial_capital);
-    const cash = Number(a.cash_krw);
-    const grams = Number(a.grams);
-    const equity = price ? cash + grams * price : (seriesBySid[sid].length ? seriesBySid[sid][seriesBySid[sid].length - 1].equity : initial);
-    const netProfit = equity - initial;
-    const cumReturnPct = round2((equity / initial - 1) * 100);
+    const sc = seedScales[sid] || 1;
+    // 벤치마크 기준 값(수익률·MDD 계산용) — 환산 전
+    const baseInitial = Number(a.initial_capital);
+    const baseCash = Number(a.cash_krw);
+    const baseGrams = Number(a.grams);
+    const baseEquity = price ? baseCash + baseGrams * price : (seriesBySid[sid].length ? seriesBySid[sid][seriesBySid[sid].length - 1].equity : baseInitial);
+    const cumReturnPct = round2((baseEquity / baseInitial - 1) * 100);
     const mdd = mddPct(seriesBySid[sid].map((p) => p.equity));
     const sell = sellBySid[sid] || { n: 0, w: 0 };
     const winRatePct = Number(sell.n) > 0 ? round2((Number(sell.w) / Number(sell.n)) * 100) : null;
     const meta = STRATEGY_META[sid];
+    // 금액(원)·보유 g 만 환산 — 수익률·MDD·승률·건수·단가(avg_cost·last_buy_price)는 그대로
+    const initial = sc === 1 ? baseInitial : scaleKrw(baseInitial, sc);
+    const cash = sc === 1 ? baseCash : scaleKrw(baseCash, sc);
+    const grams = sc === 1 ? baseGrams : scaleGrams(baseGrams, sc);
+    const equity = sc === 1 ? baseEquity : scaleKrw(baseEquity, sc);
+    const marketValue = sc === 1 ? (price ? baseGrams * price : 0) : equity - cash;
+    const netProfit = equity - initial;
     baseAccounts[sid] = {
       strategy_id: sid,
       name: a.name || meta.name,
@@ -210,18 +233,20 @@ export async function loadCore(env, user = null) {
       cash_krw: cash,
       grams,
       avg_cost: a.avg_cost === null ? null : Number(a.avg_cost),
-      market_value: price ? grams * price : 0,
+      market_value: marketValue,
       equity,
       net_profit_krw: netProfit,
       cum_return_pct: cumReturnPct,
-      realized_pnl_krw: Number(a.realized_pnl_krw || 0),
-      total_fees_krw: Number(a.total_fees_krw || 0),
+      realized_pnl_krw: sc === 1 ? Number(a.realized_pnl_krw || 0) : scaleKrw(Number(a.realized_pnl_krw || 0), sc),
+      total_fees_krw: sc === 1 ? Number(a.total_fees_krw || 0) : scaleKrw(Number(a.total_fees_krw || 0), sc),
       trade_count: Number(a.trade_count || 0),
       win_rate_pct: winRatePct,
       mdd_pct: mdd,
       last_trade_date: a.last_trade_date || null,
-      peak_equity: Number(a.peak_equity || initial),
-      risk_baseline_equity: a.risk_baseline_equity === null || a.risk_baseline_equity === undefined ? null : Number(a.risk_baseline_equity),
+      peak_equity: sc === 1 ? Number(a.peak_equity || baseInitial) : scaleKrw(Number(a.peak_equity || baseInitial), sc),
+      risk_baseline_equity: a.risk_baseline_equity === null || a.risk_baseline_equity === undefined ? null
+        : (sc === 1 ? Number(a.risk_baseline_equity) : scaleKrw(Number(a.risk_baseline_equity), sc)),
+      seed_scale: sc,
       paused: Number(a.paused || 0),
       status: a.status || 'NORMAL',
       pause_code: a.pause_code || null,
@@ -279,7 +304,9 @@ export async function loadCore(env, user = null) {
     else if (status === 'COOLDOWN') statusDetail = `신규 매수 금지 · 잔여 ${a.cooldown_days_left}거래일`;
     else if (status === 'DEFENSIVE') statusDetail = `1회 매수 비중 ${rules.defensive_size_cut_pct}% 축소`;
     else if (a.fee_brake) statusDetail = `보수 모드 · 확신도 임계 +${rules.fee_brake_score_boost}점`;
-    const feesLast20 = feeWinBySid[sid] || 0;
+    const sc = seedScales[sid] || 1;
+    const feesBase = feeWinBySid[sid] || 0;
+    const feesLast20 = sc === 1 ? feesBase : scaleKrw(feesBase, sc);
     const feeThreshold = a.initial_capital * rules.fee_brake_pct / 100;
     riskStates.push({
       strategy_id: sid, name: a.name, badge: a.badge,
@@ -341,6 +368,11 @@ export async function loadCore(env, user = null) {
     today: today,
     my_bot_states: myBotStates,
     morning_tp: morningTp,
+    seed_scale: globalScale,
+    display_seed: seedInfo.displaySeed,
+    base_seed: seedInfo.baseSeed,
+    user_seed: seedInfo.userSeed,
+    seed_scales: seedScales,
   };
 }
 
@@ -414,17 +446,21 @@ export async function loadPredictions(env) {
 export async function buildForwardPayload(env, user = null) {
   const [core, preds] = await Promise.all([loadCore(env, user), loadPredictions(env)]);
   const [tradesRows] = await bq(env, [[`SELECT * FROM forward_trades ORDER BY id DESC LIMIT 300`, []]]);
-  const trades = tradesRows.map((t) => ({
-    id: t.id, strategy_id: t.strategy_id,
-    strategy_name: (STRATEGY_META[t.strategy_id] || {}).name || t.strategy_id,
-    trade_date: t.trade_date, executed_at: t.executed_at, timing: t.timing, timing_note: t.timing_note,
-    side: t.side, grams: Number(t.grams), ref_price: Number(t.ref_price), fill_price: Number(t.fill_price),
-    slippage_krw: Number(t.slippage_krw || 0), gross_krw: Number(t.gross_krw), fee_krw: Number(t.fee_krw),
-    net_krw: Number(t.net_krw), realized_pnl_krw: t.realized_pnl_krw === null ? null : Number(t.realized_pnl_krw),
-    cash_after: Number(t.cash_after), grams_after: Number(t.grams_after),
-    reason: t.reason, note: t.note, signal: t.signal,
-    composite_score: t.composite_score === null ? null : Number(t.composite_score), price_source: t.price_source,
-  }));
+  const trades = tradesRows.map((t) => {
+    const sc = (core.seed_scales && core.seed_scales[t.strategy_id]) || core.seed_scale || 1;
+    // 금액·수량만 환산 — ref_price·fill_price·slippage_krw 는 원/g 단가이므로 그대로
+    return scaleTradeRow({
+      id: t.id, strategy_id: t.strategy_id,
+      strategy_name: (STRATEGY_META[t.strategy_id] || {}).name || t.strategy_id,
+      trade_date: t.trade_date, executed_at: t.executed_at, timing: t.timing, timing_note: t.timing_note,
+      side: t.side, grams: Number(t.grams), ref_price: Number(t.ref_price), fill_price: Number(t.fill_price),
+      slippage_krw: Number(t.slippage_krw || 0), gross_krw: Number(t.gross_krw), fee_krw: Number(t.fee_krw),
+      net_krw: Number(t.net_krw), realized_pnl_krw: t.realized_pnl_krw === null ? null : Number(t.realized_pnl_krw),
+      cash_after: Number(t.cash_after), grams_after: Number(t.grams_after),
+      reason: t.reason, note: t.note, signal: t.signal,
+      composite_score: t.composite_score === null ? null : Number(t.composite_score), price_source: t.price_source,
+    }, sc);
+  });
   const ms = marketStatus();
   // 오늘 4단계 진행 상태 (trade 단계는 성공한 trade 실행이 있을 때만 'no_trade')
   const todayPred = preds.today.prediction;
@@ -439,6 +475,10 @@ export async function buildForwardPayload(env, user = null) {
   };
   return {
     ok: true, version: VERSION, kstNow: ms.kstNow, market_status: ms,
+    seed_scale: core.seed_scale,
+    display_seed: core.display_seed,
+    base_seed: core.base_seed,
+    user_seed: core.user_seed,
     progress: {
       start_date: core.start_date,
       trading_days_completed: core.trading_days_completed,

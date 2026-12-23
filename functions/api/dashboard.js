@@ -4,8 +4,10 @@ import {
   STRATEGY_IDS, STRATEGY_META,
   frictionPct, kstDateStr, kstIso, marketStatus, jsonResponse, errorResponse, serverError, readSettings, normalizeRules,
   KRX_HOLIDAYS, nextPredictionDate, roundTripBreakEven, breakEvenText,
+  DEFAULT_INITIAL_CAPITAL, computeSeedScale, scaleKrw, scaleGrams, loadUserInitialSeed, scaleTradeRow,
 } from '../_lib/domain.js';
 import { loadReferencePrice } from '../_lib/price.js';
+import { getSessionUser } from '../_lib/auth.js';
 
 function pctChange(v, prev) {
   if (v === null || v === undefined || !prev) return null;
@@ -15,11 +17,15 @@ function round2(n) { return Math.round(Number(n || 0) * 100) / 100; }
 function safeParse(s, fb) { try { return s ? JSON.parse(s) : fb; } catch (e) { return fb; } }
 
 export async function onRequestGet(context) {
-  const { env } = context;
+  const { env, request } = context;
   try {
     const today = kstDateStr();
     const ms = marketStatus();
     const settings = await readSettings(env);
+    // v2.1.2 — 로그인 사용자의 initial_seed 기준 환산(미로그인·기본 시드는 10,000,000원 그대로)
+    let user = null;
+    try { user = await getSessionUser(env, request); } catch (e) { user = null; }
+    const userSeed = await loadUserInitialSeed(env, user);
     const stmts = [
       env.DB.prepare('SELECT * FROM daily_prices WHERE is_trading_day = 1 ORDER BY trade_date DESC LIMIT 1'),
       env.DB.prepare('SELECT * FROM daily_prices WHERE is_trading_day = 1 ORDER BY trade_date DESC LIMIT 1 OFFSET 1'),
@@ -68,6 +74,15 @@ export async function onRequestGet(context) {
       : null;
     const predCount = r(7)[0] || { total: 0, evaluated: 0, hits: 0 };
     const accounts = r(8);
+    const acctBySid = {}; accounts.forEach((a) => { acctBySid[a.strategy_id] = a; });
+    const baseSeed = accounts.length && Number(accounts[0].initial_capital) > 0 ? Number(accounts[0].initial_capital) : DEFAULT_INITIAL_CAPITAL;
+    const seedInfo = computeSeedScale(userSeed, baseSeed);
+    const globalScale = seedInfo.scale;
+    const scaleFor = (a) => {
+      if (!userSeed) return 1;
+      const b = Number(a && a.initial_capital) > 0 ? Number(a.initial_capital) : baseSeed;
+      return b > 0 ? userSeed / b : globalScale;
+    };
     const ruleRows = r(9);
     const tradesToday = Number((r(10)[0] || {}).n || 0);
     const latestSnaps = r(11);
@@ -77,20 +92,22 @@ export async function onRequestGet(context) {
     const riskEvents = r(15);
     const snapshotToday = r(16).length > 0;
     const tradeRun = r(17)[0] || null;
-    const recentTrades = (r(18) || []).map((t) => ({
-      id: t.id, strategy_id: t.strategy_id, trade_date: t.trade_date, executed_at: t.executed_at,
-      timing: t.timing, side: t.side, grams: Number(t.grams), ref_price: Number(t.ref_price),
-      fill_price: Number(t.fill_price), slippage_krw: Number(t.slippage_krw || 0),
-      gross_krw: Number(t.gross_krw), fee_krw: Number(t.fee_krw), net_krw: Number(t.net_krw),
-      realized_pnl_krw: t.realized_pnl_krw === null ? null : Number(t.realized_pnl_krw),
-      reason: t.reason, note: t.note, signal: t.signal,
-    }));
+    const recentTrades = (r(18) || []).map((t) => {
+      const sc = scaleFor(acctBySid[t.strategy_id]);
+      return scaleTradeRow({
+        id: t.id, strategy_id: t.strategy_id, trade_date: t.trade_date, executed_at: t.executed_at,
+        timing: t.timing, side: t.side, grams: Number(t.grams), ref_price: Number(t.ref_price),
+        fill_price: Number(t.fill_price), slippage_krw: Number(t.slippage_krw || 0),
+        gross_krw: Number(t.gross_krw), fee_krw: Number(t.fee_krw), net_krw: Number(t.net_krw),
+        realized_pnl_krw: t.realized_pnl_krw === null ? null : Number(t.realized_pnl_krw),
+        reason: t.reason, note: t.note, signal: t.signal,
+      }, sc);
+    });
 
     if (!latest && !ref) {
       return errorResponse('NO_MARKET_DATA', '시세 데이터가 아직 적재되지 않았습니다. 파이프라인을 먼저 실행하세요.', 503);
     }
 
-    const acctBySid = {}; accounts.forEach((a) => { acctBySid[a.strategy_id] = a; });
     const snapBySid = {}; latestSnaps.forEach((s) => { snapBySid[s.strategy_id] = s; });
     const ruleBySid = {}; ruleRows.forEach((x) => { ruleBySid[x.strategy_id] = normalizeRules(x); });
     const commonRules = normalizeRules(ruleRows.find((x) => x.strategy_id === 'fee_guard') || ruleRows[0] || {});
@@ -123,11 +140,16 @@ export async function onRequestGet(context) {
     const be = roundTripBreakEven(goldKrw, settings);
 
     // 데스크 '전략 봇 보드' 요약 — 4대 봇 현재 자산·수익률·상태 (계좌 + 실시간 기준가 평가)
+    //  v2.1.2 — 로그인 사용자 initial_seed 기준으로 금액(원)·보유 g 만 환산, 수익률은 벤치마크 기준 그대로
     const deskBots = STRATEGY_IDS.map((sid) => {
       const a = acctBySid[sid];
       if (!a) return null;
-      const initial = Number(a.initial_capital) || 1;
-      const equity = Number(a.cash_krw) + Number(a.grams) * goldKrw;
+      const sc = scaleFor(a);
+      const baseInitial = Number(a.initial_capital) || 1;
+      const baseEquity = Number(a.cash_krw) + Number(a.grams) * goldKrw;
+      const equity = sc === 1 ? baseEquity : scaleKrw(baseEquity, sc);
+      const grams = sc === 1 ? Number(a.grams || 0) : scaleGrams(Number(a.grams || 0), sc);
+      const initial = sc === 1 ? baseInitial : scaleKrw(baseInitial, sc);
       let st = 'NORMAL';
       if (Number(a.paused)) st = 'PAUSED';
       else if (Number(a.cooldown_days_left) > 0) st = 'COOLDOWN';
@@ -136,8 +158,9 @@ export async function onRequestGet(context) {
       return {
         strategy_id: sid, name: a.name || meta.name || sid, badge: meta.badge || '',
         risk_managed: !!meta.riskManaged,
-        equity, cum_return_pct: round2((equity / initial - 1) * 100),
-        grams: Number(a.grams || 0), trade_count: Number(a.trade_count || 0),
+        initial_capital: initial,
+        equity, cum_return_pct: round2((baseEquity / baseInitial - 1) * 100),
+        grams, trade_count: Number(a.trade_count || 0),
         paused: Number(a.paused || 0), status: st, status_label: STATUS_LABELS[st] || st,
         cooldown_days_left: Number(a.cooldown_days_left || 0), fee_brake: Number(a.fee_brake || 0),
       };
@@ -220,6 +243,11 @@ export async function onRequestGet(context) {
 
     const payload = {
       ok: true, version: VERSION, kstNow: ms.kstNow, market_status: ms,
+      seed_scale: globalScale,
+      display_seed: seedInfo.displaySeed,
+      base_seed: seedInfo.baseSeed,
+      user_seed: seedInfo.userSeed,
+      user: user ? { id: user.id, username: user.username, display_name: user.display_name } : null,
       price: {
         gold_krw: goldKrw, prev_gold_krw: prevKrw,
         last_close_krw: latest ? Number(latest.gold_krw) : null,

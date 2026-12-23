@@ -13,6 +13,11 @@ async function buildPayload(env, user = null) {
   const core = await loadCore(env, user);
   return {
     ok: true, version: VERSION, kstNow: kstIso(),
+    // v2.1.2 — 로그인 사용자 initial_seed 기준 환산 정보(risk states 의 금액도 같이 환산됨)
+    seed_scale: core.seed_scale,
+    display_seed: core.display_seed,
+    base_seed: core.base_seed,
+    user_seed: core.user_seed,
     rules: core.rules,
     rules_by_strategy: core.rulesByStrategy,
     defaults: DEFAULT_RISK_RULES,

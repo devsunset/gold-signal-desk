@@ -277,7 +277,7 @@ function renderAuthArea() {
   const u = state.auth.user;
   if (u) {
     const name = u.display_name || u.username;
-    el.innerHTML = `<button class="auth-btn auth-user-btn" id="auth-btn" type="button" title="로그아웃 (${esc(u.username)})">${esc(name)} · 로그아웃</button>`;
+    el.innerHTML = `<button class="auth-btn auth-user-btn" id="auth-btn" type="button" title="로그아웃 (${esc(u.username)})"><span class="auth-name">${esc(name)}</span><span class="auth-logout-txt"> · 로그아웃</span></button>`;
     const btn = $('#auth-btn', el);
     if (btn) btn.onclick = doLogout;
   } else {

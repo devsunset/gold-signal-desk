@@ -1846,7 +1846,23 @@ function morningTpPreviewTxt(pct, friction) {
   return `실질 순수익 약 ${net >= 0 ? '+' : ''}${net.toFixed(2)}% (왕복 마찰 ${fr.toFixed(2)}% 차감)`;
 }
 
-/** v2.1.0 — 아침 급등 목표가 익절: 내 목표가 설정 컴팩트 패널 (로그인 시 편집 · 비로그인 시 기본 +3.0% 고지) */
+/** v2.2.5 — 예상 실질 순수익(목표 상승률 − 왕복 마찰) 숫자·보조 한 줄 */
+function morningTpNetPct(pct, friction) {
+  const v = Number(pct);
+  const fr = Number(friction) || 0;
+  if (!Number.isFinite(v)) return null;
+  return Math.round((v - fr) * 100) / 100;
+}
+function morningTpNetTxt(pct, friction) {
+  const net = morningTpNetPct(pct, friction);
+  return net === null ? '—' : `${net >= 0 ? '+' : ''}${net.toFixed(2)}%`;
+}
+function morningTpNoteTxt(pct, friction) {
+  if (morningTpNetPct(pct, friction) === null) return '목표가를 입력해 주세요.';
+  return `왕복 마찰 ${(Number(friction) || 0).toFixed(2)}% 차감 · 09:40 감지 → 15:10 익절`;
+}
+
+/** v2.1.0 / v2.2.5 — 아침 급등 목표가 익절: 내 목표가 설정 (로그인 시 편집 · 비로그인 시 기본 +3.0% 고지) */
 function morningTpHtml(mtp, user) {
   const tp = mtp || {};
   const logged = !!user;
@@ -1858,9 +1874,12 @@ function morningTpHtml(mtp, user) {
   const max = Number(tp.max_pct !== undefined ? tp.max_pct : 20);
   if (!logged) {
     return `<section class="card compact tp-card" id="morning-tp-panel" aria-labelledby="mtp-title">
-      <div class="card-head hist-head">
-        <h2 class="card-title" id="mtp-title">아침 급등 목표가 익절 <span class="title-sub">· 내 목표가 설정</span></h2>
-        <span class="card-meta">기본 +${pct.toFixed(1)}%</span>
+      <div class="tp-head">
+        <div class="tp-head-titles">
+          <h2 class="card-title" id="mtp-title">아침 급등 목표가 익절</h2>
+          <span class="tp-head-sub">내 목표가 설정</span>
+        </div>
+        <span class="tp-badge">적용 봇 3종 · 기본값</span>
       </div>
       <div class="tp-guest">
         <div class="tp-guest-main">
@@ -1872,27 +1891,43 @@ function morningTpHtml(mtp, user) {
     </section>`;
   }
   return `<section class="card compact tp-card" id="morning-tp-panel" aria-labelledby="mtp-title">
-    <div class="card-head hist-head">
-      <h2 class="card-title" id="mtp-title">아침 급등 목표가 익절 <span class="title-sub">· 내 목표가 설정</span></h2>
-      <span class="card-meta">적용 봇 3종 · ${tp.source === 'user' ? '내 설정' : '기본값'}</span>
-    </div>
-    <form id="morning-tp-form" class="tp-form" data-friction="${esc(friction)}" data-min="${esc(min)}" data-max="${esc(max)}" novalidate>
-      <div class="tp-form-row">
-        <label class="toggle tp-toggle"><input type="checkbox" id="mtp-enabled" name="morning_tp_enabled" ${enabled ? 'checked' : ''}>아침 급등 익절</label>
-        <span class="tp-state ${enabled ? 'is-on' : 'is-off'}" id="mtp-state">${enabled ? 'ON' : 'OFF'}</span>
-      </div>
-      <div class="tp-input-row">
-        <div class="tp-field">
-          <label class="sr-only" for="mtp-pct">아침 급등 목표가 (%)</label>
-          <input id="mtp-pct" name="morning_tp_pct" type="number" inputmode="decimal" min="${esc(min)}" max="${esc(max)}" step="0.1" value="${esc(pct.toFixed(1))}" autocomplete="off">
-          <span class="tp-unit" aria-hidden="true">%</span>
+    <form id="morning-tp-form" class="tp-form${enabled ? '' : ' is-off'}" data-friction="${esc(friction)}" data-min="${esc(min)}" data-max="${esc(max)}" novalidate>
+      <div class="tp-head">
+        <div class="tp-head-titles">
+          <h2 class="card-title" id="mtp-title">아침 급등 목표가 익절</h2>
+          <span class="tp-head-sub">내 목표가 설정</span>
         </div>
-        <button class="btn btn-primary tp-save" type="submit">저장</button>
+        <div class="tp-head-right">
+          <span class="tp-badge">적용 봇 3종 · ${tp.source === 'user' ? '내 설정' : '기본값'}</span>
+          <label class="tp-switch">
+            <input type="checkbox" id="mtp-enabled" name="morning_tp_enabled" role="switch" aria-checked="${enabled ? 'true' : 'false'}" aria-label="아침 급등 목표가 익절 사용" ${enabled ? 'checked' : ''}>
+            <span class="tp-switch-track" aria-hidden="true"><span class="tp-switch-knob"></span></span>
+            <span class="tp-state ${enabled ? 'is-on' : 'is-off'}" id="mtp-state">${enabled ? 'ON' : 'OFF'}</span>
+          </label>
+        </div>
       </div>
-      <div class="quick-chips tp-quick" role="group" aria-label="목표가 빠른 선택">
-        ${quick.map((q) => `<button type="button" data-tp-quick="${esc(q)}" aria-pressed="${Number(q) === pct}">+${esc(String(Number(q)))}%</button>`).join('')}
+      <div class="tp-layout">
+        <div class="tp-settings">
+          <div class="tp-setting-row">
+            <label class="tp-label" for="mtp-pct">목표 상승률</label>
+            <div class="tp-field">
+              <input id="mtp-pct" name="morning_tp_pct" type="number" inputmode="decimal" min="${esc(min)}" max="${esc(max)}" step="0.1" value="${esc(pct.toFixed(1))}" autocomplete="off">
+              <span class="tp-unit" aria-hidden="true">%</span>
+            </div>
+          </div>
+          <div class="quick-chips tp-quick" role="group" aria-label="목표가 빠른 선택">
+            ${quick.map((q) => `<button type="button" data-tp-quick="${esc(q)}" aria-pressed="${Number(q) === pct}">+${esc(String(Number(q)))}%</button>`).join('')}
+          </div>
+        </div>
+        <div class="tp-summary">
+          <div class="tp-summary-body">
+            <div class="tp-summary-label">예상 실질 순수익</div>
+            <div class="tp-summary-net num" id="mtp-net">${esc(morningTpNetTxt(pct, friction))}</div>
+            <div class="tp-summary-note" id="mtp-preview" aria-live="polite">${esc(morningTpNoteTxt(pct, friction))}</div>
+          </div>
+          <button class="btn btn-primary tp-save" type="submit">저장</button>
+        </div>
       </div>
-      <div class="tp-preview" id="mtp-preview" aria-live="polite">${esc(morningTpPreviewTxt(pct, friction))}</div>
     </form>
   </section>`;
 }
@@ -2094,6 +2129,7 @@ function wireMorningTpPanel(root = document) {
   const input = $('#mtp-pct', form);
   const chk = $('#mtp-enabled', form);
   const preview = $('#mtp-preview', form);
+  const netEl = $('#mtp-net', form);
   const stateEl = $('#mtp-state', form);
   if (!input || !chk) return;
   const friction = Number(form.dataset.friction) || 0.55;
@@ -2102,9 +2138,13 @@ function wireMorningTpPanel(root = document) {
   const upd = () => {
     const raw = String(input.value).trim();
     const v = Number(raw);
-    if (preview) preview.textContent = raw !== '' && Number.isFinite(v) ? morningTpPreviewTxt(v, friction) : '목표가를 입력해 주세요.';
+    const valid = raw !== '' && Number.isFinite(v);
+    if (netEl) netEl.textContent = valid ? morningTpNetTxt(v, friction) : '—';
+    if (preview) preview.textContent = valid ? morningTpNoteTxt(v, friction) : '목표가를 입력해 주세요.';
     if (stateEl) { stateEl.textContent = chk.checked ? 'ON' : 'OFF'; stateEl.className = `tp-state ${chk.checked ? 'is-on' : 'is-off'}`; }
-    $$('[data-tp-quick]', form).forEach((b) => b.setAttribute('aria-pressed', String(raw !== '' && Number(b.dataset.tpQuick) === v)));
+    chk.setAttribute('aria-checked', String(chk.checked));
+    form.classList.toggle('is-off', !chk.checked);
+    $$('[data-tp-quick]', form).forEach((b) => b.setAttribute('aria-pressed', String(valid && Number(b.dataset.tpQuick) === v)));
   };
   input.addEventListener('input', upd);
   chk.addEventListener('change', upd);

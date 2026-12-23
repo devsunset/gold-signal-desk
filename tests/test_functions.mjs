@@ -1285,9 +1285,18 @@ section('버전 · health');
 {
   const health = await import('../functions/api/health.js');
   const h = await jsonOf(await health.onRequestGet({ env: {} }));
-  ok('/api/health version 2.2.4', h.status === 200 && h.j.version === '2.2.4', JSON.stringify(h.j));
+  ok('/api/health version 2.2.5', h.status === 200 && h.j.version === '2.2.5', JSON.stringify(h.j));
   const idxHtml = readFileSync(join(root, 'public/index.html'), 'utf8');
-  ok('index.html 푸터·정적 자산 ?v=2.2.4', idxHtml.includes('GOLD SIGNAL DESK v2.2.4') && idxHtml.includes('/app.js?v=2.2.4') && idxHtml.includes('/styles.css?v=2.2.4') && !idxHtml.includes('?v=2.2.3') && !idxHtml.includes('GOLD SIGNAL DESK v2.2.3'), 'footer/version mismatch');
+  ok('index.html 푸터·정적 자산 ?v=2.2.5', idxHtml.includes('GOLD SIGNAL DESK v2.2.5') && idxHtml.includes('/app.js?v=2.2.5') && idxHtml.includes('/styles.css?v=2.2.5') && !idxHtml.includes('?v=2.2.4') && !idxHtml.includes('GOLD SIGNAL DESK v2.2.4'), 'footer/version mismatch');
+}
+
+// ---------------------------------------------------------------------------
+section('v2.2.5 목표가 익절 카드 리디자인 — 2단 균형·스위치·순수익 요약 정적 검사');
+{
+  const appSrc = readFileSync(join(root, 'public/app.js'), 'utf8');
+  const cssSrc = readFileSync(join(root, 'public/styles.css'), 'utf8');
+  ok('app.js: 헤더 스위치(role=switch·aria-checked)·2단 레이아웃·실시간 순수익(09:40 감지 → 15:10 익절)', appSrc.includes('function morningTpHtml(mtp, user)') && appSrc.includes('role="switch" aria-checked=') && appSrc.includes('class="tp-layout"') && appSrc.includes('id="mtp-net"') && appSrc.includes('09:40 감지 → 15:10 익절') && appSrc.includes("chk.setAttribute('aria-checked', String(chk.checked))") && appSrc.includes("form.classList.toggle('is-off', !chk.checked)"), 'v2.2.5 markup');
+  ok('styles.css: .tp-layout 2단(1.35fr·minmax(280px,1fr)·gap 20px)·스위치·OFF opacity·모바일 ≤768 1단', cssSrc.includes('.tp-layout { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(280px, 1fr); gap: 20px;') && cssSrc.includes('.tp-switch input:checked + .tp-switch-track { background: var(--ok); }') && cssSrc.includes('.tp-form.is-off .tp-settings, .tp-form.is-off .tp-summary-body { opacity: 0.5; }') && cssSrc.includes('@media (max-width: 768px) {') && cssSrc.includes('.tp-summary {'), 'v2.2.5 css');
 }
 
 console.log(`\n${passed} assertions passed${process.exitCode ? ' (with failures)' : ''}`);

@@ -21,6 +21,89 @@ const HIST_BOTS = [['all', '전체'], ['buy_hold', '단순 보유'], ['ai_signal
 const HIST_KINDS = [['all', '전체'], ['buy', '매수'], ['sell', '매도'], ['hold', '관망·보류'], ['halt', '정지·쿨다운']];
 const HIST_EMPTY = '아직 체결 이력이 없어요. 첫 자동 판단은 다음 거래일 08:30(예측) → 15:10(체결)에 기록됩니다.';
 
+// ---------------------------------------------------------------------------
+// 사유·코드 → 화면 표기용 한국어 라벨 (v2.0.2)
+// DB/API 내부 값(거래 사유·리스크 이벤트 코드·상태·전략 ID)은 그대로 두고, 화면에만 한국어로 보여 준다.
+// 백테스트 체결이유는 engine.js·gold_core.py 의 lower_snake, 리스크 이벤트는 UPPER_SNAKE 코드다.
+// ---------------------------------------------------------------------------
+const REASON_KO = {
+  // 거래 사유 (trades.reason — engine.js / gold_core.py decide_action)
+  initial_buy: '최초 매수',
+  signal_buy: '신호 매수',
+  signal_sell: '신호 매도',
+  fee_guard_buy: '수수료 방어 매수',
+  fee_guard_sell: '수수료 방어 매도',
+  fee_guard_skip: '수수료 미달 관망',
+  dca_initial: '분할 1차 매수',
+  dca_add: '분할 추가 매수',
+  stop_loss: '손절 매도',
+  take_profit: '익절 매도',
+  trailing_stop: '추적 손절',
+  circuit_liquidate: '서킷 정지 전량 매도',
+  defense_cut: '방어 모드 축소',
+  circuit_breaker: '서킷브레이커 정지',
+  manual_pause: '수동 일시정지',
+  manual_resume: '수동 재개',
+  // 리스크 이벤트 코드 (risk_events.code · forward_accounts.pause_code)
+  CIRCUIT_BOTH: '서킷 정지 · 손실+MDD',
+  CIRCUIT_LOSS: '서킷 정지 · 총손실',
+  CIRCUIT_MDD: '서킷 정지 · MDD',
+  MANUAL: '수동 일시정지',
+  PAUSE_MANUAL: '수동 일시정지',
+  RESUME_MANUAL: '수동 재개',
+  AUTO_RESUME: '자동 재개',
+  DEFENSIVE_ON: '방어 모드 진입',
+  DEFENSIVE_OFF: '방어 모드 해제',
+  FEE_BRAKE_ON: '수수료 브레이크 발동',
+  FEE_BRAKE_OFF: '수수료 브레이크 해제',
+  COOLDOWN_START: '쿨다운 시작',
+  CONSECUTIVE_STOPS: '연속 손절 쿨다운',
+  RULE_UPDATE: '리스크 기준 변경',
+  RULE_RESET: '리스크 기준 복원',
+  SETTING_UPDATE: '설정 변경',
+  // 리스크 이벤트 구분 (risk_events.event_type)
+  PAUSE: '일시정지',
+  MODE: '모드 변경',
+  COOLDOWN: '쿨다운',
+  RESUME: '재개',
+  RULE: '리스크 기준',
+  SETTING: '설정',
+  // 봇 상태 · 단계 상태
+  NORMAL: '정상 가동',
+  PAUSED: '자동매매 정지',
+  DEFENSIVE: '방어 모드',
+  overheated: '과열 보류',
+  normal: '정상',
+  no_prediction: '예측 없음',
+  pending: '대기',
+  waiting: '대기',
+  running: '가동 중',
+  // 전략 ID
+  buy_hold: '단순 보유',
+  ai_signal: '단순 AI',
+  fee_guard: '수수료 방어',
+  momentum_dca: '분할·모멘텀',
+  ALL: '전체',
+  // 신호
+  hold: '관망',
+  buy: '매수',
+  sell: '매도',
+  strong_buy: '강력 매수',
+  strong_sell: '강력 매도',
+};
+const SNAKE_CODE_RE = /^[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+$/;
+const UPPER_CODE_RE = /^[A-Z][A-Z0-9]*$/;
+/** 거래 사유·이벤트 코드·상태 코드를 한국어 라벨로 바꾼다. 미등록 영문 스네이크 코드는 화면에 원문을 내보내지 않는다. */
+function formatReasonKo(code, fallback = '기타 사유') {
+  const raw = String(code === null || code === undefined ? '' : code).trim();
+  if (!raw) return fallback;
+  if (REASON_KO[raw]) return REASON_KO[raw];
+  const up = raw.toUpperCase();
+  if (REASON_KO[up]) return REASON_KO[up];
+  if (SNAKE_CODE_RE.test(raw) || UPPER_CODE_RE.test(raw)) return fallback;
+  return raw; // 이미 한국어 문장(또는 자연어 메시지)은 그대로
+}
+
 const state = {
   tab: 'desk',
   dash: null, forward: null, portfolio: null, news: null, backtest: null,
@@ -145,19 +228,67 @@ function localMarketStatus(now = new Date()) {
   return { open: false, short: '장외', detail: '장 마감 15:30', label: '장 마감 (15:30)', cls: 'pill-closed' };
 }
 
-function nextEvent(now = new Date()) {
+const DONE_PHASES = ['done', 'overheated', 'no_trade'];
+/**
+ * 다음 자동 실행 단계 — 스텝퍼(현재/완료/다음)와 하단 카운트다운이 함께 쓰는 단일 계산 함수.
+ * todayState: { date, phases } — 오늘 이미 끝난 단계(완료·과열 보류·관망)는 건너뛴다.
+ */
+function nextStep(now = new Date(), todayState = null) {
   const p = kstPartsOf(now);
   for (let off = 0; off < 12; off += 1) {
     const base = new Date(Date.UTC(p.y, p.m - 1, p.d + off));
     const ds = `${base.getUTCFullYear()}-${pad2(base.getUTCMonth() + 1)}-${pad2(base.getUTCDate())}`;
     if (!isTradingDate(ds)) continue;
     for (const ev of SCHEDULE) {
+      if (off === 0 && todayState && todayState.date === ds && todayState.phases
+        && DONE_PHASES.includes(todayState.phases[ev.key])) continue;
       const [hh, mm] = ev.time.split(':').map(Number);
       const at = kstDateAtUtc(base.getUTCFullYear(), base.getUTCMonth() + 1, base.getUTCDate(), hh, mm);
-      if (at.getTime() > now.getTime() + 400) return { ev, at, diffMs: at.getTime() - now.getTime(), dateStr: `${pad2(base.getUTCMonth() + 1)}/${pad2(base.getUTCDate())}` };
+      if (at.getTime() > now.getTime() + 400) {
+        return { ev, at, diffMs: at.getTime() - now.getTime(), date: ds, dateStr: `${pad2(base.getUTCMonth() + 1)}/${pad2(base.getUTCDate())}` };
+      }
     }
   }
   return null;
+}
+/** 특정 단계(예: trade)의 다음 예정 시각 — 최근 자동매매 카드의 '다음 체결 예정 시각'용 */
+function nextStepOfKey(key, now = new Date(), todayState = null) {
+  const ev = SCHEDULE.find((s) => s.key === key);
+  if (!ev) return null;
+  const p = kstPartsOf(now);
+  for (let off = 0; off < 12; off += 1) {
+    const base = new Date(Date.UTC(p.y, p.m - 1, p.d + off));
+    const ds = `${base.getUTCFullYear()}-${pad2(base.getUTCMonth() + 1)}-${pad2(base.getUTCDate())}`;
+    if (!isTradingDate(ds)) continue;
+    if (off === 0 && todayState && todayState.date === ds && todayState.phases
+      && DONE_PHASES.includes(todayState.phases[key])) continue;
+    const [hh, mm] = ev.time.split(':').map(Number);
+    const at = kstDateAtUtc(base.getUTCFullYear(), base.getUTCMonth() + 1, base.getUTCDate(), hh, mm);
+    if (at.getTime() > now.getTime() + 400) {
+      return { ev, at, diffMs: at.getTime() - now.getTime(), date: ds, dateStr: `${pad2(base.getUTCMonth() + 1)}/${pad2(base.getUTCDate())}` };
+    }
+  }
+  return null;
+}
+/** 현재 탭 데이터의 오늘 4단계 진행 상태(스텝퍼·카운트다운 공용) */
+function activeTodayState() {
+  if (state.tab === 'forward' && state.forward && state.forward.today) return { date: state.forward.today.date, phases: state.forward.today.phases };
+  const d = state.dash && state.dash.forward && state.dash.forward.today;
+  if (d) return { date: d.date, phases: d.phases };
+  if (state.forward && state.forward.today) return { date: state.forward.today.date, phases: state.forward.today.phases };
+  return null;
+}
+function fmtRemain(ms) {
+  let left = Math.max(0, Math.floor(ms / 1000));
+  const d = Math.floor(left / 86400); left -= d * 86400;
+  const h = Math.floor(left / 3600); left -= h * 3600;
+  const m = Math.floor(left / 60); const s = left % 60;
+  return d > 0 ? `${d}일 ${pad2(h)}:${pad2(m)}:${pad2(s)}` : `${pad2(h)}:${pad2(m)}:${pad2(s)}`;
+}
+function nextTradeText(now = new Date()) {
+  const nt = nextStepOfKey('trade', now, activeTodayState());
+  if (!nt) return '—';
+  return `${nt.dateStr} ${nt.ev.time} · ${fmtRemain(nt.diffMs)} 남음`;
 }
 
 async function api(path, opts = {}) {
@@ -431,15 +562,9 @@ function tickClock() {
     mp.className = `market-state ${ms.open ? 'is-open' : 'is-closed'}`;
     mp.title = ms.label;
   }
-  const ne = nextEvent(now);
-  let leftTxt = '';
-  if (ne) {
-    let left = Math.max(0, Math.floor(ne.diffMs / 1000));
-    const d = Math.floor(left / 86400); left -= d * 86400;
-    const h = Math.floor(left / 3600); left -= h * 3600;
-    const m = Math.floor(left / 60); const s = left % 60;
-    leftTxt = d > 0 ? `${d}일 ${pad2(h)}:${pad2(m)}:${pad2(s)}` : `${pad2(h)}:${pad2(m)}:${pad2(s)}`;
-  }
+  // 스텝퍼와 같은 nextStep 판정을 쓴다 — 오늘 이미 끝난 단계는 건너뛰므로 항상 스텝퍼의 '다음 실행'과 같다.
+  const ne = nextStep(now, activeTodayState());
+  const leftTxt = ne ? fmtRemain(ne.diffMs) : '';
   $$('.countdown').forEach((cd) => {
     if (!ne) { cd.innerHTML = ''; return; }
     cd.innerHTML = `다음 자동 실행 <b>${esc(ne.ev.short)}</b> ${ne.ev.time}(${ne.dateStr})까지 <b>${leftTxt}</b>`;
@@ -448,6 +573,7 @@ function tickClock() {
     if (!ne) { el.innerHTML = '<div class="mini-title">실행 일정 대기</div><div class="mini-sub">거래일 기준</div>'; return; }
     el.innerHTML = `<div class="mini-title"><span class="num">${ne.ev.time}</span> ${esc(ne.ev.short)}</div><div class="mini-sub num">${leftTxt} 남음</div>`;
   });
+  $$('[data-next-trade]').forEach((el) => { el.textContent = nextTradeText(now); });
 }
 
 // ---------------------------------------------------------------------------
@@ -537,14 +663,34 @@ function multiLineChart(dates, series, opts = {}) {
 function statusHTML(cls, label) {
   return `<span class="st ${cls}"><i class="dot" aria-hidden="true"></i>${esc(label)}</span>`;
 }
+const STEP_NAMES = { premarket: '장전 예측', open_check: '개장 체크', trade: '최종 체결', settle: '종가 정산' };
+const STEP_BADGE = { done: '완료', overheated: '과열 보류', no_trade: '관망', pending: '대기' };
+/**
+ * 오늘 4단계 스텝퍼 모델 — 카운트다운과 같은 nextStep() 판정을 공유한다.
+ * - 현재(다음 실행): nextStep 결과가 가리키는 단계
+ * - 지난 미집계: 예정 시각이 지났는데 기록이 없는 단계
+ */
+function stepperItems(t, now = new Date()) {
+  const phases = t.phases || {};
+  const ns = nextStep(now, { date: t.date, phases });
+  const nextKey = ns && ns.date === t.date ? ns.ev.key : null;
+  const [ty, tm, td] = String(t.date || '').slice(0, 10).split('-').map(Number);
+  return SCHEDULE.map((s) => {
+    const st = phases[s.key] || 'pending';
+    const isCur = s.key === nextKey && st === 'pending';
+    const [hh, mm] = s.time.split(':').map(Number);
+    const at = ty ? kstDateAtUtc(ty, tm, td, hh, mm) : null;
+    const isPast = st === 'pending' && !isCur && !!at && at.getTime() < now.getTime();
+    const badge = isCur ? '다음 실행' : (isPast ? '미집계' : (STEP_BADGE[st] || '대기'));
+    return { ...s, st, isCur, isPast, badge };
+  });
+}
 function timelineHTML(t) {
   const phases = t.phases || {};
   const pred = t.prediction;
   const oc = t.open_check;
   const tradesToday = t.trades_today ?? t.trades_today_total ?? 0;
   const g = state.guardPct || 1.5;
-  const stateOf = (k) => phases[k] || 'pending';
-  const badgeTxt = { done: '완료', overheated: '과열 보류', no_trade: '관망', pending: '대기' };
   const detail = {
     premarket: phases.premarket === 'done' && pred
       ? `${esc(pred.signal_label || '')} ${pred.composite_score !== undefined ? fmtSigned(pred.composite_score, 1) : ''}`
@@ -555,13 +701,13 @@ function timelineHTML(t) {
     trade: phases.trade === 'done' ? `${tradesToday}건 체결` : phases.trade === 'no_trade' ? '매매 없음 (관망)' : '하루 최대 1회',
     settle: phases.settle === 'done' ? '스냅샷 · 적중 정산' : '종가 자산 스냅샷',
   };
-  return `<ol class="steps">${SCHEDULE.map((s) => {
-    const st = stateOf(s.key);
-    return `<li class="step ${st}">
+  return `<ol class="steps">${stepperItems(t).map((s) => {
+    const cls = `${s.st}${s.isCur ? ' current' : ''}${s.isPast ? ' missed' : ''}`;
+    return `<li class="step ${cls}">
       <div class="step-top"><span class="dot" aria-hidden="true"></span><span class="step-time num">${s.time}</span></div>
       <div class="step-name">${esc(s.short)}</div>
       <div class="step-desc">${esc(detail[s.key])}</div>
-      <div class="step-state">${esc(badgeTxt[st] || '대기')}</div>
+      <div class="step-state">${esc(s.badge)}</div>
     </li>`;
   }).join('')}</ol>`;
 }
@@ -594,7 +740,7 @@ function predictionRowsHTML(preds, limit = 8) {
     }).join('')}</tbody></table></div>`;
 }
 function feeBarsHTML(resultsById) {
-  const list = STRATEGY_IDS.map((sid) => ({ sid, name: resultsById[sid]?.name || sid, fees: Number(resultsById[sid]?.total_fees_krw || 0), trades: Number(resultsById[sid]?.trade_count || 0) }));
+  const list = STRATEGY_IDS.map((sid) => ({ sid, name: resultsById[sid]?.name || SID_NAME[sid] || formatReasonKo(sid, '전략'), fees: Number(resultsById[sid]?.total_fees_krw || 0), trades: Number(resultsById[sid]?.trade_count || 0) }));
   const max = Math.max(1, ...list.map((x) => x.fees));
   return `<div class="fee-bars">${list.map((x) => `<div class="fee-bar-row">
       <span class="nowrap">${esc(x.name.replace(' · 기준선', ''))}</span>
@@ -607,16 +753,20 @@ function feeBarsHTML(resultsById) {
 // ---------------------------------------------------------------------------
 function histFromTrade(t, opts = {}) {
   const isBuy = t.side === 'buy';
+  const rawReason = t.reason || t.note || '';
+  const reasonLabel = formatReasonKo(rawReason, isBuy ? '매수 체결' : '매도 체결');
+  // 한국어 설명(t.note)은 라벨과 다를 때만 상세로 붙인다.
+  const reasonDetail = t.note && formatReasonKo(t.note) !== reasonLabel ? formatReasonKo(t.note) : '';
   return {
     key: `${opts.prefix || 't'}-${t.id ?? `${t.strategy_id}-${t.trade_date}-${t.seq || ''}`}-${t.side}`,
     ts: t.executed_at || `${t.trade_date}T15:10:00+09:00`,
     date: t.trade_date, executed_at: t.executed_at || null,
-    strategy_id: t.strategy_id, strategy_name: SID_NAME[t.strategy_id] || t.strategy_name || t.strategy_id,
+    strategy_id: t.strategy_id, strategy_name: SID_NAME[t.strategy_id] || t.strategy_name || formatReasonKo(t.strategy_id, '공통'),
     kind: isBuy ? 'buy' : 'sell', kind_label: isBuy ? '매수' : '매도',
     grams: Number(t.grams), ref_price: t.ref_price, fill_price: t.fill_price,
     slippage_krw: Number(t.slippage_krw || 0), fee_krw: Number(t.fee_krw || 0),
     realized_pnl_krw: t.realized_pnl_krw === null || t.realized_pnl_krw === undefined ? null : Number(t.realized_pnl_krw),
-    reason: t.reason || t.note || '', timing: t.timing || 'intraday', backtest: !!opts.backtest,
+    reason: reasonLabel, reason_detail: reasonDetail, reason_raw: rawReason, timing: t.timing || 'intraday', backtest: !!opts.backtest,
   };
 }
 function histFromPrediction(p) {
@@ -665,9 +815,9 @@ function histFromRiskEvent(ev) {
   else if (/DEFENSIVE|MODE/.test(code)) shortReason = '방어 모드 · 매수 축소';
   return {
     key: `ev-${ev.id ?? `${ev.strategy_id}-${ev.event_at}-${code}`}`, ts: ev.event_at || `${ev.trade_date || ''}T15:10:00+09:00`, date: String(ev.event_at || ev.trade_date || '').slice(0, 10), executed_at: ev.event_at || null,
-    strategy_id: sid, strategy_name: sid ? (SID_NAME[sid] || sid) : '공통', kind: isHalt ? 'halt' : 'hold', kind_label: label,
+    strategy_id: sid, strategy_name: sid ? (SID_NAME[sid] || formatReasonKo(sid, '공통')) : '공통', kind: isHalt ? 'halt' : 'hold', kind_label: label,
     grams: null, ref_price: null, fill_price: null, slippage_krw: 0, fee_krw: null, realized_pnl_krw: null,
-    reason: ev.message || code, short_reason: shortReason, timing: 'event', backtest: false,
+    reason: formatReasonKo(ev.message || code, shortReason), short_reason: shortReason, timing: 'event', backtest: false,
   };
 }
 function buildForwardHistory(d) {
@@ -722,7 +872,7 @@ function historyTableHTML(entries, opts = {}) {
       <td class="r">${priceCell}</td>
       <td class="r num">${hasTrade ? `${fmtNum(e.fee_krw)}원` : '—'}</td>
       <td class="r num ${e.realized_pnl_krw === null ? '' : retCls(e.realized_pnl_krw)}">${hasTrade && e.realized_pnl_krw !== null ? `${fmtSigned(e.realized_pnl_krw)}원` : '—'}</td>
-      <td class="hist-reason" title="${esc(e.reason)}">${esc(e.reason)}</td>
+      <td class="hist-reason" title="${esc(e.reason_detail ? `${e.reason} — ${e.reason_detail}` : e.reason)}">${esc(e.reason)}</td>
     </tr>`;
   }).join('');
   const cards = entries.map((e) => {
@@ -739,6 +889,7 @@ function historyTableHTML(entries, opts = {}) {
       ${hasTrade ? `<div class="hist-card-main"><span class="num"><b>${fmtNum(e.grams)}g</b> · ${fmtNum(e.ref_price)} → ${fmtNum(e.fill_price)}원</span>${e.realized_pnl_krw !== null ? `<span class="num hist-pnl ${retCls(e.realized_pnl_krw)}">${fmtSigned(e.realized_pnl_krw)}원</span>` : ''}</div>
       <div class="hist-card-sub num">수수료 ${fmtNum(e.fee_krw)}원 · 슬리피지 ${slip ? `${isBuy ? '+' : '−'}${fmtNum(slip)}원` : '0원'}</div>` : ''}
       ${e.reason ? `<div class="hist-card-reason">${esc(e.reason)}</div>` : ''}
+      ${e.reason_detail ? `<div class="hist-card-note">${esc(e.reason_detail)}</div>` : ''}
     </article>`;
   }).join('');
   return `<div class="hist-desktop"><div class="table-wrap scroll-x" tabindex="0" role="region" aria-label="${esc(opts.ariaLabel || '자동매매 이력 표')}"><table class="tbl hist-tbl">
@@ -795,7 +946,7 @@ function tradeTableHTML(trades, opts = {}) {
       const slip = Number(t.slippage_krw || 0);
       return `<tr>
         <td class="num">${when}${delayed ? '<br><span class="sub" title="장마감 이후 배치 실행">지연 체결</span>' : ''}</td>
-        <td>${esc(t.strategy_name || (opts.nameBySid && opts.nameBySid[t.strategy_id]) || t.strategy_id)}</td>
+        <td>${esc(t.strategy_name || (opts.nameBySid && opts.nameBySid[t.strategy_id]) || formatReasonKo(t.strategy_id, '공통'))}</td>
         <td class="c"><span class="num ${isBuy ? 'up' : 'down'}" style="font-weight:700">${isBuy ? '매수' : '매도'}</span></td>
         <td class="r num">${fmtNum(t.grams)}g</td>
         <td class="r num">${fmtNum(t.ref_price)}</td>
@@ -804,7 +955,7 @@ function tradeTableHTML(trades, opts = {}) {
         <td class="r num">${fmtNum(t.gross_krw)}</td>
         <td class="r num">${fmtNum(t.fee_krw)}</td>
         <td class="r num ${pnl === null || pnl === undefined ? '' : retCls(pnl)}">${pnl === null || pnl === undefined ? '—' : `${fmtSigned(pnl)}원`}</td>
-        <td class="sub">${esc(t.note || t.reason || '')}</td>
+        <td class="sub" title="${esc(t.note || t.reason ? formatReasonKo(t.note || t.reason, '') : '')}">${esc(formatReasonKo(t.note || t.reason || '', ''))}</td>
       </tr>`;
     }).join('')}</tbody></table></div>`;
 }
@@ -903,10 +1054,6 @@ function deskStepperHTML(t, compact = true) {
   const oc = t.open_check;
   const tradesToday = t.trades_today ?? t.trades_today_total ?? 0;
   const g = state.guardPct || 1.5;
-  const names = { premarket: '예측', open_check: '개장 체크', trade: '마감전 체결', settle: '종가 정산' };
-  const badgeTxt = { done: '완료', overheated: '과열 보류', no_trade: '관망', pending: '대기' };
-  const keys = SCHEDULE.map((s) => s.key);
-  const firstPending = keys.find((k) => (phases[k] || 'pending') === 'pending') || null;
   const details = {
     premarket: phases.premarket === 'done' && pred
       ? `${pred.signal_label || ''} ${pred.composite_score !== undefined ? fmtSigned(pred.composite_score, 1) : ''}`
@@ -917,13 +1064,12 @@ function deskStepperHTML(t, compact = true) {
     trade: phases.trade === 'done' ? `${tradesToday}건 체결` : phases.trade === 'no_trade' ? '매매 없음 (관망)' : '하루 최대 1회',
     settle: phases.settle === 'done' ? '스냅샷 · 적중 정산' : '종가 자산 스냅샷',
   };
-  return `<ol class="stepper" aria-label="오늘의 자동매매 4단계 타임라인">${SCHEDULE.map((s) => {
-    const st = phases[s.key] || 'pending';
-    const isCur = st === 'pending' && s.key === firstPending;
-    return `<li class="stp ${st}${isCur ? ' current' : ''}" title="${esc(s.label)} — ${esc(s.desc)}">
+  return `<ol class="stepper" aria-label="오늘의 자동매매 4단계 타임라인">${stepperItems(t).map((s) => {
+    const cls = `${s.st}${s.isCur ? ' current' : ''}${s.isPast ? ' missed' : ''}`;
+    return `<li class="stp ${cls}" data-step-key="${s.key}" title="${esc(s.label)} — ${esc(s.desc)}">
       <div class="stp-top"><span class="stp-dot" aria-hidden="true"></span><span class="stp-time num">${s.time}</span></div>
-      <div class="stp-name">${esc(names[s.key])}</div>
-      <div class="stp-state">${isCur ? '다음 실행' : esc(badgeTxt[st] || '대기')}</div>
+      <div class="stp-name">${esc(STEP_NAMES[s.key] || s.short)}</div>
+      <div class="stp-state">${esc(s.badge)}</div>
       <div class="stp-detail">${esc(details[s.key] || '')}</div>
     </li>`;
   }).join('')}</ol>`;
@@ -1001,6 +1147,32 @@ function renderDesk(d) {
   const judgeHeadMeta = sig
     ? (sig.confirmed ? `장전 확정 ${fmtTimeHM(sig.generated_at)}` : `참고 신호 · ${fmtTimeHM(sig.generated_at)} 갱신`)
     : '신호 대기';
+  // ---------------------------------------------------------------- 2a. 판단 카드 하단 — 핵심 지표 5종 + 오늘의 판단 근거(요약)
+  //  (v2.0.2: 아코디언에 숨겨 두었던 지표·근거를 카드 안으로 올려 좌·우 카드 높이를 맞추고 빈 여백을 없엔다)
+  const IND_SHORT = { gold: '국제 금', usdkrw: '원/달러', dxy: '달러인덱스', us10y: '미 10년물', vix: 'VIX' };
+  const indTiles = (d.indicators || []).map((x) => {
+    const cls = retCls(x.change_pct || 0);
+    const val = x.id === 'us10y' ? Number(x.value).toFixed(3)
+      : (x.id === 'gold' || x.id === 'usdkrw') ? Number(x.value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+        : Number(x.value).toFixed(2);
+    const chg = x.id === 'us10y'
+      ? (x.change_bp === null || x.change_bp === undefined ? '—' : `${Number(x.change_bp) > 0 ? '+' : ''}${Number(x.change_bp).toFixed(1)}bp`)
+      : fmtPct(x.change_pct, 2);
+    return `<div class="jm-ind" title="${esc(`${x.name}${x.unit ? ` (${x.unit})` : ''} · ${fmtDateFull(x.date)}`)}">
+      <span class="jm-ind-k">${esc(IND_SHORT[x.id] || x.name)}</span>
+      <span class="jm-ind-v num">${esc(val)}</span>
+      <span class="jm-ind-c num ${cls}">${arrow(x.change_pct || 0)} ${esc(chg)}</span>
+    </div>`;
+  }).join('');
+  const summaryLine = sig ? ((sig.reasons && sig.reasons[2]) || signalShortReason(sig)) : '';
+  const judgeReasons = (sig && Array.isArray(sig.reasons) ? sig.reasons : []).filter((r) => r && String(r).trim());
+  const extraReasons = judgeReasons.map((r, i) => ({ r, i })).filter((x) => x.r !== summaryLine).slice(0, 2);
+  const reasonRows = extraReasons.map(({ r, i }) => `<div class="jm-reason" title="${esc(r)}"><span class="jm-reason-no" aria-hidden="true">${i + 1}</span><span class="jm-reason-tx">${esc(r)}</span></div>`).join('');
+  const judgeExtras = (indTiles || reasonRows) ? `<div class="judge-extras">
+      ${indTiles ? `<div class="jm-block"><div class="jm-label">핵심 지표 <span class="sub-note">· ${esc(fmtDateFull(p.as_of_date))} 종가 기준</span></div><div class="jm-inds">${indTiles}</div></div>` : ''}
+      ${reasonRows ? `<div class="jm-block"><div class="jm-label">오늘의 판단 근거 <span class="sub-note">· ${sig ? (sig.confirmed ? `장전 확정 ${fmtTimeHM(sig.generated_at)}` : '장전 확정 전 · 참고') : '대기'}</span></div><div class="jm-reasons">${reasonRows}</div></div>` : ''}
+    </div>` : '';
+
   const judge = `<section class="card judge-card" aria-labelledby="judge-title">
     <div class="card-head">
       <h2 class="card-title" id="judge-title">자동매매 판단 <span class="title-sub">· 오늘의 신호</span></h2>
@@ -1015,6 +1187,7 @@ function renderDesk(d) {
       </div>
       <p class="judge-summary">${esc((sig.reasons && sig.reasons[2]) || signalShortReason(sig))}</p>` : `
       <p class="judge-summary">아직 오늘의 신호가 없습니다. 장전 예측(${esc(nextPredLabel())})이 확정되면 여기에 표시됩니다.</p>`}
+    ${judgeExtras}
     ${deskStepperHTML(todayObj)}
     <div class="countdown"></div>
   </section>`;
@@ -1023,6 +1196,7 @@ function renderDesk(d) {
   const bots = Array.isArray(d.bots) ? d.bots : [];
   const riskBots = (d.risk_summary && d.risk_summary.bots) || [];
   const rules = d.risk_rules || {};
+  const BADGE_SHORT = { '핵심 추천': '핵심', '공격형': '공격형', '분할형': '분할형', '기준선': '기준선' };
   const bbRows = bots.map((b) => {
     const rc = retCls(b.cum_return_pct);
     let stCls = '';
@@ -1032,12 +1206,11 @@ function renderDesk(d) {
     else if (b.status === 'COOLDOWN') { stCls = 'is-cooldown'; stTxt = `쿨다운 ${b.cooldown_days_left}일`; }
     else if (b.status === 'DEFENSIVE') { stCls = 'is-defensive'; stTxt = '방어'; }
     else if (b.fee_brake) { stCls = 'is-cooldown'; stTxt = '보수'; }
-    const subParts = [];
-    if (b.badge && b.badge !== '기준선') subParts.push(b.badge);
-    subParts.push(`보유 ${fmtNum(b.grams)}g`);
-    subParts.push(`거래 ${b.trade_count}건`);
+    // v2.0.2: "핵심 추천 · 보유 0g · 거래 0건"처럼 길어 잘리지 않도록 "핵심 · 0g · 0건" 형식으로 통일
+    const subParts = [BADGE_SHORT[b.badge] || b.badge || '기준선', `${fmtNum(b.grams)}g`, `${b.trade_count}건`];
+    const subTitle = `${b.badge || ''} · 보유 ${fmtNum(b.grams)}g · 거래 ${b.trade_count}건`;
     return `<div class="bb-row">
-      <div class="bb-name"><b>${esc(b.name)}</b><span class="bb-sub">${esc(subParts.join(' · '))}</span></div>
+      <div class="bb-name"><b>${esc(b.name)}</b><span class="bb-sub" title="${esc(subTitle)}">${esc(subParts.join(' · '))}</span></div>
       <div class="bb-equity num">${fmtNum(b.equity)}원</div>
       <div class="bb-ret num ${rc}">${fmtPct(b.cum_return_pct, 2)}</div>
       <div class="bb-status ${stCls}"><i class="dot" aria-hidden="true"></i>${esc(stTxt)}</div>
@@ -1092,16 +1265,33 @@ function renderDesk(d) {
       <span class="dt-date num">${esc(fmtDate(e.date))}</span>
     </div>`;
   }).join('');
+  const deskSummary = deskHist.length <= 2 ? (() => {
+    const scoreVal = sig ? `${sig.signal_label || formatReasonKo(sig.signal, '관망')} ${fmtSigned(sig.composite_score, 1)}점` : '신호 대기';
+    const em = sig && sig.expected_move_pct !== undefined && sig.expected_move_pct !== null ? Number(sig.expected_move_pct) : null;
+    const fr = sig && sig.friction_pct !== undefined && sig.friction_pct !== null ? Number(sig.friction_pct)
+      : (fee && fee.friction_pct !== undefined ? Number(fee.friction_pct) : null);
+    const pass = !!(sig && Number(sig.passes_friction) === 1);
+    const moveVal = (em !== null && fr !== null && Number.isFinite(em) && Number.isFinite(fr))
+      ? `<b>${em.toFixed(2)}%</b> <span class="sub">vs 왕복 마찰비용 ${fr.toFixed(2)}%</span> · <b>${pass ? '여유' : '미달'}</b>`
+      : '—';
+    return `<div class="desk-summary" aria-label="오늘의 판단 요약">
+      <div class="ds-head">오늘의 판단 요약</div>
+      <div class="ds-row"><span class="ds-k">복합 점수</span><span class="ds-v num">${esc(scoreVal)}</span></div>
+      <div class="ds-row"><span class="ds-k">기대 변동폭</span><span class="ds-v num">${moveVal}</span></div>
+      <div class="ds-row"><span class="ds-k">다음 체결 예정</span><span class="ds-v num" data-next-trade>${esc(nextTradeText())}</span></div>
+    </div>`;
+  })() : '';
   const tradesPanel = `<section class="card trades-card" aria-labelledby="trades-title">
     <div class="card-head">
       <h2 class="card-title" id="trades-title">최근 자동매매</h2>
       <button class="text-link" data-goto-history="forward" type="button">전체 이력 →</button>
     </div>
     ${deskRows ? `<div class="desk-lines">${deskRows}</div>` : `<div class="desk-empty">${esc(HIST_EMPTY)}</div>`}
+    ${deskSummary}
   </section>`;
 
   // ---------------------------------------------------------------- 4b. 금 뉴스
-  const newsItems = ((d.news_preview && d.news_preview.items) || []).slice(0, 4).map((n) => {
+  const newsItems = ((d.news_preview && d.news_preview.items) || []).slice(0, 3).map((n) => {
     const sent = n.sentiment_label || '중립';
     const sClsN = sent === '호재' ? 'pos' : sent === '악재' ? 'neg' : 'neu';
     const ko = newsTitleKo(n);
@@ -1121,26 +1311,10 @@ function renderDesk(d) {
     ${newsItems ? `<div class="desk-lines">${newsItems}</div>` : '<div class="desk-empty">수집된 뉴스가 없습니다.</div>'}
   </section>`;
 
-  // ---------------------------------------------------------------- 5. 하단 아코디언
-  const indRows = (d.indicators || []).map((x) => {
-    const cls = retCls(x.change_pct || 0);
-    const valStr = x.id === 'us10y' ? Number(x.value).toFixed(3) : ((x.id === 'gold' || x.id === 'usdkrw') ? Number(x.value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : Number(x.value).toFixed(2));
-    const chg = x.id === 'us10y'
-      ? `${arrow(x.change_bp || 0)} ${x.change_bp === null || x.change_bp === undefined ? '—' : `${fmtSigned(x.change_bp, 1)}bp`}`
-      : `${arrow(x.change_pct || 0)} ${fmtPct(x.change_pct, 2)}`;
-    return `<div class="ind-row">
-      <span class="k">${esc(x.name)}</span>
-      <span class="v num">${valStr} ${esc(x.unit)} <span class="${cls}">${chg}</span> <span class="d num">${esc(fmtDate(x.date))}</span></span>
-    </div>`;
-  }).join('');
-  const reasonList = sig && sig.reasons && sig.reasons.length
-    ? `<ol class="fold-ol">${sig.reasons.map((r) => `<li>${esc(r || '')}</li>`).join('')}</ol>`
-    : '<div class="fold-note">판단 근거가 아직 없습니다.</div>';
+  // ---------------------------------------------------------------- 5. 하단 아코디언 — 지표·근거는 카드로 올렸으므로 수수료·본전·시세 안내만 남긴다
   const extraFold = `<details class="card fold-card" id="desk-fold">
-    <summary><span>핵심 지표 · 판단 근거 · 수수료 안내</span></summary>
+    <summary><span>수수료 · 본전 · 시세 안내</span></summary>
     <div class="fold-body">
-      <div><div class="fold-sub">핵심 지표 <span class="sub-note">· ${esc(fmtDateFull(p.as_of_date))} 종가</span></div><div class="ind-list">${indRows || '<div class="fold-note">지표 없음</div>'}</div></div>
-      <div><div class="fold-sub">오늘의 판단 근거 <span class="sub-note">· ${sig ? (sig.confirmed ? `장전 확정 ${fmtTimeHM(sig.generated_at)}` : '장전 확정 전 · 참고') : '대기'}</span></div>${reasonList}</div>
       <div><div class="fold-sub">수수료 · 본전 <span class="sub-note">· 실제 체결가 기준</span></div><div class="fold-note">${esc(fee.break_even_text || fee.break_even_fee_text || '')}<br>${esc(fee.tax_note || '')} · ${esc(fee.unit_note || '')}</div></div>
       <div><div class="fold-sub">시세 안내</div><div class="fold-note">${isFallback ? 'KRX 시세를 불러오지 못해 이론 환산가로 대체 표시 중입니다.' : 'KRX 금시장 금 99.99% 1g 실제 체결가 기준입니다.'}${p.usd_oz !== null && p.usd_oz !== undefined && p.usdkrw !== null && p.usdkrw !== undefined ? ` 국제 금 $${Number(p.usd_oz).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/oz × 원/달러 ${Number(p.usdkrw).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ÷ 31.1035로 이론가를 환산합니다.` : ''}</div></div>
     </div>
@@ -1348,7 +1522,7 @@ function forwardBotCardHTML(a, rank) {
     </div>
     <div class="bot-meta num">${botMeta}</div>
     <div class="bot-status-line">${managed ? `${a.paused ? '' : `<span class="${a.fee_brake ? 'gold-txt' : 'muted'}">${a.fee_brake ? '보수 모드' : '수수료 브레이크 미발동'}</span><span class="muted">·</span>`}<span>${esc(statusDetail)}</span>` : '<span class="muted">가만히 보유만 하는 기준선</span>'}</div>
-    ${a.paused ? `<div class="bot-pause"><span>${esc(a.pause_code === 'MANUAL' ? '공식 일시정지' : '서킷브레이커 발동')} · ${esc(fmtDateTime(a.paused_at))}</span><span>${esc(a.pause_reason || '')}</span></div>` : ''}
+    ${a.paused ? `<div class="bot-pause"><span>${esc(a.pause_code ? formatReasonKo(a.pause_code, '자동매매 정지') : '자동매매 정지')} · ${esc(fmtDateTime(a.paused_at))}</span><span>${esc(a.pause_reason || '')}</span></div>` : ''}
     ${myPaused ? `<div class="bot-pause bot-pause-mine"><span>내 일시정지 · ${esc(fmtDateTime(a.my_paused_at))}</span><span>${esc(a.my_custom_note || '내 계정 상태')}</span><button class="btn btn-sm btn-primary" data-risk-resume="${esc(a.strategy_id)}" type="button">재개하기</button></div>` : ''}
   </article>`;
 }
@@ -1406,7 +1580,7 @@ function riskPanelHTML(risk) {
 
   const events = (risk.events || []).slice(0, 8).map((e) => `<div class="event-row">
       <span class="event-time">${esc(fmtDateTime(e.event_at))}</span>
-      <span class="event-code">${esc(e.code || e.event_type || 'EVENT')}</span>
+      <span class="event-code">${esc(formatReasonKo(e.code || e.event_type || '', '리스크 이벤트'))}</span>
       <span class="event-msg">${esc((e.strategy_id === 'ALL' ? '[전체] ' : '') + (e.message || ''))}</span>
     </div>`).join('') || '<div class="tbl-empty">아직 발동 이력이 없습니다.</div>';
 
@@ -1496,7 +1670,7 @@ function renderForward(d) {
   const byId = Object.fromEntries(d.accounts.map((a) => [a.strategy_id, a]));
   const predStats = d.prediction_stats;
   const dates = d.equity_series.map((r) => r.date);
-  const equitySeries = STRATEGY_IDS.map((sid) => ({ key: sid, name: (byId[sid] || {}).name || sid, color: CHART_COLORS[sid], values: d.equity_series.map((r) => r[sid]) }));
+  const equitySeries = STRATEGY_IDS.map((sid) => ({ key: sid, name: (byId[sid] || {}).name || SID_NAME[sid] || formatReasonKo(sid, '전략'), color: CHART_COLORS[sid], values: d.equity_series.map((r) => r[sid]) }));
   const latestEquity = {}; STRATEGY_IDS.forEach((sid) => { const a = byId[sid]; latestEquity[sid] = a ? a.equity : null; });
   const chartHTML = dates.length
     ? `<div class="chart-wrap">${multiLineChart(dates, equitySeries, { height: 280, includeBaseline: 10000000, ariaLabel: '자동매매 4대 봇 자산 곡선' })}</div>
@@ -2049,7 +2223,7 @@ function btViewModel(resultOrData) {
       return row;
     });
     const trades = STRATEGY_IDS.flatMap((sid) => resultOrData.trades[sid].map((t, i) => ({
-      ...t, strategy_id: sid, strategy_name: resultOrData.results[sid].name, id: `${sid}-${i}`, trade_date: t.date, seq: i + 1,
+      ...t, strategy_id: sid, strategy_name: resultOrData.results[sid].name || SID_NAME[sid] || formatReasonKo(sid, '전략'), id: `${sid}-${i}`, trade_date: t.date, seq: i + 1,
     })));
     trades.sort((a, b) => String(a.trade_date || '').localeCompare(String(b.trade_date || '')) || (SID_ORDER[a.strategy_id] ?? 9) - (SID_ORDER[b.strategy_id] ?? 9) || (a.seq || 0) - (b.seq || 0));
     return { results, equity, trades, start_date: resultOrData.start_date, end_date: resultOrData.end_date, trading_days: resultOrData.trading_days, params: resultOrData.params };
@@ -2081,7 +2255,7 @@ function btStrategyCardHTML(r, isDefault) {
       `Alpha <span class="${retCls(r.alpha_pct || 0)}">${fmtSigned(r.alpha_pct, 2)}%p</span>`,
       `최종 보유 ${fmtNum(r.final_grams)}g`,
     ].map((x) => `<span class="bm">${x}</span>`).join('')}</div>
-    ${pause ? `<div class="inline-note">서킷 정지: <b>${esc(pause.at || '')}</b> (${esc(pause.code || '')})${pause.resumed_at ? ` → <b>${esc(pause.resumed_at)}</b> 재개(새 기준선)` : ' — 이후 거래 중단·보유 유지'}</div>` : ''}
+    ${pause ? `<div class="inline-note">서킷 정지: <b>${esc(pause.at || '')}</b> (${esc(formatReasonKo(pause.code || '', '서킷 정지'))})${pause.resumed_at ? ` → <b>${esc(pause.resumed_at)}</b> 재개(새 기준선)` : ' — 이후 거래 중단·보유 유지'}</div>` : ''}
   </article>`;
 }
 
@@ -2089,7 +2263,7 @@ function btResultsInnerHTML(result, data) {
   const vm = btViewModel(result);
   const isDefault = btIsDefault(data);
   const dates = vm.equity.map((r) => r.date);
-  const seriesDefs = STRATEGY_IDS.map((sid) => ({ key: sid, name: vm.results[sid]?.name || sid, color: CHART_COLORS[sid], values: vm.equity.map((r) => r[sid]) }));
+  const seriesDefs = STRATEGY_IDS.map((sid) => ({ key: sid, name: vm.results[sid]?.name || SID_NAME[sid] || formatReasonKo(sid, '전략'), color: CHART_COLORS[sid], values: vm.equity.map((r) => r[sid]) }));
   const btHistAll = buildBacktestHistory(vm);
   const resultsById = {}; STRATEGY_IDS.forEach((sid) => { resultsById[sid] = vm.results[sid]; });
   let deltaNote = '';

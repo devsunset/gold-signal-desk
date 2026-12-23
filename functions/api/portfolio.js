@@ -1,4 +1,4 @@
-// 내 수동매매 모의계좌 API (v2.0.1 사용자별 분리) — 1g 정수 · 10원 호가 · 수수료 0.22% · 슬리피지 · 하루 최대 1회
+// 내 수동매매 모의계좌 API (v2.0.2 사용자별 분리) — 1g 정수 · 10원 호가 · 수수료 0.22% · 슬리피지 · 하루 최대 1회
 //  - GET  : 비로그인 → 공용 프리뷰(price/settings/fees)만 200 { auth_required: true }.
 //           로그인 → 본인 user_manual_accounts + user_manual_trades 만 반환.
 //  - POST : guardUserWrite(동일 오리진 · application/json · 로그인 세션 필수) — 미로그인 401.

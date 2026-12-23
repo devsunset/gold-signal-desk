@@ -216,6 +216,58 @@ for (const sid of STRATEGY_IDS) {
 const mtpBtHits = STRATEGY_IDS.reduce((n, sid) => n + pyMtpBt.trades[sid].filter((t) => t.reason === 'morning_gap_tp').length, 0);
 if (mtpBtHits < 1) { failures += 1; console.error('MORNING TP BACKTEST COVERAGE: no morning_gap_tp trade in fixture'); }
 
+// ---- v2.1.3: 익절 0.5~30% · 손절 0.5~20% 경계값 — Python ↔ JS 클램핑·결과 동일 ----
+const btBoundCases = [
+  { tp: 0.5, sl: 0.5 },
+  { tp: 30, sl: 20 },
+  { tp: 50, sl: 30 },   // 범위 밖 → 30/20 클램핑
+  { tp: 0, sl: 0 },     // 범위 밖 → 0.5/0.5 클램핑
+];
+const pyBoundScript = `
+import json, sys
+sys.path.insert(0, 'scripts')
+import gold_core as gc
+fx = json.loads(open('tests/fixtures/backtest_days.json', encoding='utf-8').read())
+o = fx['opts']
+cases = json.loads(${JSON.stringify(JSON.stringify(btBoundCases))})
+out = []
+for c in cases:
+    bt = gc.run_backtest(fx['days'], o['initial_capital'], o['fee_guard_margin_pct'], c['tp'], c['sl'],
+                         o['slippage_enabled'], o['slippage_pct'], o['slippage_min_krw'], rules=o.get('rules'),
+                         pause_resume_days=o.get('pause_resume_days', 10))
+    out.append({'params': bt['params'],
+                'results': {sid: {k: bt['results'][sid][k] for k in ('final_value', 'return_pct', 'trade_count', 'total_fees_krw')} for sid in bt['results']},
+                'trades': {sid: [{k: t[k] for k in ('date','side','grams','ref_price','fill_price','reason')} for t in bt['trades'][sid]] for sid in bt['trades']}})
+print(json.dumps(out, ensure_ascii=False))
+`;
+const pyBound = JSON.parse(execFileSync('python3', ['-c', pyBoundScript], { cwd: root, maxBuffer: 64 * 1024 * 1024 }).toString());
+btBoundCases.forEach((c, i) => {
+  const jsBt = runBacktest(fx.days, {
+    initial_capital: o.initial_capital, fee_guard_margin_pct: o.fee_guard_margin_pct,
+    take_profit_pct: c.tp, stop_loss_pct: c.sl, slippage_enabled: o.slippage_enabled,
+    slippage_pct: o.slippage_pct, slippage_min_krw: o.slippage_min_krw,
+    pause_resume_days: o.pause_resume_days, rules: o.rules,
+  });
+  if (jsBt.params.take_profit_pct !== pyBound[i].params.take_profit_pct || jsBt.params.stop_loss_pct !== pyBound[i].params.stop_loss_pct) {
+    failures += 1; console.error(`BT BOUNDS PARAM MISMATCH case ${i}: py=${pyBound[i].params.take_profit_pct}/${pyBound[i].params.stop_loss_pct} js=${jsBt.params.take_profit_pct}/${jsBt.params.stop_loss_pct}`);
+  }
+  for (const sid of STRATEGY_IDS) {
+    for (const k of ['final_value', 'return_pct', 'trade_count', 'total_fees_krw']) {
+      if (pyBound[i].results[sid][k] !== jsBt.results[sid][k]) { failures += 1; console.error(`BT BOUNDS RESULT MISMATCH case ${i} ${sid}.${k}: py=${pyBound[i].results[sid][k]} js=${jsBt.results[sid][k]}`); }
+    }
+    const ta = pyBound[i].trades[sid], tb = jsBt.trades[sid];
+    if (ta.length !== tb.length) { failures += 1; console.error(`BT BOUNDS TRADE COUNT MISMATCH case ${i} ${sid}: py=${ta.length} js=${tb.length}`); }
+    for (let j = 0; j < Math.min(ta.length, tb.length); j += 1) {
+      for (const k of ['date', 'side', 'grams', 'ref_price', 'fill_price', 'reason']) {
+        if ((ta[j][k] ?? null) !== (tb[j][k] ?? null)) { failures += 1; console.error(`BT BOUNDS TRADE MISMATCH case ${i} ${sid}[${j}].${k}: py=${ta[j][k]} js=${tb[j][k]}`); }
+      }
+    }
+  }
+});
+if (pyBound[2].params.take_profit_pct !== 30 || pyBound[2].params.stop_loss_pct !== 20 || pyBound[3].params.take_profit_pct !== 0.5 || pyBound[3].params.stop_loss_pct !== 0.5) {
+  failures += 1; console.error(`BT BOUNDS CLAMP EXPECT failed: ${JSON.stringify(pyBound.map((x) => [x.params.take_profit_pct, x.params.stop_loss_pct]))}`);
+}
+
 if (failures) {
   console.error(`FAILED: ${failures} mismatches`);
   process.exit(1);

@@ -18,7 +18,7 @@ import * as forward from '../functions/api/forward.js';
 import * as backtest from '../functions/api/backtest.js';
 import { KRX_HOLIDAYS } from '../functions/_lib/krx-calendar.js';
 import { feeWindowTradingDates, isKrxTradingDate } from '../functions/_lib/forward.js';
-import { feeWindowSum, roundTripBreakEven, breakEvenText } from '../public/engine.js';
+import { feeWindowSum, roundTripBreakEven, breakEvenText, runBacktest, clampTakeProfitPct, clampStopLossPct, TAKE_PROFIT_MIN_PCT, TAKE_PROFIT_MAX_PCT, STOP_LOSS_MIN_PCT, STOP_LOSS_MAX_PCT } from '../public/engine.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
@@ -1007,11 +1007,78 @@ section('v2.1.2 시드 기준 환산 — 데스크·자동매매(50M · 20M · �
 }
 
 // ---------------------------------------------------------------------------
+section('v2.1.3 백테스트 — 로그인 시드 연동 · 익절(0.5~30%)/손절(0.5~20%) 범위');
+{
+  const { env } = makeEnv();
+  const getBt = async (cookie) => jsonOf(await backtest.onRequestGet({ env, request: req('/api/backtest', { method: 'GET', cookie }) }));
+  const regSeed = async (username, seed) => {
+    const res = await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username, password: 'pass1234', display_name: username, initial_seed: seed } }) });
+    const j = await res.json().catch(() => null);
+    const sc = res.headers.get('Set-Cookie') || '';
+    return { status: res.status, j, cookie: sc.split(';')[0], user: j && j.user };
+  };
+
+  // 1) 미로그인 — 기본 10,000,000원 · 확장된 범위 메타데이터
+  const g = await getBt(null);
+  ok('미로그인 backtest defaults.initial_capital 10,000,000 · display_seed 10,000,000 · seed_scale 1 · user null', g.status === 200 && g.j.defaults.initial_capital === 10000000 && g.j.display_seed === 10000000 && g.j.seed_scale === 1 && g.j.user === null && g.j.user_seed === null, JSON.stringify({ c: g.j.defaults.initial_capital, d: g.j.display_seed, s: g.j.seed_scale }));
+  ok('backtest 범위 defaults: 시드 100만~1억 · 익절 0.5~30 · 손절 0.5~20', g.j.defaults.initial_capital_min === 1000000 && g.j.defaults.initial_capital_max === 100000000 && g.j.defaults.take_profit_min_pct === 0.5 && g.j.defaults.take_profit_max_pct === 30 && g.j.defaults.stop_loss_min_pct === 0.5 && g.j.defaults.stop_loss_max_pct === 20, JSON.stringify(g.j.defaults));
+  ok('backtest 기본 익절 5.0% · 손절 3.0%', g.j.defaults.take_profit_pct === 5 && g.j.defaults.stop_loss_pct === 3, JSON.stringify({ tp: g.j.defaults.take_profit_pct, sl: g.j.defaults.stop_loss_pct }));
+
+  // 2) 5,000만 원 가입 — 백테스트 기본 초기 시드가 내 시드로 자동 적용
+  const u50 = await regSeed('qa_bt_50m', 50000000);
+  ok('qa_bt_50m 가입 50,000,000', u50.status === 200 && !!u50.cookie, JSON.stringify(u50.j && u50.j.message));
+  const b50 = await getBt(u50.cookie);
+  ok('로그인 50M backtest defaults.initial_capital 50,000,000 · display_seed 50,000,000 · seed_scale 5 · base_seed 10,000,000 · user_seed 50,000,000', b50.status === 200 && b50.j.defaults.initial_capital === 50000000 && b50.j.display_seed === 50000000 && b50.j.seed_scale === 5 && b50.j.base_seed === 10000000 && b50.j.user_seed === 50000000 && b50.j.user && b50.j.user.username === 'qa_bt_50m', JSON.stringify({ c: b50.j.defaults.initial_capital, d: b50.j.display_seed, s: b50.j.seed_scale, u: b50.j.user }));
+  ok('50M backtest 시드 최대 1억 유지 (100,000,000)', b50.j.defaults.initial_capital_max === 100000000, String(b50.j.defaults.initial_capital_max));
+  const guestAfter = await getBt(null);
+  ok('로그인 사용자 시드가 미로그인 응답에 영향 없음 (10,000,000)', guestAfter.j.defaults.initial_capital === 10000000 && guestAfter.j.display_seed === 10000000, String(guestAfter.j.defaults.initial_capital));
+
+  // 3) 수동매매 set_seed 50M → 30M → 백테스트 기본 초기 시드도 즉시 30M
+  const set30 = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'set_seed', seed_krw: 30000000 }, cookie: u50.cookie }) }));
+  ok('set_seed 30,000,000 → 200', set30.status === 200 && set30.j.account && set30.j.account.seed_krw === 30000000, JSON.stringify(set30.j && set30.j.account));
+  const b30 = await getBt(u50.cookie);
+  ok('시드 변경 후 backtest defaults.initial_capital 30,000,000 · display_seed 30,000,000 · seed_scale 3', b30.j.defaults.initial_capital === 30000000 && b30.j.display_seed === 30000000 && b30.j.seed_scale === 3 && b30.j.user_seed === 30000000, JSON.stringify({ c: b30.j.defaults.initial_capital, d: b30.j.display_seed, s: b30.j.seed_scale }));
+
+  // 4) 2억 원 가입 — 시드가 1억을 넘으면 슬라이더 최대값 자동 확장
+  const u200 = await regSeed('qa_bt_200m', 200000000);
+  const b200 = await getBt(u200.cookie);
+  ok('2억 원 backtest defaults.initial_capital 200,000,000 · seed_scale 20 · initial_capital_max 200,000,000 자동 확장', b200.status === 200 && b200.j.defaults.initial_capital === 200000000 && b200.j.seed_scale === 20 && b200.j.defaults.initial_capital_max === 200000000, JSON.stringify({ c: b200.j.defaults.initial_capital, max: b200.j.defaults.initial_capital_max, s: b200.j.seed_scale }));
+
+  // 5) 100만 원 가입 — 최소 시드도 반영
+  const u1 = await regSeed('qa_bt_1m', 1000000);
+  const b1 = await getBt(u1.cookie);
+  ok('100만 원 backtest defaults.initial_capital 1,000,000 · seed_scale 0.1 · initial_capital_max 100,000,000', b1.j.defaults.initial_capital === 1000000 && b1.j.seed_scale === 0.1 && b1.j.defaults.initial_capital_max === 100000000, JSON.stringify({ c: b1.j.defaults.initial_capital, s: b1.j.seed_scale, max: b1.j.defaults.initial_capital_max }));
+
+  // 6) 로그아웃 후 같은 쿠키로 조회하면 다시 10,000,000원 기본값
+  await logout.onRequestPost({ env, request: req('/api/auth/logout', { body: {}, cookie: u50.cookie }) });
+  const bOut = await getBt(u50.cookie);
+  ok('로그아웃 후 backtest defaults.initial_capital 10,000,000 복귀 · user null', bOut.status === 200 && bOut.j.defaults.initial_capital === 10000000 && bOut.j.display_seed === 10000000 && bOut.j.seed_scale === 1 && bOut.j.user === null, JSON.stringify({ c: bOut.j.defaults.initial_capital, d: bOut.j.display_seed, u: bOut.j.user }));
+
+  // 7) 엔진 익절/손절 경계값(0.5 · 30 · 20) — 경계 포함 클램핑
+  ok('engine 범위 상수 익절 0.5~30 · 손절 0.5~20', TAKE_PROFIT_MIN_PCT === 0.5 && TAKE_PROFIT_MAX_PCT === 30 && STOP_LOSS_MIN_PCT === 0.5 && STOP_LOSS_MAX_PCT === 20, JSON.stringify([TAKE_PROFIT_MIN_PCT, TAKE_PROFIT_MAX_PCT, STOP_LOSS_MIN_PCT, STOP_LOSS_MAX_PCT]));
+  ok('clamp: 경계값 0.5·30·20 유지 · 범위 밖 클램핑 · 비숫자 기본값', clampTakeProfitPct(0.5) === 0.5 && clampTakeProfitPct(30) === 30 && clampTakeProfitPct(31) === 30 && clampTakeProfitPct(0) === 0.5 && clampTakeProfitPct('x') === 5 && clampStopLossPct(0.5) === 0.5 && clampStopLossPct(20) === 20 && clampStopLossPct(20.5) === 20 && clampStopLossPct(0) === 0.5 && clampStopLossPct('x') === 3, JSON.stringify({ tp: [0.5, 30, 31, 0].map(clampTakeProfitPct), sl: [0.5, 20, 20.5, 0].map(clampStopLossPct) }));
+  const days = [
+    { date: '2026-01-01', price: 150000, quant_score: 30, vol20_pct: 1.0 },
+    { date: '2026-01-02', price: 150000, quant_score: 30, vol20_pct: 1.0 },
+    { date: '2026-01-03', price: 145000, quant_score: 30, vol20_pct: 1.0 },
+    { date: '2026-01-04', price: 145000, quant_score: 30, vol20_pct: 1.0 },
+    { date: '2026-01-05', price: 145000, quant_score: 30, vol20_pct: 1.0 },
+  ];
+  const btMax = runBacktest(days, { take_profit_pct: 30, stop_loss_pct: 20, slippage_enabled: false, pause_resume_days: 0 });
+  const btOver = runBacktest(days, { take_profit_pct: 500, stop_loss_pct: 500, slippage_enabled: false, pause_resume_days: 0 });
+  const btMin = runBacktest(days, { take_profit_pct: 0.1, stop_loss_pct: 0.1, slippage_enabled: false, pause_resume_days: 0 });
+  ok('engine runBacktest 경계값 30/20 그대로 · 범위 밖은 30/20 클램핑 · 최소 0.5/0.5 클램핑', btMax.params.take_profit_pct === 30 && btMax.params.stop_loss_pct === 20 && btOver.params.take_profit_pct === 30 && btOver.params.stop_loss_pct === 20 && btMin.params.take_profit_pct === 0.5 && btMin.params.stop_loss_pct === 0.5, JSON.stringify({ max: btMax.params, over: btOver.params, min: btMin.params }));
+  const bt10 = runBacktest(days, { initial_capital: 10000000, take_profit_pct: 5, stop_loss_pct: 3, slippage_enabled: false, pause_resume_days: 0 });
+  const bt50 = runBacktest(days, { initial_capital: 50000000, take_profit_pct: 5, stop_loss_pct: 3, slippage_enabled: false, pause_resume_days: 0 });
+  ok('engine 초기 시드 50,000,000 → 전략별 initial_capital 50,000,000 · 손익=최종-초기 · buy_hold 최종 ≈ 5×10M', bt50.results.buy_hold.initial_capital === 50000000 && Object.values(bt50.results).every((r) => r.initial_capital === 50000000 && r.net_profit_krw === r.final_value - 50000000) && bt50.results.buy_hold.final_value > bt10.results.buy_hold.final_value * 4.8, JSON.stringify({ f10: bt10.results.buy_hold.final_value, f50: bt50.results.buy_hold.final_value }));
+}
+
+// ---------------------------------------------------------------------------
 section('버전 · health');
 {
   const health = await import('../functions/api/health.js');
   const h = await jsonOf(await health.onRequestGet({ env: {} }));
-  ok('/api/health version 2.1.2', h.status === 200 && h.j.version === '2.1.2', JSON.stringify(h.j));
+  ok('/api/health version 2.1.3', h.status === 200 && h.j.version === '2.1.3', JSON.stringify(h.j));
 }
 
 console.log(`\n${passed} assertions passed${process.exitCode ? ' (with failures)' : ''}`);

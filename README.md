@@ -1,7 +1,7 @@
 # GOLD SIGNAL DESK
 
 케이뱅크(NH투자증권 제휴) **KRX 금시장 1g 현물 투자**를 위한 가상 모의투자 · **실전 포워드 테스트** · 거시/뉴스 리서치 데스크.
-Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v2.1.2** (로그인 사용자 초기 시드 기준 데스크·자동매매 환산 표시 · v2.1.1 회원가입 비밀번호 확인 · v2.1.0 아침 급등 목표가 익절 포함)
+Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v2.1.3** (백테스트 초기 시드 로그인 시드 연동 + 익절·손절 범위 확장 · v2.1.2 로그인 사용자 초기 시드 기준 데스크·자동매매 환산 표시 · v2.1.1 회원가입 비밀번호 확인 · v2.1.0 아침 급등 목표가 익절 포함)
 
 > ⚠️ 실제 케이뱅크·NH투자증권 계좌 자동 주문 기능은 없습니다. 가상 모의투자·전략 검증용이며 투자 조언이 아닙니다.
 
@@ -174,7 +174,7 @@ pip install -r requirements.txt
 
 # 1) 도메인 단위 테스트 (수수료 0.22% · 10원 호가 · 1g 정수 · 슬리피지 · KRX 환산 공식 · 백테스트 · 리스크 4종
 #    · KRX 휴장일 · look-ahead 제거 · 자동 재개 · 수수료 창 · 뉴스 감성 v2.1 · 모순 문구 · 동시 주문 원자성 · 엣지 케이스
-#    · 쿨다운 off-by-one 재손절 refresh · pause→resume 상호작용 · 손익분기 통일 · 보안 감사 · 스트레스 · 아침 급등 목표가 익절) — 142개
+#    · 쿨다운 off-by-one 재손절 refresh · pause→resume 상호작용 · 손익분기 통일 · 보안 감사 · 스트레스 · 아침 급등 목표가 익절 · 백테스트 익절/손절 범위 클램핑) — 143개
 python3 -m unittest discover -s tests -v
 
 # 1-a) 파이프라인 4단계 E2E 시뮬레이션 (인메모리 SQLite · 12거래일 + 12/25 휴장일 + 과열 보류/진정 허용
@@ -182,7 +182,7 @@ python3 -m unittest discover -s tests -v
 python3 -m unittest tests.test_pipeline_e2e -v
 
 # 1-b) Pages Functions 통합 테스트 (node 22+: node:sqlite 로 D1 모의, 인증/Origin/CSRF·resume 가드·동시 주문 409·
-#      title_ko 패스스루 · 수수료 창 휴장일 경계 · 재개 직후 초기화 · 손익분기 통일 · 가입 초기 시드 · 아침 급등 목표가 설정 격리(유저 A 2.5% ↔ B 5.0%) · 회원가입 비밀번호 확인(password_confirm) — 228 assertions)
+#      title_ko 패스스루 · 수수료 창 휴장일 경계 · 재개 직후 초기화 · 손익분기 통일 · 가입 초기 시드 · 아침 급등 목표가 설정 격리(유저 A 2.5% ↔ B 5.0%) · 회원가입 비밀번호 확인(password_confirm) · 백테스트 시드 연동·익절/손절 범위 — 276 assertions)
 node tests/test_functions.mjs
 
 # 1-c) R4 스트레스 테스트 (극단 시나리오 4종 × 4전략 + 리스크 기제 발동/해제)
@@ -266,6 +266,7 @@ wrangler pages deploy public --project-name gold-signal-desk --branch main
   3. **전략 봇 & 안전장치 보드** — 4대 봇 요약 행(현재 자산·수익률·상태, 부제 `핵심 · 0g · 0건` 형식) · 3중 안전장치 상태(서킷브레이커·방어 모드·손절 쿨다운·수수료 브레이크) 여유/발동 한눈 표
   4. **최근 자동매매 · 금 뉴스 2단**(모바일 1단) — 최근 체결/관망 로그(이력 2건 이하면 오늘의 판단 요약: 복합 점수 · 기대 변동폭 vs 왕복 마찰비용 · 다음 체결 예정 시각 병기) · 최신 뉴스 3건(한글 제목/원제 + 감성 아이콘 필 배지)
   5. 하단 아코디언 — 수수료/본전 안내 · 시세 안내(지표·판단 근거는 카드로 이동해 중복 제거)
+- **백테스트 시드·익절·손절 범위 개선(v2.1.3)**: 백테스트 탭 `초기 시드`(`#bt-cap`)가 로그인 사용자의 `user_manual_accounts.initial_seed`를 기본값으로 자동 적용합니다(미로그인 10,000,000원). 슬라이더 범위는 1,000,000 ~ `max(100,000,000, 내 시드)`원(step 1,000,000)으로 확장되어 시드가 1억을 넘으면 자동으로 늘어나고, `기본값으로` 버튼도 로그인 시 내 시드로 되돌립니다. `GET /api/backtest`가 `display_seed`·`seed_scale`·`base_seed`·`user_seed`와 `defaults.initial_capital`(내 시드) 및 `initial_capital_min/max`·`take_profit_min/max_pct`·`stop_loss_min/max_pct`를 내려주며, 로그인·회원가입·로그아웃·수동매매 초기 시드 변경 직후 새로고침 없이 `btParams.initial_capital`이 새 시드로 맞춰져 결과 자산·수익금·차트·체결 이력이 즉시 재계산됩니다(나머지 슬라이더 조정값은 유지). 익절(`#bt-tp`)은 `+0.5~+30.0%`, 손절(`#bt-sl`)은 `-0.5~-20.0%`(둘 다 step 0.5)로 확장하고 `public/engine.js`·`scripts/gold_core.py`의 `runBacktest`/`run_backtest`도 같은 범위로 클램핑해 UI·API·엔진이 일치합니다.
 - **시드 기준 환산 표시(v2.1.2)**: 로그인한 사용자의 `user_manual_accounts.initial_seed`(회원가입·수동매매 `초기 시드` 설정값)를 기준으로 `데스크`와 `자동매매` 탭의 4대 전략 봇 시드·자산·금액 지표를 환산해 표시합니다(`scale = initial_seed / 10,000,000`). 공용 벤치마크 DB(`forward_accounts`·`forward_daily_snapshots`·`forward_trades`)는 10,000,000원 읽기 전용 기준으로 그대로 두고, 응답을 만들 때만 금액(원)·보유 g·금액 지표(`initial_capital`·`cash_krw`·`equity`·`market_value`·`net_profit_krw`·`realized_pnl_krw`·`total_fees_krw`·`peak_equity`·`risk_baseline_equity`·`fees_last_window`·`fee_threshold`·`equity_curve`·체결 이력 금액)를 환산합니다. 수익률 %·MDD %·Alpha %p·승률·거래 건수·단가(원/g)·리스크 임계치·시각은 환산하지 않습니다. 미로그인 시에는 10,000,000원을 그대로 보여 주며, `GET /api/dashboard`·`GET /api/forward`·`GET /api/risk` 가 `seed_scale`·`display_seed`·`base_seed`·`user_seed` 를 함께 내려줍니다. 프론트는 로그인·회원가입·로그아웃 직후와 수동매매 초기 시드 변경 직후 데스크·자동매매 캐시를 비워 새로고침 없이 새 시드 기준으로 다시 그립니다.
 - **회원가입 비밀번호 확인(v2.1.1)**: 회원가입 모달의 `비밀번호` 입력 칸 바로 아래에 `비밀번호 확인`(`type=password`, `autocomplete=new-password`, placeholder `비밀번호 다시 입력`) 칸을 같은 `.field` 스타일로 추가했습니다. 회원가입 모드에서만 보이며, 확인 칸이 비어 있으면 `비밀번호 확인을 입력해 주세요.`, 비밀번호와 다르면 `비밀번호가 일치하지 않습니다.` 를 기존 오류 영역에 표시하고 제출을 막습니다. 탭을 바꾸거나 모달을 닫으면 확인 칸 값과 오류 문구가 초기화됩니다. 제출 본문에는 항상 `password_confirm` 이 포함되고, `POST /api/auth/register` 는 `password_confirm` 이 있으면 문자열이면서 `password` 와 같은지 다시 검증해 다르거나 문자열이 아니면 `400 PASSWORD_MISMATCH`(`비밀번호가 일치하지 않습니다.`)를 반환합니다(`password_confirm` 을 생략한 기존 클라이언트는 통과). PBKDF2-SHA256 100,000회·16바이트 랜덤 솔트·상수시간 비교 로직은 그대로입니다.
 - **아침 급등 목표가 익절(v2.1.0): 전날 매수해 둔 1g이 다음날 아침 급등해 목표가에 닿으면 익절하는 오버나이트 갭 전략입니다. 자동매매 탭에 `아침 급등 목표가 익절 · 내 목표가 설정` 컴팩트 카드를 두었습니다 — 로그인 시 토글(ON/OFF) + 숫자 입력(+0.5~20%, 기본 +3.0%) + 빠른 선택(`+1.5% / +2% / +3% / +5%`) + `저장`(44px 균형), 예상 순수익 미리보기(`+3.0% → 실질 순수익 약 +2.45%`, 왕복 마찰 0.55% 차감 = 10원 호가 반올림 반영 손익분기 상승률 기준). 비로그인 시에는 기본 `+3.0%` 와 `로그인 후 변경` 버튼만 표시합니다. 저장은 `POST /api/risk { action:'set_morning_tp', bot_id:'all'|strategy_id, morning_tp_enabled, morning_tp_pct }` — 로그인 필수(미로그인 401), 범위 밖 400, **본인 `user_bot_states` 행만** 변경해 다른 사용자와 섞이지 않습니다(일시정지 상태는 유지). 09:40 개장 체크는 기존 ±1.5% 과열 가드와 함께 보유 중인 관리 봇(기준선 `buy_hold` 제외)의 평단 대비 상승률을 평가해 목표가 도달 시 `forward_morning_tp_signals` 에 `triggered` 신호를 남기고, 15:10 최종 판단에서 `morning_gap_tp`(사유 라벨 `아침 급등 익절`)로 전량 매도합니다(아침에 신호가 났으면 15:10 시세가 목표 밑으로 되돌려도 익절). 공용 벤치마크 봇에는 로그인 사용자 설정 중 가장 최근 저장값이 적용되고, 설정이 없으면 기본 +3.0% 입니다. 타임라인 09:40 보조 문구는 `±1.5% 급변 가드 · 목표가 익절`, 신호가 있은 날은 `기준가 대비 +x.xx% · 아침 급등 익절 N건` 으로 표시됩니다.

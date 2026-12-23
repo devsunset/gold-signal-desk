@@ -2,7 +2,7 @@
 // 1g 정수 · 10원 호가 · 수수료 0.22%/0.22% · 슬리피지 0.05%(최소 10원) · 하루 최대 1회
 import { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay } from './krx-calendar.js';
 
-export const VERSION = '2.1.2';
+export const VERSION = '2.1.3';
 export { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay };
 
 export const TICK = 10;
@@ -23,6 +23,13 @@ export const MORNING_TP_QUICK_PCTS = [1.5, 2, 3, 5];
 export const DEFAULT_INITIAL_CAPITAL = 10000000;
 export const MIN_SEED = 1000000;
 export const MAX_SEED = 1000000000;
+// v2.1.3 — 백테스트 파라미터 범위(UI 슬라이더·엔진 클램핑·API 기본값 공통)
+export const BT_INITIAL_CAPITAL_MIN = 1000000;
+export const BT_INITIAL_CAPITAL_DEFAULT_MAX = 100000000;
+export const BT_TAKE_PROFIT_MIN_PCT = 0.5;
+export const BT_TAKE_PROFIT_MAX_PCT = 30.0;
+export const BT_STOP_LOSS_MIN_PCT = 0.5;
+export const BT_STOP_LOSS_MAX_PCT = 20.0;
 
 // ---------------------------------------------------------------------------
 // v2.1.2 — 로그인 사용자 초기 시드 기준 환산 표시

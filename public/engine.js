@@ -13,6 +13,18 @@ export const DEFAULT_INITIAL_CAPITAL = 10000000;
 export const DEFAULT_FEE_GUARD_MARGIN_PCT = 1.0;
 export const DEFAULT_TAKE_PROFIT_PCT = 5.0;
 export const DEFAULT_STOP_LOSS_PCT = 3.0;
+// v2.1.3 — 백테스트 파라미터 범위(UI 슬라이더·Functions domain.js·Python gold_core.py 공통)
+export const TAKE_PROFIT_MIN_PCT = 0.5;
+export const TAKE_PROFIT_MAX_PCT = 30.0;
+export const STOP_LOSS_MIN_PCT = 0.5;
+export const STOP_LOSS_MAX_PCT = 20.0;
+export function clampNumOr(v, lo, hi, dflt) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return dflt;
+  return Math.min(hi, Math.max(lo, n));
+}
+export function clampTakeProfitPct(v) { return clampNumOr(v, TAKE_PROFIT_MIN_PCT, TAKE_PROFIT_MAX_PCT, DEFAULT_TAKE_PROFIT_PCT); }
+export function clampStopLossPct(v) { return clampNumOr(v, STOP_LOSS_MIN_PCT, STOP_LOSS_MAX_PCT, DEFAULT_STOP_LOSS_PCT); }
 // v2.1.0 — 아침 급등 목표가 익절 (보유 중 관리 봇이 평단 대비 +N%에 닿으면 전량 익절)
 export const DEFAULT_MORNING_TP_ENABLED = true;
 export const DEFAULT_MORNING_TP_PCT = 3.0;
@@ -445,8 +457,8 @@ export function runBacktest(days, opts = {}) {
   const initialCapital = Math.trunc(opts.initial_capital === undefined ? DEFAULT_INITIAL_CAPITAL : opts.initial_capital);
   const params = {
     fee_guard_margin_pct: opts.fee_guard_margin_pct === undefined ? DEFAULT_FEE_GUARD_MARGIN_PCT : Number(opts.fee_guard_margin_pct),
-    take_profit_pct: opts.take_profit_pct === undefined ? DEFAULT_TAKE_PROFIT_PCT : Number(opts.take_profit_pct),
-    stop_loss_pct: opts.stop_loss_pct === undefined ? DEFAULT_STOP_LOSS_PCT : Number(opts.stop_loss_pct),
+    take_profit_pct: clampTakeProfitPct(opts.take_profit_pct === undefined ? DEFAULT_TAKE_PROFIT_PCT : opts.take_profit_pct),
+    stop_loss_pct: clampStopLossPct(opts.stop_loss_pct === undefined ? DEFAULT_STOP_LOSS_PCT : opts.stop_loss_pct),
   };
   const slippageEnabled = opts.slippage_enabled === undefined ? DEFAULT_SLIPPAGE_ENABLED : Boolean(opts.slippage_enabled);
   const slippagePct = opts.slippage_pct === undefined ? DEFAULT_SLIPPAGE_PCT : Number(opts.slippage_pct);

@@ -800,6 +800,22 @@ class TestTradingEdgeCases(unittest.TestCase):
         self.assertIsNone(acct["last_buy_price"])
         self.assertEqual(acct["tranche_count"], 0)
 
+    def test_backtest_tp_sl_bounds_clamp_v213(self):
+        # v2.1.3 — 익절 0.5~30% · 손절 0.5~20% 경계 유지, 범위 밖은 클램핑
+        self.assertEqual((gc.TAKE_PROFIT_MIN_PCT, gc.TAKE_PROFIT_MAX_PCT), (0.5, 30.0))
+        self.assertEqual((gc.STOP_LOSS_MIN_PCT, gc.STOP_LOSS_MAX_PCT), (0.5, 20.0))
+        days = [{"date": f"2026-01-0{i + 1}", "price": p, "quant_score": 30, "vol20_pct": 1.0}
+                for i, p in enumerate([150000, 150000, 145000, 145000, 145000])]
+        kw = dict(slippage_enabled=False, pause_resume_days=0)
+        bt = gc.run_backtest(days, take_profit_pct=30.0, stop_loss_pct=20.0, **kw)
+        self.assertEqual((bt["params"]["take_profit_pct"], bt["params"]["stop_loss_pct"]), (30.0, 20.0))
+        bt = gc.run_backtest(days, take_profit_pct=99.0, stop_loss_pct=99.0, **kw)
+        self.assertEqual((bt["params"]["take_profit_pct"], bt["params"]["stop_loss_pct"]), (30.0, 20.0))
+        bt = gc.run_backtest(days, take_profit_pct=0.1, stop_loss_pct=0.1, **kw)
+        self.assertEqual((bt["params"]["take_profit_pct"], bt["params"]["stop_loss_pct"]), (0.5, 0.5))
+        bt = gc.run_backtest(days, take_profit_pct=float("nan"), stop_loss_pct="bad", **kw)
+        self.assertEqual((bt["params"]["take_profit_pct"], bt["params"]["stop_loss_pct"]), (5.0, 3.0))
+
     def test_ai_signal_trades_only_outside_hold_band(self):
         rules = gc.merge_risk_rules()
         risk = {"paused": False, "blocked_buy": False, "defensive": False, "fee_brake": False, "liquidate": False}

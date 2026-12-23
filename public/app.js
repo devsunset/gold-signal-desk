@@ -125,7 +125,7 @@ const state = {
   fwdFilter: { strategy: 'all', kind: 'all' },
   btFilter: { strategy: 'all', kind: 'all' },
   pendingScroll: null,
-  btParams: null, btResult: null, btBaseResult: null, btDefaults: null, btDaysRef: null,
+  btParams: null, btResult: null, btBaseResult: null, btDefaults: null, btDaysRef: null, btSeedRef: null,
   pf: { side: 'buy', grams: 1 },
   newsLimit: 30,
   auth: { user: null, loaded: false },
@@ -419,9 +419,19 @@ function setAuth(user) {
   if (prevId !== nextId) invalidateSeedViews();
   renderAuthArea();
 }
-/** 로그인 사용자 시드가 바뀔 때(로그인·로그아웃·초기 시드 변경) 데스크·자동매매 캐시를 무효화한다. */
+/** 로그인 사용자 시드가 바뀔 때(로그인·로그아웃·초기 시드 변경) 데스크·자동매매·백테스트 캐시를 무효화한다. */
 function invalidateSeedViews() {
-  state.desk = null; state.dash = null; state.forward = null;
+  state.desk = null; state.dash = null; state.forward = null; state.backtest = null;
+  // v2.1.3 — 백테스트는 다음 조회 때 새 시드 기준으로 기본값·결과를 다시 계산한다.
+  state.btBaseResult = null; state.btResult = null;
+}
+/** v2.1.3 — 수동매매 초기 시드 변경 직후 백테스트 초기 시드도 새 시드로 맞춘다(다음 렌더에서 재계산). */
+function syncBacktestSeed(seed) {
+  const n = Number(seed);
+  if (!Number.isFinite(n) || n <= 0) return;
+  if (state.btParams) state.btParams = { ...state.btParams, initial_capital: n };
+  state.btSeedRef = null;
+  state.btBaseResult = null; state.btResult = null;
 }
 async function loadAuth() {
   try {
@@ -2454,8 +2464,9 @@ function wirePortfolio(data) {
     try {
       const res = await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'set_seed', seed_krw: seed }) });
       state.portfolio = res; state.pf.grams = 1;
-      // v2.1.2 — 초기 시드가 바뀌면 데스크·자동매매도 새 시드 기준으로 다시 조회되게 캐시를 비운다.
+      // v2.1.2/2.1.3 — 초기 시드가 바뀌면 데스크·자동매매·백테스트도 새 시드 기준으로 다시 계산되게 캐시를 비운다.
       invalidateSeedViews();
+      syncBacktestSeed(res.account && res.account.seed_krw !== undefined ? res.account.seed_krw : seed);
       toast(res.message, 'ok'); renderTab('portfolio', res);
     } catch (e) { await onWriteError(e); }
   };
@@ -2466,8 +2477,10 @@ function wirePortfolio(data) {
 // ---------------------------------------------------------------------------
 function btDefaultParams(data) {
   const d = data.defaults || {};
+  const dfltCap = Number(d.initial_capital);
   return {
-    initial_capital: d.initial_capital || 10000000,
+    // v2.1.3 — 로그인 사용자 초기 시드(display_seed)가 기본 초기 시드, 미로그인 10,000,000원
+    initial_capital: Number.isFinite(dfltCap) && dfltCap > 0 ? dfltCap : displaySeedOf(data),
     fee_guard_margin_pct: d.fee_guard_margin_pct ?? 1.0,
     take_profit_pct: d.take_profit_pct ?? 5.0,
     stop_loss_pct: d.stop_loss_pct ?? 3.0,
@@ -2574,9 +2587,16 @@ function btResultsInnerHTML(result, data) {
 }
 
 function renderBacktest(data) {
+  const seed = displaySeedOf(data);
   const def = btDefaultParams(data);
   if (!state.btParams) state.btParams = { ...def };
-  if (state.btDaysRef !== data.prices.length || !state.btBaseResult) {
+  const seedChanged = state.btSeedRef !== seed;
+  if (seedChanged) {
+    // v2.1.3 — 로그인·회원가입·로그아웃·초기 시드 변경 직후: 초기 시드만 새 기준 시드로 맞추고 나머지 조정값은 유지한다.
+    state.btParams = { ...state.btParams, initial_capital: def.initial_capital };
+    state.btSeedRef = seed;
+  }
+  if (seedChanged || state.btDaysRef !== data.prices.length || !state.btBaseResult) {
     state.btDaysRef = data.prices.length;
     state.btDefaults = def;
     state.btBaseResult = btRun(data, def);
@@ -2584,6 +2604,12 @@ function renderBacktest(data) {
   }
   if (!state.btResult) state.btResult = btRun(data, state.btParams);
   const ob = state.btParams;
+  const capMin = Number(data.defaults?.initial_capital_min) > 0 ? Number(data.defaults.initial_capital_min) : 1000000;
+  const capMax = Math.max(Number(data.defaults?.initial_capital_max) || 100000000, 100000000, seed);
+  const tpMin = Number(data.defaults?.take_profit_min_pct) > 0 ? Number(data.defaults.take_profit_min_pct) : 0.5;
+  const tpMax = Number(data.defaults?.take_profit_max_pct) > 0 ? Number(data.defaults.take_profit_max_pct) : 30;
+  const slMin = Number(data.defaults?.stop_loss_min_pct) > 0 ? Number(data.defaults.stop_loss_min_pct) : 0.5;
+  const slMax = Number(data.defaults?.stop_loss_max_pct) > 0 ? Number(data.defaults.stop_loss_max_pct) : 20;
   const resumeOpts = [[0, '재개 안 함 (기간 끝까지 정지)'], [5, '5거래일 냉각 후 재개'], [10, '10거래일 냉각 후 재개 (기본)'], [20, '20거래일 냉각 후 재개']];
   return `<section class="page">
     <header class="page-head">
@@ -2603,7 +2629,7 @@ function renderBacktest(data) {
       <div class="form-grid">
         <div class="field slider-row">
           <div class="top"><span class="name">초기 시드</span><span class="value" id="bt-v-cap">${fmtNum(ob.initial_capital)}원</span></div>
-          <input type="range" id="bt-cap" min="5000000" max="50000000" step="1000000" value="${ob.initial_capital}" aria-label="초기 시드">
+          <input type="range" id="bt-cap" min="${capMin}" max="${capMax}" step="1000000" value="${ob.initial_capital}" aria-label="초기 시드">
         </div>
         <div class="field slider-row">
           <div class="top"><span class="name">수수료 방어 안전마진</span><span class="value" id="bt-v-margin">${Number(ob.fee_guard_margin_pct).toFixed(1)}%</span></div>
@@ -2611,11 +2637,11 @@ function renderBacktest(data) {
         </div>
         <div class="field slider-row">
           <div class="top"><span class="name">익절 (%) · 분할·모멘텀</span><span class="value" id="bt-v-tp">+${Number(ob.take_profit_pct).toFixed(1)}%</span></div>
-          <input type="range" id="bt-tp" min="2" max="15" step="0.5" value="${ob.take_profit_pct}" aria-label="익절">
+          <input type="range" id="bt-tp" min="${tpMin}" max="${tpMax}" step="0.5" value="${ob.take_profit_pct}" aria-label="익절">
         </div>
         <div class="field slider-row">
           <div class="top"><span class="name">손절 (%) · 분할·모멘텀</span><span class="value" id="bt-v-sl">-${Number(ob.stop_loss_pct).toFixed(1)}%</span></div>
-          <input type="range" id="bt-sl" min="1" max="10" step="0.5" value="${ob.stop_loss_pct}" aria-label="손절">
+          <input type="range" id="bt-sl" min="${slMin}" max="${slMax}" step="0.5" value="${ob.stop_loss_pct}" aria-label="손절">
         </div>
         <div class="field">
           <label for="bt-resume">서킷 발동 후 자동 재개</label>

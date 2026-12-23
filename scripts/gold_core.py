@@ -47,6 +47,11 @@ DEFAULT_INITIAL_CAPITAL = 10_000_000
 DEFAULT_FEE_GUARD_MARGIN_PCT = 1.0
 DEFAULT_TAKE_PROFIT_PCT = 5.0
 DEFAULT_STOP_LOSS_PCT = 3.0
+# v2.1.3 — 백테스트 익절·손절 범위(UI 슬라이더·Functions domain.js·public/engine.js 공통)
+TAKE_PROFIT_MIN_PCT = 0.5
+TAKE_PROFIT_MAX_PCT = 30.0
+STOP_LOSS_MIN_PCT = 0.5
+STOP_LOSS_MAX_PCT = 20.0
 
 # 복합 스코어: 정량 65% + 뉴스 감성 35%
 QUANT_WEIGHT = 0.65
@@ -291,6 +296,17 @@ def fee_pass_flags(expected_move: float, friction: float):
 # ---------------------------------------------------------------------------
 def clamp(v: float, lo: float = -100.0, hi: float = 100.0) -> float:
     return max(lo, min(hi, v))
+
+
+def _clamp_or(v, lo: float, hi: float, dflt: float) -> float:
+    """v2.1.3 — 숫자가 아니면 dflt, 숫자면 [lo, hi] 로 클램핑(JS engine.js clampNumOr 와 동일)."""
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return float(dflt)
+    if not math.isfinite(n):
+        return float(dflt)
+    return max(lo, min(hi, n))
 
 
 def compute_quant_score(ind: dict):
@@ -1262,10 +1278,12 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
     (0 이면 기간 끝까지 정지). 수수료 브레이크 창은 '최근 N거래일' 기준으로 계산한다.
     """
     rules = merge_risk_rules(rules)
+    tp = _clamp_or(take_profit_pct, TAKE_PROFIT_MIN_PCT, TAKE_PROFIT_MAX_PCT, DEFAULT_TAKE_PROFIT_PCT)
+    sl = _clamp_or(stop_loss_pct, STOP_LOSS_MIN_PCT, STOP_LOSS_MAX_PCT, DEFAULT_STOP_LOSS_PCT)
     params = {
         "fee_guard_margin_pct": float(fee_guard_margin_pct),
-        "take_profit_pct": float(take_profit_pct),
-        "stop_loss_pct": float(stop_loss_pct),
+        "take_profit_pct": tp,
+        "stop_loss_pct": sl,
     }
     dates = [str(d["date"]) for d in days]
     prices = [float(d["price"]) for d in days]
@@ -1437,8 +1455,8 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
         "params": {
             "initial_capital": int(initial_capital),
             "fee_guard_margin_pct": float(fee_guard_margin_pct),
-            "take_profit_pct": float(take_profit_pct),
-            "stop_loss_pct": float(stop_loss_pct),
+            "take_profit_pct": tp,
+            "stop_loss_pct": sl,
             "slippage_enabled": bool(slippage_enabled),
             "slippage_pct": float(slippage_pct),
             "slippage_min_krw": int(slippage_min_krw),

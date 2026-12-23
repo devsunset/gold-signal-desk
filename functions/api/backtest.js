@@ -2,10 +2,19 @@
 import {
   VERSION, DEFAULT_INITIAL_CAPITAL, DEFAULT_RISK_RULES, STRATEGY_IDS,
   normalizeRules, kstIso, jsonResponse, serverError, readSettings,
+  computeSeedScale, loadUserInitialSeed,
+  BT_INITIAL_CAPITAL_MIN, BT_INITIAL_CAPITAL_DEFAULT_MAX,
+  BT_TAKE_PROFIT_MIN_PCT, BT_TAKE_PROFIT_MAX_PCT, BT_STOP_LOSS_MIN_PCT, BT_STOP_LOSS_MAX_PCT,
 } from '../_lib/domain.js';
+import { getSessionUser } from '../_lib/auth.js';
+
+function clampPct(v, lo, hi, dflt) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt;
+}
 
 export async function onRequestGet(context) {
-  const { env } = context;
+  const { env, request } = context;
   try {
     const settings = await readSettings(env);
     const res = await env.DB.batch([
@@ -63,26 +72,44 @@ export async function onRequestGet(context) {
     let params = null;
     try { params = runRow ? JSON.parse(runRow.params_json || '{}') : null; } catch (e) { params = null; }
     const pauseResumeDays = params && params.pause_resume_days !== undefined ? Number(params.pause_resume_days) : 10;
+    // v2.1.3 — 로그인 사용자의 초기 시드(user_manual_accounts.initial_seed)를 백테스트 기본 초기 시드로 사용. 미로그인 시 10,000,000원.
+    const user = await getSessionUser(env, request);
+    const userSeed = await loadUserInitialSeed(env, user);
+    const baseSeed = runRow ? Number(runRow.initial_capital) : DEFAULT_INITIAL_CAPITAL;
+    const seedInfo = computeSeedScale(userSeed, baseSeed);
+    const takeProfitPct = clampPct(runRow ? runRow.take_profit_pct : 5.0, BT_TAKE_PROFIT_MIN_PCT, BT_TAKE_PROFIT_MAX_PCT, 5.0);
+    const stopLossPct = clampPct(runRow ? runRow.stop_loss_pct : 3.0, BT_STOP_LOSS_MIN_PCT, BT_STOP_LOSS_MAX_PCT, 3.0);
 
     return jsonResponse({
       ok: true, version: VERSION, kstNow: kstIso(),
       notice: '과거 참고용 백테스트 — 실전 포워드 테스트가 아닙니다. 과거 데이터로 규칙을 검증하는 참고 화면입니다.',
+      user: user || null,
+      seed_scale: seedInfo.scale,
+      display_seed: seedInfo.displaySeed,
+      base_seed: seedInfo.baseSeed,
+      user_seed: seedInfo.userSeed,
       run: runRow ? {
         run_id: runRow.run_id, created_at: runRow.created_at, params,
         initial_capital: Number(runRow.initial_capital),
         fee_guard_margin_pct: Number(runRow.fee_guard_margin_pct),
-        take_profit_pct: Number(runRow.take_profit_pct), stop_loss_pct: Number(runRow.stop_loss_pct),
+        take_profit_pct: takeProfitPct, stop_loss_pct: stopLossPct,
         start_date: runRow.start_date, end_date: runRow.end_date, trading_days: Number(runRow.trading_days),
         data_source: runRow.data_source,
       } : null,
       results: STRATEGY_IDS.map((sid) => results[sid]).filter(Boolean),
       equity, trades, prices,
       defaults: {
-        initial_capital: runRow ? Number(runRow.initial_capital) : DEFAULT_INITIAL_CAPITAL,
+        initial_capital: seedInfo.displaySeed,
         fee_guard_margin_pct: runRow ? Number(runRow.fee_guard_margin_pct) : 1.0,
-        take_profit_pct: runRow ? Number(runRow.take_profit_pct) : 5.0,
-        stop_loss_pct: runRow ? Number(runRow.stop_loss_pct) : 3.0,
+        take_profit_pct: takeProfitPct,
+        stop_loss_pct: stopLossPct,
         pause_resume_days: Number.isFinite(pauseResumeDays) ? pauseResumeDays : 10,
+        initial_capital_min: BT_INITIAL_CAPITAL_MIN,
+        initial_capital_max: Math.max(BT_INITIAL_CAPITAL_DEFAULT_MAX, seedInfo.displaySeed),
+        take_profit_min_pct: BT_TAKE_PROFIT_MIN_PCT,
+        take_profit_max_pct: BT_TAKE_PROFIT_MAX_PCT,
+        stop_loss_min_pct: BT_STOP_LOSS_MIN_PCT,
+        stop_loss_max_pct: BT_STOP_LOSS_MAX_PCT,
         slippage_enabled: settings.slippage_enabled,
         slippage_pct: settings.slippage_pct,
         slippage_min_krw: settings.slippage_min_krw,

@@ -167,6 +167,35 @@ section('자체 회원가입 · 로그인 · 세션 · 로그아웃');
   ok('session expires in ~30 days', new Date(sessRow.expires_at).getTime() - Date.now() > 29 * 86400 * 1000);
   const acctRow = db.prepare('SELECT * FROM user_manual_accounts WHERE user_id = ?').get(userRow.id);
   ok('register creates user_manual_accounts with 10,000,000 seed', acctRow && Number(acctRow.initial_seed) === 10000000 && Number(acctRow.cash) === 10000000 && Number(acctRow.gold_grams) === 0, JSON.stringify(acctRow));
+  ok('register message simplified to 시작 시드', a.j.message === '가입 완료 · 시작 시드 10,000,000원', a.j.message);
+
+  // v2.0.1 회원가입 초기 시드 — 미입력/빈값/ null → 10,000,000 · 직접 입력 30,000,000 · 범위 밖/잘못된 값 400
+  r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: 'qa_seed_empty', password: 'pass1234', initial_seed: '' } }) }));
+  const emptyRow = db.prepare('SELECT id FROM users WHERE username = ?').get('qa_seed_empty');
+  const emptyAcct = emptyRow ? db.prepare('SELECT initial_seed, cash FROM user_manual_accounts WHERE user_id = ?').get(emptyRow.id) : null;
+  ok('register initial_seed "" → 10,000,000', r.status === 200 && r.j.initial_seed === 10000000 && emptyAcct && Number(emptyAcct.initial_seed) === 10000000 && Number(emptyAcct.cash) === 10000000, JSON.stringify({ s: r.status, seed: r.j && r.j.initial_seed, emptyAcct }));
+  r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: 'qa_seed_null', password: 'pass1234', initial_seed: null } }) }));
+  ok('register initial_seed null → 10,000,000', r.status === 200 && r.j.initial_seed === 10000000, JSON.stringify({ s: r.status, seed: r.j && r.j.initial_seed }));
+  r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: 'qa_seed_30m', password: 'pass1234', display_name: '시드3천', initial_seed: 30000000 } }) }));
+  const seed30Row = db.prepare('SELECT id FROM users WHERE username = ?').get('qa_seed_30m');
+  const seed30Acct = seed30Row ? db.prepare('SELECT initial_seed, cash, gold_grams FROM user_manual_accounts WHERE user_id = ?').get(seed30Row.id) : null;
+  ok('register initial_seed 30000000 → 30,000,000 saved', r.status === 200 && r.j.initial_seed === 30000000 && seed30Acct && Number(seed30Acct.initial_seed) === 30000000 && Number(seed30Acct.cash) === 30000000 && Number(seed30Acct.gold_grams) === 0, JSON.stringify({ s: r.status, seed: r.j && r.j.initial_seed, seed30Acct }));
+  ok('register initial_seed 30000000 message · 시작 시드 30,000,000원', r.j && r.j.message === '가입 완료 · 시작 시드 30,000,000원', r.j && r.j.message);
+  const seed30Cookie = (r.headers.get('Set-Cookie') || '').split(';')[0];
+  const seed30Pf = await jsonOf(await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET', cookie: seed30Cookie }) }));
+  ok('GET portfolio for 30,000,000 signup shows seed_krw 30,000,000', seed30Pf.status === 200 && seed30Pf.j.account && seed30Pf.j.account.seed_krw === 30000000 && seed30Pf.j.account.cash_krw === 30000000, JSON.stringify(seed30Pf.j && seed30Pf.j.account));
+  r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: 'qa_seed_comma', password: 'pass1234', initial_seed: '50,000,000' } }) }));
+  ok('register initial_seed "50,000,000" (comma string) → 50,000,000', r.status === 200 && r.j.initial_seed === 50000000, JSON.stringify({ s: r.status, seed: r.j && r.j.initial_seed }));
+  let badSeedCount = 0;
+  for (const bad of [50000, 0, -1000000, 1000000001, 1000000.5, 'abc', '10000x', true, [], {}]) {
+    const br = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: `qa_seed_bad_${badSeedCount}`, password: 'pass1234', initial_seed: bad } }) }));
+    const created = db.prepare('SELECT id FROM users WHERE username = ?').get(`qa_seed_bad_${badSeedCount}`);
+    if (br.status !== 400 || br.j.code !== 'INVALID_SEED' || !/1,000,000원 ~ 1,000,000,000원/.test(br.j.message) || created) {
+      ok(`invalid initial_seed ${JSON.stringify(bad)} → 400 INVALID_SEED (no user)`, false, `${br.status}/${br.j && br.j.code}/${br.j && br.j.message} created=${!!created}`);
+    }
+    badSeedCount += 1;
+  }
+  ok('invalid initial_seed values (50000 등) → 400 INVALID_SEED, no user created', true);
 
   // 중복 가입 409 (대소문자 무관)
   r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: 'QA_USER_A', password: 'otherpass' } }) }));
@@ -775,7 +804,7 @@ section('버전 · health');
 {
   const health = await import('../functions/api/health.js');
   const h = await jsonOf(await health.onRequestGet({ env: {} }));
-  ok('/api/health version 2.0.0', h.status === 200 && h.j.version === '2.0.0', JSON.stringify(h.j));
+  ok('/api/health version 2.0.1', h.status === 200 && h.j.version === '2.0.1', JSON.stringify(h.j));
 }
 
 console.log(`\n${passed} assertions passed${process.exitCode ? ' (with failures)' : ''}`);

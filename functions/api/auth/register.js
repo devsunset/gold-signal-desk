@@ -1,9 +1,28 @@
-// POST /api/auth/register — 회원가입(가입 즉시 자동 로그인 쿠키 + 1,000만 원 전용 모의계좌 생성)
-import { VERSION, DEFAULT_INITIAL_CAPITAL, jsonResponse, errorResponse, serverError, kstIso } from '../../_lib/domain.js';
+// POST /api/auth/register — 회원가입(가입 즉시 자동 로그인 쿠키 + 사용자별 초기 시드 모의계좌 생성)
+// initial_seed(선택): 미입력 시 10,000,000원 · 입력 시 1,000,000 ~ 1,000,000,000원 정수 검증
+import { VERSION, DEFAULT_INITIAL_CAPITAL, MIN_SEED, MAX_SEED, jsonResponse, errorResponse, serverError, kstIso } from '../../_lib/domain.js';
 import {
   guardWrite, normalizeUsername, validateUsername, validatePassword, normalizeDisplayName,
   randomSalt, hashPassword, createSession, sessionCookieHeader, SESSION_TTL_SEC, publicUser,
 } from '../../_lib/auth.js';
+
+/** 회원가입 초기 시드 파싱 — 미입력/빈값이면 기본 10,000,000원, 있으면 범위 검증 */
+export function parseInitialSeed(raw) {
+  if (raw === undefined || raw === null) return { ok: true, seed: DEFAULT_INITIAL_CAPITAL };
+  let n;
+  if (typeof raw === 'number') {
+    n = raw;
+  } else if (typeof raw === 'string') {
+    const cleaned = raw.trim().replace(/,/g, '');
+    if (cleaned === '') return { ok: true, seed: DEFAULT_INITIAL_CAPITAL };
+    if (!/^\d+$/.test(cleaned)) return { ok: false };
+    n = Number(cleaned);
+  } else {
+    return { ok: false };
+  }
+  if (!Number.isSafeInteger(n) || n < MIN_SEED || n > MAX_SEED) return { ok: false };
+  return { ok: true, seed: n };
+}
 
 export async function onRequestPost(context) {
   const { env, request } = context;
@@ -18,6 +37,8 @@ export async function onRequestPost(context) {
   if (!pv.ok) return errorResponse('INVALID_PASSWORD', pv.message, 400);
   const dv = normalizeDisplayName(body.display_name, username);
   if (!dv.ok) return errorResponse('INVALID_DISPLAY_NAME', dv.message, 400);
+  const sv = parseInitialSeed(body.initial_seed);
+  if (!sv.ok) return errorResponse('INVALID_SEED', '초기 시드는 1,000,000원 ~ 1,000,000,000원 범위의 정수여야 합니다.', 400);
 
   try {
     const existing = await env.DB.prepare('SELECT id FROM users WHERE username = ?').bind(username).first();
@@ -27,7 +48,7 @@ export async function onRequestPost(context) {
     const salt = randomSalt();
     const hash = await hashPassword(body.password, salt);
     const now = kstIso();
-    const seed = DEFAULT_INITIAL_CAPITAL;
+    const seed = sv.seed;
     try {
       await env.DB.batch([
         env.DB.prepare(
@@ -49,8 +70,8 @@ export async function onRequestPost(context) {
     const sess = await createSession(env, id, SESSION_TTL_SEC);
     const user = publicUser({ id, username, display_name: dv.displayName });
     return jsonResponse({
-      ok: true, version: VERSION, user,
-      message: `회원가입했습니다. ${dv.displayName}님 전용 모의 계좌(${seed.toLocaleString('ko-KR')}원)가 생성되었습니다.`,
+      ok: true, version: VERSION, user, initial_seed: seed,
+      message: `가입 완료 · 시작 시드 ${seed.toLocaleString('ko-KR')}원`,
     }, 200, { 'Set-Cookie': sessionCookieHeader(sess.token, sess.maxAgeSec) });
   } catch (e) {
     return serverError('REGISTER_FAILED', e);

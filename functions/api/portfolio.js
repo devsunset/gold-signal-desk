@@ -1,10 +1,10 @@
-// 내 수동매매 모의계좌 API (v2.0.0 사용자별 분리) — 1g 정수 · 10원 호가 · 수수료 0.22% · 슬리피지 · 하루 최대 1회
+// 내 수동매매 모의계좌 API (v2.0.1 사용자별 분리) — 1g 정수 · 10원 호가 · 수수료 0.22% · 슬리피지 · 하루 최대 1회
 //  - GET  : 비로그인 → 공용 프리뷰(price/settings/fees)만 200 { auth_required: true }.
 //           로그인 → 본인 user_manual_accounts + user_manual_trades 만 반환.
 //  - POST : guardUserWrite(동일 오리진 · application/json · 로그인 세션 필수) — 미로그인 401.
 //           모든 변경은 session.user.id 기준 행에만 적용된다(낙관적 락 version/op_id).
 import {
-  VERSION, FEE_PCT, ROUNDTRIP_PCT, TAX_PCT, TICK, DEFAULT_INITIAL_CAPITAL,
+  VERSION, FEE_PCT, ROUNDTRIP_PCT, TAX_PCT, TICK, DEFAULT_INITIAL_CAPITAL, MIN_SEED, MAX_SEED,
   calcFee, slippageAdjust, buyCost, sellProceeds, maxBuyGrams, frictionPct,
   ceilTick, kstDateStr, kstIso, marketStatus, jsonResponse, errorResponse, serverError, readSettings,
   breakEvenSellRef, roundTripBreakEven, breakEvenText, kstParts,
@@ -12,8 +12,6 @@ import {
 import { loadReferencePrice } from '../_lib/price.js';
 import { guardUserWrite, getSessionUser, logAdminAudit } from '../_lib/auth.js';
 
-const MIN_SEED = 1000000;
-const MAX_SEED = 1000000000;
 
 function round2(n) { return Math.round(Number(n || 0) * 100) / 100; }
 

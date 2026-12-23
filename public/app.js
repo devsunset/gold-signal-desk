@@ -298,18 +298,29 @@ function openAuthModal(mode = 'login', notice = '') {
   return new Promise((resolve) => {
     const root = $('#modal-root');
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const intro = notice || '로그인하면 내 전용 모의 계좌(1,000만 원)와 자동매매 일시정지 상태가 다른 사람과 섞이지 않고 따로 관리됩니다.';
-    root.innerHTML = `<div class="modal-overlay"><div class="modal auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-title" aria-describedby="auth-desc">
+    const intro = notice || '';
+    root.innerHTML = `<div class="modal-overlay"><div class="modal auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-title"${intro ? ' aria-describedby="auth-desc"' : ''}>
       <div class="auth-tabs" role="tablist" aria-label="로그인 또는 회원가입">
         <button type="button" class="auth-tab" role="tab" id="auth-tab-login" data-auth-mode="login" aria-selected="true">로그인</button>
         <button type="button" class="auth-tab" role="tab" id="auth-tab-register" data-auth-mode="register" aria-selected="false">회원가입</button>
       </div>
       <h3 id="auth-title">로그인</h3>
-      <p id="auth-desc">${esc(intro)}</p>
+      ${intro ? `<p id="auth-desc">${esc(intro)}</p>` : ''}
       <form id="auth-form" class="mt" novalidate>
         <div class="field"><label for="auth-username">아이디</label><input id="auth-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="24" required placeholder="영문 소문자·숫자·_·- 3~24자"></div>
         <div class="field"><label for="auth-password">비밀번호</label><input id="auth-password" name="password" type="password" autocomplete="current-password" maxlength="128" required placeholder="6자 이상"></div>
         <div class="field" id="auth-display-field" hidden><label for="auth-display">표시 이름 <span class="faint">(선택)</span></label><input id="auth-display" name="display_name" type="text" autocomplete="nickname" maxlength="30" placeholder="비워 두면 아이디로 표시"></div>
+        <div class="field" id="auth-seed-field" hidden>
+          <label for="auth-seed">초기 시드 (선택, 원)</label>
+          <input id="auth-seed" name="initial_seed" type="number" inputmode="numeric" min="1000000" max="1000000000" step="100000" placeholder="미입력 시 10,000,000원">
+          <div class="seed-quick" role="group" aria-label="초기 시드 빠른 선택">
+            <button type="button" data-seed-quick="5000000">500만</button>
+            <button type="button" data-seed-quick="10000000">1,000만</button>
+            <button type="button" data-seed-quick="50000000">5,000만</button>
+            <button type="button" data-seed-quick="100000000">1억</button>
+          </div>
+          <span class="hint">1,000,000 ~ 1,000,000,000원</span>
+        </div>
         <div id="auth-err" class="inline-note notice-up" role="alert" aria-live="assertive" hidden></div>
         <div class="actions">
           <button class="btn btn-sm" type="button" data-auth-cancel>취소</button>
@@ -335,11 +346,16 @@ function openAuthModal(mode = 'login', notice = '') {
       if (submit) submit.textContent = curMode === 'register' ? '가입하고 시작하기' : '로그인';
       const disp = $('#auth-display-field');
       if (disp) disp.hidden = curMode !== 'register';
+      const seedField = $('#auth-seed-field');
+      if (seedField) seedField.hidden = curMode !== 'register';
       const pw = $('#auth-password');
       if (pw) pw.setAttribute('autocomplete', curMode === 'register' ? 'new-password' : 'current-password');
       showErr('');
     };
     $$('[data-auth-mode]', root).forEach((t) => { t.onclick = () => applyMode(t.dataset.authMode); });
+    $$('[data-seed-quick]', root).forEach((b) => {
+      b.onclick = () => { const el = $('#auth-seed'); if (el) { el.value = b.dataset.seedQuick; el.focus(); } };
+    });
     $('[data-auth-cancel]', root).onclick = () => finish(false);
     $('.modal-overlay', root).onclick = (e) => { if (e.target.classList.contains('modal-overlay')) finish(false); };
     applyMode(curMode);
@@ -352,11 +368,25 @@ function openAuthModal(mode = 'login', notice = '') {
       const displayName = ($('#auth-display')?.value || '').trim();
       if (!username || !password) { showErr('아이디와 비밀번호를 입력해 주세요.'); return; }
       if (curMode === 'register' && password.length < 6) { showErr('비밀번호는 6자 이상 입력해 주세요.'); return; }
+      let initialSeed;
+      if (curMode === 'register') {
+        const rawSeed = ($('#auth-seed')?.value || '').trim();
+        if (rawSeed !== '') {
+          const cleaned = rawSeed.replace(/,/g, '');
+          const n = Number(cleaned);
+          if (!/^\d+$/.test(cleaned) || !Number.isSafeInteger(n) || n < 1000000 || n > 1000000000) {
+            showErr('초기 시드는 1,000,000원 ~ 1,000,000,000원 범위의 정수로 입력해 주세요.'); return;
+          }
+          initialSeed = n;
+        }
+      }
       const btn = $('#auth-submit');
       if (btn) btn.disabled = true;
       showErr('');
       try {
-        const payload = curMode === 'register' ? { username, password, display_name: displayName } : { username, password };
+        const payload = curMode === 'register'
+          ? { username, password, display_name: displayName, ...(initialSeed !== undefined ? { initial_seed: initialSeed } : {}) }
+          : { username, password };
         const path = curMode === 'register' ? '/api/auth/register' : '/api/auth/login';
         const res = await api(path, { method: 'POST', body: JSON.stringify(payload) });
         setAuth(res.user || null);
@@ -1429,7 +1459,7 @@ function riskPanelHTML(risk) {
         <tbody>${rows || '<tr><td colspan="8"><div class="tbl-empty">자동매매 봇 계좌 정보가 없습니다.</div></td></tr>'}</tbody>
       </table>
     </div>
-    <div class="inline-note">일시정지·재개는 <b>내 계정 상태</b>에만 적용됩니다(로그인 후 저장 · 새로고침해도 유지). 공식 자동매매 기록과 다른 사용자의 상태는 바뀌지 않습니다.</div>
+    <div class="inline-note">일시정지·재개는 로그인 후 내 계정에 저장됩니다.</div>
     <details class="fold">
       <summary>리스크 기준 · 슬리피지 설정 변경</summary>
       <div class="fold-body">
@@ -1542,11 +1572,11 @@ function renderForward(d) {
 function wireRiskControls(root) {
   $$('[data-risk-resume]', root).forEach((btn) => {
     btn.onclick = async () => {
-      if (!(await ensureLogin('자동매매 일시정지·재개는 로그인 후 내 계정에만 저장됩니다. 다른 사람의 상태나 공식 기록은 바뀌지 않습니다.'))) return;
+      if (!(await ensureLogin('일시정지·재개는 로그인 후 가능합니다.'))) return;
       const sid = btn.dataset.riskResume;
       const ok = await confirmModal({
         title: sid === 'all' ? '내 일시정지 봇 전체 재개' : '내 자동매매 재개',
-        body: '내 계정의 일시정지를 해제합니다. <b>내 상태에만 적용</b>되며 공용 공식 기록과 다른 사용자에게는 영향이 없습니다.',
+        body: '내 계정의 일시정지를 해제합니다.',
         confirmLabel: '재개',
       });
       if (!ok) return;
@@ -1560,11 +1590,11 @@ function wireRiskControls(root) {
   });
   $$('[data-risk-pause]', root).forEach((btn) => {
     btn.onclick = async () => {
-      if (!(await ensureLogin('자동매매 일시정지·재개는 로그인 후 내 계정에만 저장됩니다. 다른 사람의 상태나 공식 기록은 바뀌지 않습니다.'))) return;
+      if (!(await ensureLogin('일시정지·재개는 로그인 후 가능합니다.'))) return;
       const sid = btn.dataset.riskPause;
       const ok = await confirmModal({
         title: sid === 'all' ? '내 자동매매 봇 3종 전체 일시정지' : '내 자동매매 일시정지',
-        body: '내 계정의 신규 매매가 중단됩니다. <b>내 상태에만 저장</b>되며 공용 공식 기록과 다른 사용자에게는 영향이 없습니다. 언제든 <b>재개하기</b>로 다시 켤 수 있습니다.',
+        body: '내 계정의 신규 매매가 중단됩니다. 언제든 재개할 수 있습니다.',
         confirmLabel: '일시정지', danger: true,
       });
       if (!ok) return;
@@ -1681,17 +1711,6 @@ function renderPortfolioGate(data) {
       <div class="btn-row">${statusHTML(ms.open ? 'st-normal' : 'st-muted', `${ms.short} · ${ms.detail}`)}</div>
     </header>
 
-    <div class="summary-bar">
-      <div class="summary-text">
-        <b>로그인하면 내 전용 모의 계좌(1,000만 원)가 생성됩니다</b>
-        <span>다른 사람과 섞이지 않고 내 계좌·거래 내역만 따로 관리됩니다.</span>
-      </div>
-      <div class="btn-row">
-        <button class="btn btn-sm btn-primary" data-open-auth="login" type="button">로그인</button>
-        <button class="btn btn-sm" data-open-auth="register" type="button">회원가입</button>
-      </div>
-    </div>
-
     <div class="order-grid">
       <section class="card">
         <div class="price-strip">
@@ -1707,11 +1726,10 @@ function renderPortfolioGate(data) {
       </section>
 
       <section class="card login-gate-card">
-        <div class="card-head"><h2 class="card-title">내 전용 모의 계좌</h2></div>
-        <p class="login-gate-text">로그인하면 <b>1,000만 원</b> 시드의 내 전용 계좌가 만들어져 다른 사람과 섞이지 않고 주문·거래 내역이 따로 관리됩니다.</p>
+        <div class="card-head"><h2 class="card-title">내 모의 계좌</h2></div>
         <div class="btn-row mt">
           <button class="btn btn-primary" data-open-auth="login" type="button">로그인</button>
-          <button class="btn btn-primary" data-open-auth="register" type="button">회원가입</button>
+          <button class="btn" data-open-auth="register" type="button">회원가입</button>
         </div>
       </section>
     </div>

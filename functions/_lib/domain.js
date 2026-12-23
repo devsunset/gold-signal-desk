@@ -2,7 +2,7 @@
 // 1g 정수 · 10원 호가 · 수수료 0.22%/0.22% · 슬리피지 0.05%(최소 10원) · 하루 최대 1회
 import { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay } from './krx-calendar.js';
 
-export const VERSION = '2.0.0';
+export const VERSION = '2.0.1';
 export { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay };
 
 export const TICK = 10;
@@ -15,6 +15,8 @@ export const DEFAULT_SLIPPAGE_PCT = 0.05;
 export const DEFAULT_SLIPPAGE_MIN_KRW = 10;
 export const DEFAULT_OPEN_GAP_GUARD_PCT = 1.5;
 export const DEFAULT_INITIAL_CAPITAL = 10000000;
+export const MIN_SEED = 1000000;
+export const MAX_SEED = 1000000000;
 
 export function roundTick(x) {
   return Math.round(Number(x) / TICK) * TICK;

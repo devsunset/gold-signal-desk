@@ -1,4 +1,4 @@
-/* GOLD SIGNAL DESK — v2.0.0 오리지널 데스크 + 자체 로그인
+/* GOLD SIGNAL DESK — v2.0.1 오리지널 데스크 + 자체 로그인
    밝고 큰 글씨의 라이트 톤(#F6F7F9 배경 · #FFFFFF 카드 · #191F28 차콜 텍스트) + 다크 모드
    구조: 1) 시세 히어로 카드  2) 판단·일정 게이지/스테퍼  3) 봇·안전장치 보드
          4) 최근 자동매매 · 금 뉴스 2단  5) 하단 아코디언 — 데스크톱 2단(1120px) */
@@ -796,7 +796,7 @@ details.fold .fold-body { margin-top: 8px; font-size: 14px; color: var(--muted);
   .theme-btn, .auth-btn { padding: 6px 10px; font-size: 13.5px; }
   .stat-grid { grid-template-columns: 1fr 1fr; gap: 10px; }
 }
-/* ---------- Auth modal · login gate (v2.0.0) ---------- */
+/* ---------- Auth modal · login gate (v2.0.1) ---------- */
 .auth-modal { width: min(440px, 100%); }
 .auth-tabs { display: flex; gap: 4px; background: var(--bg-sub); padding: 4px; border-radius: 10px; margin-bottom: 14px; }
 .auth-tab { flex: 1 1 0; border: none; background: transparent; color: var(--muted); font-size: 15px; font-weight: 700; padding: 9px 10px; min-height: 40px; border-radius: 8px; cursor: pointer; }
@@ -807,6 +807,10 @@ details.fold .fold-body { margin-top: 8px; font-size: 14px; color: var(--muted);
 .auth-modal .field[hidden] { display: none; }
 .auth-modal #auth-err { margin-top: 10px; }
 .auth-modal #auth-err[hidden] { display: none; }
+.auth-modal .seed-quick { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.auth-modal .seed-quick button { flex: 1 1 auto; min-height: 34px; padding: 4px 8px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg-sub); color: var(--ink-2); font-size: 13px; font-weight: 700; white-space: nowrap; }
+.auth-modal .seed-quick button:hover { border-color: var(--gold); }
+.auth-modal .field .hint { display: block; margin-top: 5px; }
 .auth-user-btn { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .auth-user-btn .auth-name { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .login-gate-card { display: flex; flex-direction: column; justify-content: center; }

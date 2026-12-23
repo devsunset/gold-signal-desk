@@ -9,7 +9,7 @@ import {
   ceilTick, kstDateStr, kstIso, marketStatus, jsonResponse, errorResponse, serverError, readSettings,
   breakEvenSellRef, roundTripBreakEven, breakEvenText, kstParts,
 } from '../_lib/domain.js';
-import { loadReferencePrice } from '../_lib/price.js';
+import { loadReferencePrice, prevCloseFor, changeFromPrevClose } from '../_lib/price.js';
 import { buildQuote, quoteToReference } from './quote.js';
 import { guardUserWrite, getSessionUser, logAdminAudit } from '../_lib/auth.js';
 
@@ -30,21 +30,29 @@ async function ensureUserAccount(env, userId) {
 }
 
 async function loadRaw(env, user) {
-  const [acct, tradesRes, settings, ref] = await Promise.all([
+  const [acct, tradesRes, settings, ref, dailyRes] = await Promise.all([
     user ? ensureUserAccount(env, user.id) : Promise.resolve(null),
     user
       ? env.DB.prepare('SELECT * FROM user_manual_trades WHERE user_id = ? ORDER BY id DESC LIMIT 100').bind(user.id).all()
       : Promise.resolve({ results: [] }),
     readSettings(env),
     loadReferencePrice(env),
+    // v2.2.4 — 전일 종가 대비 등락(데스크와 같은 규칙): 최근 거래일 일봉 2개(최신·직전)만 읽는다.
+    env.DB.prepare('SELECT trade_date, gold_krw FROM daily_prices WHERE is_trading_day = 1 ORDER BY trade_date DESC LIMIT 2')
+      .all().catch(() => ({ results: [] })),
   ]);
-  return { acct, ref, trades: tradesRes.results || [], settings, user };
+  return { acct, ref, trades: tradesRes.results || [], settings, user, dailyRows: (dailyRes && dailyRes.results) || [] };
 }
 
-function buildPayload({ acct, ref, trades, settings, user }) {
+function buildPayload({ acct, ref, trades, settings, user, dailyRows }) {
   const ms = marketStatus();
   const today = ms.kstDate;
   const refPrice = ref ? Number(ref.price) : 0;
+  const latestDaily = dailyRows && dailyRows[0] ? dailyRows[0] : null;
+  const prevDaily = dailyRows && dailyRows[1] ? dailyRows[1] : null;
+  // v2.2.4 — 주문 기준가의 전일 종가 대비 등락(데스크 price.change_krw·change_pct 와 같은 헬퍼·같은 값).
+  const prevClose = prevCloseFor(ref, latestDaily, prevDaily);
+  const chg = changeFromPrevClose(refPrice, prevClose);
   const friction = frictionPct(settings.slippage_pct, settings.slippage_enabled);
   // 1g 매수→매도 기준 손익분기(현재 기준가 기준) — 데스크·수동매매 미리보기가 같은 값을 쓴다.
   const roundBe = roundTripBreakEven(refPrice, settings);
@@ -66,6 +74,13 @@ function buildPayload({ acct, ref, trades, settings, user }) {
       premium_pct: ref && ref.premium_pct !== undefined ? ref.premium_pct : null,
       usd_oz: ref ? ref.gold_usd : null,
       usdkrw: ref ? ref.usdkrw : null,
+      // v2.2.4 — 전일 종가 대비 등락(수동매매 주문 기준가 스트립 표시용).
+      //  prev_close = 등락의 기준이 된 전일 종가 · last_close_krw/prev_close 로 클라이언트가 실시간 시세 병합 시 재계산한다.
+      prev_close: prevClose,
+      change_krw: chg.change_krw,
+      change_pct: chg.change_pct,
+      last_close_krw: latestDaily ? Number(latestDaily.gold_krw) : null,
+      last_close_date: latestDaily ? latestDaily.trade_date : null,
     },
     settings: {
       slippage_enabled: settings.slippage_enabled,

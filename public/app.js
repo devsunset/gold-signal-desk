@@ -1582,6 +1582,17 @@ function mergeLiveQuoteIntoPortfolio(data, q) {
   data.price.source_kind = /실시간/.test(String(q.source_label || '')) ? 'intraday' : (data.price.source_kind || 'premarket');
   data.price.price_as_of = q.fetched_at || null;
   data.price.price_as_of_is_date = false;
+  // v2.2.4 — 실시간 시세 병합 시 전일 종가 대비 등락도 데스크(applyLiveQuoteToDesk)와 같은 규칙으로 다시 계산한다.
+  //  장중·장마감(OPEN/CLOSE/POSTCLOSE) 실시간 시세는 최신 일봉 종가(last_close_krw), 장전 스냅샷은 직전 일봉 종가(prev_close) 기준.
+  const qStatusChg = String(q.krx_status || '').toUpperCase();
+  const livePrevBase = ((qStatusChg === 'OPEN' || qStatusChg === 'CLOSE' || qStatusChg === 'POSTCLOSE') && data.price.last_close_krw)
+    ? Number(data.price.last_close_krw)
+    : Number(data.price.prev_close);
+  if (Number.isFinite(livePrevBase) && livePrevBase > 0) {
+    data.price.prev_close = livePrevBase;
+    data.price.change_krw = ref - livePrevBase;
+    data.price.change_pct = Math.round((ref / livePrevBase - 1) * 10000) / 100;
+  }
   try {
     const be = E.roundTripBreakEven(ref, data.settings);
     if (be) {
@@ -2155,6 +2166,17 @@ function previewHTML(pv, data) {
     + `<div class="prow"><span class="k">손익분기 매도 기준가</span><span class="v">${roundBe ? `${fmtNum(roundBe.price)}원` : '—'}</span></div>`
     + `<div class="prow"><span class="k">손익분기 상승률</span><span class="v">${roundBe ? `약 ${roundBe.risePct >= 0 ? '+' : ''}${Number(roundBe.risePct).toFixed(2)}%` : '—'}</span></div>`;
 }
+// v2.2.4 — 수동매매 주문 기준가의 전일 종가 대비 등락. 데스크 히어로(.hero-change-row)와 같은 표기·색(상승 ▲ 레드 · 하락 ▼ 블루 · 보합 – 중립).
+function pfChangeHTML(p) {
+  const hasChg = p && p.change_krw !== null && p.change_krw !== undefined && p.change_pct !== null && p.change_pct !== undefined;
+  if (!hasChg) {
+    return '<div class="pf-change-row" id="pf-change-row"><span class="pf-change num flat">—</span><span class="pf-change-note">전일 종가 대비</span></div>';
+  }
+  const cls = retCls(p.change_pct || 0);
+  const chgTxt = `${arrow(p.change_pct || 0)} ${fmtNum(Math.abs(p.change_krw))}원`;
+  const pctTxt = fmtPct(p.change_pct, 2);
+  return `<div class="pf-change-row" id="pf-change-row"><span class="pf-change num ${cls}">${chgTxt}</span><span class="pf-change-pct num ${cls}">${pctTxt}</span><span class="pf-change-note">전일 종가 대비</span></div>`;
+}
 function renderPortfolioGate(data) {
   const ms = localMarketStatus();
   const be = roundBreakEvenFor(data);
@@ -2185,6 +2207,7 @@ function renderPortfolioGate(data) {
                   ? '<span class="live-badge is-live"><i class="dot" aria-hidden="true"></i>실시간 · KRX</span>'
                   : '<span class="live-badge is-ref">KRX · 실제 체결가</span>')}
             </div>
+            ${pfChangeHTML(data.price)}
           </div>
         </div>
         <div class="card-head" style="margin-bottom:10px"><h2 class="card-title">참고 시세 · 수수료</h2></div>
@@ -2286,7 +2309,7 @@ function renderPortfolio(data) {
     <div class="order-grid">
       <section class="card">
         <div class="price-strip">
-          <div><div class="k">주문 기준가 · ${esc(data.price.source_label || '')} (${priceAsOf})</div><div class="big num">${fmtNum(data.price.ref)}<span class="unit">원/g</span></div></div>
+          <div class="price-strip-main"><div class="k">주문 기준가 · ${esc(data.price.source_label || '')} (${priceAsOf})</div><div class="big num">${fmtNum(data.price.ref)}<span class="unit">원/g</span></div>${pfChangeHTML(data.price)}</div>
         </div>
         <div class="card-head" style="margin-bottom:10px"><h2 class="card-title">주문</h2>
           <div class="seg" role="group" aria-label="매수 매도 선택" style="margin-left:auto">

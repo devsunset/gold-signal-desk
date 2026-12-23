@@ -1210,13 +1210,84 @@ section('v2.2.0 /api/backtest — 저장 결과 ↔ 엔진 재계산·display_se
 }
 
 // ---------------------------------------------------------------------------
+section('v2.2.4 수동매매 주문 기준가 등락 — 데스크와 같은 전일 종가 대비 가격·등락률');
+{
+  const { env, db } = makeEnv();
+  const u = await reg(env, 'qa_v224_chg', 'pass1234', '등락표시');
+  const getP = async (cookie) => jsonOf(await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET', ...(cookie ? { cookie } : {}) }) }));
+  const getD = async () => jsonOf(await dashboard.onRequestGet({ env, request: req('/api/dashboard', { method: 'GET' }) }));
+
+  // 1) 일봉 종가 기준(daily_close): 155,900 vs 전일 157,520 → -1,620원 -1.03%
+  let d = await getD();
+  let p = await getP(u.cookie);
+  ok('daily_close: portfolio price.prev_close/change_krw/change_pct = 157520 / -1620 / -1.03', p.j.price.prev_close === 157520 && p.j.price.change_krw === -1620 && p.j.price.change_pct === -1.03, JSON.stringify({ prev: p.j.price.prev_close, chg: p.j.price.change_krw, pct: p.j.price.change_pct }));
+  ok('daily_close: portfolio 등락 = dashboard 등락 (change_krw·change_pct·전일 종가 일치)', p.j.price.change_krw === d.j.price.change_krw && p.j.price.change_pct === d.j.price.change_pct && p.j.price.prev_close === d.j.price.prev_gold_krw, JSON.stringify({ pf: [p.j.price.prev_close, p.j.price.change_krw, p.j.price.change_pct], d: [d.j.price.prev_gold_krw, d.j.price.change_krw, d.j.price.change_pct] }));
+  ok('portfolio price.last_close_krw = 최신 일봉 155,900 (실시간 병합 시 전일 종가 기준)', p.j.price.last_close_krw === 155900 && p.j.price.last_close_date === '2026-12-22', JSON.stringify({ lc: p.j.price.last_close_krw, ld: p.j.price.last_close_date }));
+
+  // 2) 비로그인 프리뷰에도 같은 등락 필드
+  const pv = await getP();
+  ok('비로그인 프리뷰에도 prev_close·change_krw·change_pct 포함', pv.j.auth_required === true && pv.j.price.prev_close === 157520 && pv.j.price.change_krw === -1620 && pv.j.price.change_pct === -1.03, JSON.stringify(pv.j.price));
+
+  // 3) 장중 실시간(latest_quote intraday 12-23 156,200): 전일 종가 = 최신 일봉 155,900 → +300원 +0.19%
+  db.exec(`INSERT OR REPLACE INTO latest_quote (id, price_krw, gold_usd, usdkrw, quote_time, source, source_label, krx_price, theory_price, premium_pct, fetched_at, updated_at)
+           VALUES (1, 156200, 3618.1, 1336.83, '2026-12-23T09:41:00+09:00', 'intraday', 'KRX 장중 실시간 (개장 체크)', 156200, 155510, 0.4437, '2026-12-23T09:41:01+09:00', '2026-12-23T09:41:01+09:00')`);
+  d = await getD();
+  p = await getP(u.cookie);
+  ok('장중 실시간: portfolio prev_close 155,900 · +300원 +0.19% (데스크와 일치)', p.j.price.prev_close === 155900 && p.j.price.change_krw === 300 && p.j.price.change_pct === 0.19 && p.j.price.change_krw === d.j.price.change_krw && p.j.price.change_pct === d.j.price.change_pct, JSON.stringify({ pf: [p.j.price.prev_close, p.j.price.change_krw, p.j.price.change_pct], d: [d.j.price.prev_gold_krw, d.j.price.change_krw, d.j.price.change_pct] }));
+
+  // 4) 장전 스냅샷(premarket): 기준가 = 최신 종가 155,900, 전일 종가 = 직전 일봉 157,520 → -1,620원 -1.03%
+  db.exec(`UPDATE latest_quote SET price_krw=155900, krx_price=155900, quote_time='2026-12-23T08:30:00+09:00', source='premarket', source_label='KRX 전일 종가 (장전 기준)' WHERE id=1`);
+  d = await getD();
+  p = await getP(u.cookie);
+  ok('장전 스냅샷: portfolio prev_close 157,520 · -1,620원 -1.03% (데스크와 일치)', p.j.price.prev_close === 157520 && p.j.price.change_krw === -1620 && p.j.price.change_pct === -1.03 && p.j.price.change_krw === d.j.price.change_krw && p.j.price.change_pct === d.j.price.change_pct, JSON.stringify({ pf: [p.j.price.prev_close, p.j.price.change_krw, p.j.price.change_pct], d: [d.j.price.prev_gold_krw, d.j.price.change_krw, d.j.price.change_pct] }));
+
+  // 5) 상태 변경 POST 응답에도 같은 등락 필드 — 실시간 OPEN 155,240 vs 전일 종가 155,900 → -660원 -0.42%
+  const chart = (v) => ({ chart: { result: [{ meta: { regularMarketPrice: v } }] } });
+  const liveFetch = (naverObj) => async (url) => {
+    if (String(url).includes('api.stock.naver.com/marketindex/metals/M04020000')) return new Response(JSON.stringify(naverObj), { status: 200 });
+    if (String(url).includes('GC%3DF')) return new Response(JSON.stringify(chart(3618.1)), { status: 200 });
+    if (String(url).includes('KRW%3DX')) return new Response(JSON.stringify(chart(1336.83)), { status: 200 });
+    return new Response('nope', { status: 404 });
+  };
+  const naverOpen = { closePrice: '155,240', marketStatus: 'OPEN', localTradedAt: '2026-12-23T13:38:50+09:00', fluctuations: '-660', fluctuationsRatio: '-0.42' };
+  let r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'reset_daily' }, cookie: u.cookie }), fetchImpl: liveFetch(naverOpen) }));
+  ok('POST reset_daily 응답 price.prev_close 155,900 · change_krw -660 · change_pct -0.42', r.status === 200 && r.j.price.ref === 155240 && r.j.price.prev_close === 155900 && r.j.price.change_krw === -660 && r.j.price.change_pct === -0.42, JSON.stringify({ ref: r.j.price.ref, prev: r.j.price.prev_close, chg: r.j.price.change_krw, pct: r.j.price.change_pct }));
+
+  // 6) 장마감(CLOSE) 실시간 시세도 당일 시세(intraday)로 취급 → 전일 종가 155,900 기준 ▼ 150원 -0.10%
+  const naverClose = { closePrice: '155,750', marketStatus: 'CLOSE', localTradedAt: '2026-12-23T15:19:56+09:00', fluctuations: '-150', fluctuationsRatio: '-0.10' };
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'set_free_fill', value: true }, cookie: u.cookie }), fetchImpl: liveFetch(naverClose) }));
+  ok('POST 장마감(CLOSE) 응답: price.ref 155,750 · source_kind intraday · prev_close 155,900 · -150원 -0.10%', r.status === 200 && r.j.price.ref === 155750 && r.j.price.source_kind === 'intraday' && r.j.price.prev_close === 155900 && r.j.price.change_krw === -150 && r.j.price.change_pct === -0.1, JSON.stringify({ ref: r.j.price.ref, kind: r.j.price.source_kind, prev: r.j.price.prev_close, chg: r.j.price.change_krw, pct: r.j.price.change_pct }));
+
+  // 7) /api/quote buildQuote — 네이버 전일 대비(fluctuations)로 prev_close·change_krw·change_pct 제공
+  const quote = await import('../functions/api/quote.js');
+  const qClose = await quote.buildQuote(liveFetch(naverClose));
+  ok('/api/quote CLOSE 155,750: prev_close 155,900 · change_krw -150 · change_pct -0.1', qClose.price === 155750 && qClose.prev_close === 155900 && qClose.change_krw === -150 && qClose.change_pct === -0.1 && qClose.krx_status === 'CLOSE', JSON.stringify({ p: qClose.price, prev: qClose.prev_close, c: qClose.change_krw, pct: qClose.change_pct }));
+  const qNoChg = await quote.buildQuote(liveFetch({ closePrice: '155,900', marketStatus: 'OPEN', localTradedAt: '2026-12-23T09:30:00+09:00' }));
+  ok('/api/quote 전일 대비 없음 → prev_close·change_krw·change_pct null (필드 존재)', qNoChg.price === 155900 && 'prev_close' in qNoChg && qNoChg.prev_close === null && qNoChg.change_krw === null && qNoChg.change_pct === null, JSON.stringify({ prev: qNoChg.prev_close, c: qNoChg.change_krw }));
+  const qFallback = await quote.buildQuote(async (url) => {
+    if (String(url).includes('api.stock.naver.com')) return new Response('down', { status: 503 });
+    if (String(url).includes('GC%3DF')) return new Response(JSON.stringify(chart(3618.1)), { status: 200 });
+    if (String(url).includes('KRW%3DX')) return new Response(JSON.stringify(chart(1336.83)), { status: 200 });
+    return new Response('nope', { status: 404 });
+  });
+  ok('/api/quote 이론가 폴백 → prev_close·change_krw·change_pct null', qFallback.is_fallback === true && qFallback.prev_close === null && qFallback.change_krw === null && qFallback.change_pct === null, JSON.stringify({ prev: qFallback.prev_close }));
+
+  // 8) 프론트·스타일 정적 검사 — 주문 기준가 스트립(비로그인·로그인)에 등락 표시 · 데스크 색 체계
+  const appSrc = readFileSync(join(root, 'public/app.js'), 'utf8');
+  const cssSrc = readFileSync(join(root, 'public/styles.css'), 'utf8');
+  ok('app.js: pfChangeHTML 이 게이트·로그인 주문 기준가 스트립 양쪽에 삽입', appSrc.includes('function pfChangeHTML(p)') && (appSrc.match(/\$\{pfChangeHTML\(data\.price\)\}/g) || []).length === 2 && appSrc.includes('전일 종가 대비'), 'pfChangeHTML usage');
+  ok('app.js: 실시간 시세 병합 시 등락 재계산(데스크와 같은 규칙)', appSrc.includes('data.price.change_krw = ref - livePrevBase;') && appSrc.includes('data.price.change_pct = Math.round((ref / livePrevBase - 1) * 10000) / 100;'));
+  ok('styles.css: .pf-change-row 라이트(--up-ink·--down-ink)·다크(--up·--down) 색 지정', cssSrc.includes('.pf-change-row {') && cssSrc.includes('.pf-change-row .up { color: var(--up-ink) !important; }') && cssSrc.includes('.pf-change-row .down { color: var(--down-ink) !important; }') && cssSrc.includes('[data-theme="dark"] .pf-change-row .up { color: var(--up) !important; }') && cssSrc.includes('[data-theme="dark"] .pf-change-row .down { color: var(--down) !important; }'), 'pf-change css');
+}
+
+// ---------------------------------------------------------------------------
 section('버전 · health');
 {
   const health = await import('../functions/api/health.js');
   const h = await jsonOf(await health.onRequestGet({ env: {} }));
-  ok('/api/health version 2.2.3', h.status === 200 && h.j.version === '2.2.3', JSON.stringify(h.j));
+  ok('/api/health version 2.2.4', h.status === 200 && h.j.version === '2.2.4', JSON.stringify(h.j));
   const idxHtml = readFileSync(join(root, 'public/index.html'), 'utf8');
-  ok('index.html 푸터·정적 자산 ?v=2.2.3', idxHtml.includes('GOLD SIGNAL DESK v2.2.3') && idxHtml.includes('/app.js?v=2.2.3') && idxHtml.includes('/styles.css?v=2.2.3') && !idxHtml.includes('?v=2.2.2') && !idxHtml.includes('GOLD SIGNAL DESK v2.2.2'), 'footer/version mismatch');
+  ok('index.html 푸터·정적 자산 ?v=2.2.4', idxHtml.includes('GOLD SIGNAL DESK v2.2.4') && idxHtml.includes('/app.js?v=2.2.4') && idxHtml.includes('/styles.css?v=2.2.4') && !idxHtml.includes('?v=2.2.3') && !idxHtml.includes('GOLD SIGNAL DESK v2.2.3'), 'footer/version mismatch');
 }
 
 console.log(`\n${passed} assertions passed${process.exitCode ? ' (with failures)' : ''}`);

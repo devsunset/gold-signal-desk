@@ -80,8 +80,10 @@ export function quoteToReference(q, fallbackRef = null, nowIso = new Date().toIS
   const price = Number(q.price);
   const isFallback = !!q.is_fallback;
   const status = String(q.krx_status || '').toUpperCase();
+  // v2.2.4 — 장마감(CLOSE/POSTCLOSE) 실시간 시세도 당일 시세(intraday)로 취급한다(장전 PREOPEN 만 premarket).
+  // 그래야 주문 POST 응답의 전일 종가 대비 등락이 데스크와 같은 기준(최신 일봉 = 전일 종가)을 쓴다.
   const kind = q.source === 'naver_marketindex'
-    ? (status === 'OPEN' ? 'intraday' : 'premarket')
+    ? (status === 'PREOPEN' ? 'premarket' : 'intraday')
     : (isFallback ? 'intraday' : 'intraday');
   const label = q.source_label || (isFallback ? '이론가 대체 표시' : 'KRX 금시장 실제 체결가');
   return {
@@ -123,10 +125,18 @@ export async function buildQuote(fetchImpl = fetch) {
 
   if (krx && krx > 0) {
     const premiumPct = theory ? round4(((krx - theory) / theory) * 100) : null;
+    // v2.2.4 — 전일 종가 대비 등락: 네이버 금현물 시세의 전일 대비(fluctuations)로 전일 종가를 구한다.
+    //  (장전 PREOPEN 이면 fluctuations 는 전전일 대비이므로 prev_close 가 직전 일봉 종가와 같아 데스크 기준과 일치한다.)
+    const chgKrw = toNum(naver.fluctuations);
+    const prevClose = chgKrw === null ? null : krx - chgKrw;
+    const changePct = prevClose ? Math.round((krx / prevClose - 1) * 10000) / 100 : null;
     return {
       ok: true,
       price: krx,
       krx_price: krx,
+      prev_close: prevClose,
+      change_krw: chgKrw,
+      change_pct: changePct,
       theoretical_price: theory,
       premium_pct: premiumPct,
       premium_krw: theory ? Math.round(krx - theory) : null,
@@ -146,6 +156,9 @@ export async function buildQuote(fetchImpl = fetch) {
       ok: true,
       price: theory,
       krx_price: null,
+      prev_close: null,
+      change_krw: null,
+      change_pct: null,
       theoretical_price: theory,
       premium_pct: null,
       premium_krw: null,

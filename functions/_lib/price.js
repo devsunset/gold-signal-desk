@@ -34,6 +34,26 @@ function premiumOf(krx, theory) {
   return { pct: round4(((krx - theory) / theory) * 100), krw: Math.round(krx - theory) };
 }
 
+// v2.2.4 — 전일 종가 대비 등락(데스크·수동매매 공통).
+//  기준가가 "장중·장마감 실시간" 시세(source_kind 가 premarket/daily_close 가 아님)이고 그 시세 날짜(quote_date)가
+//  최신 일봉보다 뒤면 전일 종가 = 최신 일봉 종가(latestDaily.gold_krw),
+//  장전 스냅샷(premarket)·일봉 기준(daily_close)이면 전일 종가 = 직전 일봉 종가(prevDaily.gold_krw).
+export function prevCloseFor(ref, latestDaily, prevDaily) {
+  const refQuoteDate = ref && ref.quote_date ? String(ref.quote_date) : null;
+  const refKind = ref ? String(ref.source_kind || '') : '';
+  const liveSession = refKind && refKind !== 'premarket' && refKind !== 'daily_close';
+  const liveAfterLatest = !!(liveSession && refQuoteDate && latestDaily && refQuoteDate > String(latestDaily.trade_date));
+  const base = liveAfterLatest ? Number(latestDaily.gold_krw) : (prevDaily ? Number(prevDaily.gold_krw) : null);
+  return base && Number.isFinite(base) && base > 0 ? base : null;
+}
+
+export function changeFromPrevClose(price, prevClose) {
+  const p = Number(price);
+  const base = Number(prevClose);
+  if (!Number.isFinite(p) || p <= 0 || !Number.isFinite(base) || base <= 0) return { change_krw: null, change_pct: null };
+  return { change_krw: p - base, change_pct: Math.round((p / base - 1) * 10000) / 100 };
+}
+
 export async function loadReferencePrice(env) {
   let q = null, d = null;
   let newSchema = true;

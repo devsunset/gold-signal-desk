@@ -6,7 +6,7 @@ import {
   KRX_HOLIDAYS, nextPredictionDate, roundTripBreakEven, breakEvenText,
   DEFAULT_INITIAL_CAPITAL, computeSeedScale, scaleKrw, scaleGrams, loadUserInitialSeed, scaleTradeRow,
 } from '../_lib/domain.js';
-import { loadReferencePrice } from '../_lib/price.js';
+import { loadReferencePrice, prevCloseFor, changeFromPrevClose } from '../_lib/price.js';
 import { getSessionUser } from '../_lib/auth.js';
 
 function pctChange(v, prev) {
@@ -124,13 +124,11 @@ export async function onRequestGet(context) {
     ];
 
     const goldKrw = ref ? Number(ref.price) : Number(latest.gold_krw);
+    // v2.2.4 — 전일 종가·등락은 price.js 공용 헬퍼로 계산한다(수동매매 /api/portfolio 와 같은 규칙·같은 값).
     // 실시간/장중 기준가(latest_quote)가 최신 일봉(전일 종가)보다 뒤 날짜의 "장중·장후" 시세면 직전 종가는 최신 일봉이다.
     // (장전 스냅샷 source_kind='premarket' 은 최신 일봉 종가 자체가 기준가이므로 그 전일 일봉이 전일 종가다.)
-    const refQuoteDate = ref && ref.quote_date ? String(ref.quote_date) : null;
-    const refKind = ref ? String(ref.source_kind || '') : '';
-    const liveSession = refKind && refKind !== 'premarket' && refKind !== 'daily_close';
-    const liveAfterLatest = !!(liveSession && refQuoteDate && latest && refQuoteDate > String(latest.trade_date));
-    const prevKrw = liveAfterLatest ? Number(latest.gold_krw) : (prev ? Number(prev.gold_krw) : null);
+    const prevKrw = prevCloseFor(ref, latest, prev);
+    const chgMain = changeFromPrevClose(goldKrw, prevKrw);
     const krxActual = ref ? (ref.krx_price !== undefined ? ref.krx_price : ref.krx_actual) : null;
     const theoryPrice = ref ? (ref.theoretical_price !== undefined ? ref.theoretical_price : null) : Number(latest.gold_krw_theory !== undefined && latest.gold_krw_theory !== null ? latest.gold_krw_theory : latest.gold_krw);
     const premiumPct = ref ? (ref.premium_pct !== undefined && ref.premium_pct !== null ? ref.premium_pct : null) : null;
@@ -252,8 +250,8 @@ export async function onRequestGet(context) {
         gold_krw: goldKrw, prev_gold_krw: prevKrw,
         last_close_krw: latest ? Number(latest.gold_krw) : null,
         last_close_date: latest ? latest.trade_date : null,
-        change_krw: prevKrw ? goldKrw - prevKrw : null,
-        change_pct: prevKrw ? round2((goldKrw / prevKrw - 1) * 100) : null,
+        change_krw: chgMain.change_krw,
+        change_pct: chgMain.change_pct,
         as_of_date: ref ? ref.trade_date : latest.trade_date,
         price_as_of: ref ? ref.price_as_of : latest.trade_date,
         price_as_of_is_date: ref ? ref.source_kind === 'daily_close' : true,

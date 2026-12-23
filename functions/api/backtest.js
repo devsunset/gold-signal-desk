@@ -1,7 +1,7 @@
 // 백테스트(과거 참고) API — 과거 1년 데이터로 4대 전략 + 리스크 안전장치 참고 시뮬레이션
 import {
   VERSION, DEFAULT_INITIAL_CAPITAL, DEFAULT_RISK_RULES, STRATEGY_IDS,
-  normalizeRules, kstIso, jsonResponse, errorResponse, readSettings,
+  normalizeRules, kstIso, jsonResponse, serverError, readSettings,
 } from '../_lib/domain.js';
 
 export async function onRequestGet(context) {
@@ -12,8 +12,8 @@ export async function onRequestGet(context) {
       env.DB.prepare("SELECT * FROM backtest_runs WHERE run_id = 'default'"),
       env.DB.prepare("SELECT * FROM backtest_strategy_results WHERE run_id = 'default'"),
       env.DB.prepare("SELECT strategy_id, trade_date, equity_krw FROM backtest_equity_curve WHERE run_id = 'default' ORDER BY trade_date ASC"),
-      env.DB.prepare("SELECT * FROM backtest_trades WHERE run_id = 'default' ORDER BY strategy_id ASC, seq ASC"),
-      env.DB.prepare('SELECT trade_date, gold_krw, quant_score, vol20_pct FROM daily_prices ORDER BY trade_date ASC'),
+      env.DB.prepare("SELECT * FROM backtest_trades WHERE run_id = 'default' ORDER BY trade_date ASC, strategy_id ASC, seq ASC"),
+      env.DB.prepare('SELECT trade_date, gold_krw, quant_score, vol20_pct FROM daily_prices WHERE is_trading_day = 1 ORDER BY trade_date ASC'),
       env.DB.prepare('SELECT * FROM risk_rules LIMIT 1'),
     ]);
     const r = (i) => res[i].results || [];
@@ -62,6 +62,7 @@ export async function onRequestGet(context) {
 
     let params = null;
     try { params = runRow ? JSON.parse(runRow.params_json || '{}') : null; } catch (e) { params = null; }
+    const pauseResumeDays = params && params.pause_resume_days !== undefined ? Number(params.pause_resume_days) : 10;
 
     return jsonResponse({
       ok: true, version: VERSION, kstNow: kstIso(),
@@ -81,6 +82,7 @@ export async function onRequestGet(context) {
         fee_guard_margin_pct: runRow ? Number(runRow.fee_guard_margin_pct) : 1.0,
         take_profit_pct: runRow ? Number(runRow.take_profit_pct) : 5.0,
         stop_loss_pct: runRow ? Number(runRow.stop_loss_pct) : 3.0,
+        pause_resume_days: Number.isFinite(pauseResumeDays) ? pauseResumeDays : 10,
         slippage_enabled: settings.slippage_enabled,
         slippage_pct: settings.slippage_pct,
         slippage_min_krw: settings.slippage_min_krw,
@@ -88,6 +90,6 @@ export async function onRequestGet(context) {
       },
     });
   } catch (e) {
-    return errorResponse('BACKTEST_FAILED', String(e && e.message || e), 500);
+    return serverError('BACKTEST_FAILED', e);
   }
 }

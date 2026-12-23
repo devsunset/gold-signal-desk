@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from typing import Iterable, Sequence
 
@@ -13,30 +14,37 @@ from typing import Iterable, Sequence
 DEFAULT_ACCOUNT_ID = "a7cd439be88426f1740276d189c61b0c"
 DEFAULT_D1_DATABASE_ID = "1ef97744-1797-4f8e-b032-f264d6eb0a91"  # gold-signal-desk-db (env D1_DATABASE_ID 우선)
 
+# Cloudflare D1 은 한 SQL 문에 바인딩 파라미터를 최대 100개까지만 허용한다.
+# (초과 시 400 "too many SQL variables" / code 7500) — multi_insert 청크 크기를 이 한도에 맞춘다.
+D1_MAX_BOUND_PARAMS = 100
 
-def sql_literal(v) -> str:
-    if v is None:
-        return "NULL"
-    if isinstance(v, bool):
-        return "1" if v else "0"
-    if isinstance(v, (int, float)):
-        if isinstance(v, float) and (v != v or v in (float("inf"), float("-inf"))):
-            return "NULL"
-        return repr(v) if isinstance(v, float) else str(int(v))
-    s = str(v).replace("'", "''")
-    return "'" + s + "'"
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _quote_ident(name: str) -> str:
+    """테이블·컬럼 식별자 검증 후 인용 — 식별자는 코드 상수만 허용한다."""
+    if not isinstance(name, str) or not _IDENT_RE.match(name):
+        raise ValueError(f"invalid SQL identifier: {name!r}")
+    return f'"{name}"'
+
+
+def multi_insert_sql(table: str, columns: Sequence[str], row_count: int, ignore: bool = False) -> str:
+    """다중 행 INSERT 문 — 값은 전부 `?` 파라미터 바인딩(문자열 결합 SQL 0건)."""
+    cols = ", ".join(_quote_ident(c) for c in columns)
+    row_ph = "(" + ", ".join("?" for _ in columns) + ")"
+    verb = "INSERT OR IGNORE" if ignore else "INSERT OR REPLACE"
+    return f"{verb} INTO {_quote_ident(table)} ({cols}) VALUES " + ", ".join(row_ph for _ in range(row_count)) + ";"
 
 
 def insert_or_replace_sql(table: str, columns: Sequence[str], rows: Iterable[Sequence]) -> str:
-    cols = ", ".join(f'"{c}"' for c in columns)
-    vals = ",".join("(" + ",".join(sql_literal(v) for v in row) + ")" for row in rows)
-    return f'INSERT OR REPLACE INTO "{table}" ({cols}) VALUES {vals};'
+    """(하위 호환 이름) 파라미터 바인딩 multi-row INSERT SQL — 값은 execute(sql, params) 로 전달한다."""
+    rows = list(rows)
+    return multi_insert_sql(table, columns, len(rows), ignore=False)
 
 
 def insert_or_ignore_sql(table: str, columns: Sequence[str], rows: Iterable[Sequence]) -> str:
-    cols = ", ".join(f'"{c}"' for c in columns)
-    vals = ",".join("(" + ",".join(sql_literal(v) for v in row) + ")" for row in rows)
-    return f'INSERT OR IGNORE INTO "{table}" ({cols}) VALUES {vals};'
+    rows = list(rows)
+    return multi_insert_sql(table, columns, len(rows), ignore=True)
 
 
 class Store:
@@ -103,11 +111,24 @@ class Store:
     def multi_insert(self, table: str, columns: Sequence[str], rows: Iterable[Sequence], chunk: int = 40,
                      ignore: bool = False) -> int:
         rows = list(rows)
+        cols = list(columns)
+        if not cols:
+            raise ValueError("multi_insert: columns 가 비어 있습니다")
+        if len(cols) > D1_MAX_BOUND_PARAMS:
+            raise ValueError(f"multi_insert: 컬럼 수({len(cols)})가 D1 바인딩 파라미터 한도({D1_MAX_BOUND_PARAMS})를 넘습니다")
+        # D1 바인딩 파라미터 한도(문장당 100개)를 넘지 않도록 문장당 행 수를 자동으로 줄인다.
+        step = max(1, min(int(chunk), D1_MAX_BOUND_PARAMS // len(cols)))
         total = 0
-        for i in range(0, len(rows), chunk):
-            part = rows[i:i + chunk]
-            sql = (insert_or_ignore_sql if ignore else insert_or_replace_sql)(table, columns, part)
-            self.execute(sql)
+        for i in range(0, len(rows), step):
+            part = rows[i:i + step]
+            if not part:
+                continue
+            for row in part:
+                if len(row) != len(cols):
+                    raise ValueError(f"multi_insert: column/value length mismatch ({len(cols)} vs {len(row)})")
+            sql = multi_insert_sql(table, cols, len(part), ignore=ignore)
+            params = [v for row in part for v in row]
+            self.execute(sql, params)
             total += len(part)
         return total
 

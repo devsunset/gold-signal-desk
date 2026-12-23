@@ -6,6 +6,8 @@ name: gold-signal-desk daily pipeline
 #   15:08 KST (06:08 UTC)       trade      — 15:10 마감 20분 전 최종 판단·체결 (마감 15:30 전, 슬리피지 반영)
 #   15:43 KST (06:43 UTC)       settle     — 15:45 장마감 종가 정산 · 예측 적중 정산
 # cron 은 Best-effort 로 수 분 지연될 수 있어 앞 단계들을 몇 분 앞당겨 둡니다.
+# KRX 휴장일·주말에는 파이프라인이 holiday 로그만 남기고 정상 종료(exit 0)합니다.
+# 치명 오류(시세 조회 실패 등)는 collect_and_predict.py 가 exit 1 로 끝나 이 워크플로가 빨간불(실패)로 표합니다 — 조용한 초록불 금지.
 on:
   schedule:
     - cron: '23 23 * * 0-4'   # 월~금 08:23 KST (장전 예측)
@@ -56,6 +58,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: |
+          set -euo pipefail
           JOB="${{ github.event.inputs.job }}"
           case "${{ github.event.schedule }}" in
             "23 23 * * 0-4") JOB="premarket" ;;

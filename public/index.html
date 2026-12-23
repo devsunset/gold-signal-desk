@@ -3,55 +3,58 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>GOLD SIGNAL DESK — KRX 금 1g 시그널 데스크</title>
-  <meta name="description" content="KRX 금 1g 현물 가상 모의투자·포워드 테스트·거시/뉴스 리서치 데스크. 투자 조언이 아니며 실제 자동 주문 기능이 없습니다.">
-  <meta name="theme-color" content="#ffffff">
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1.0.0-redesign">
+  <title>GOLD SIGNAL DESK — KRX 금 1g 자동매매 시그널 데스크</title>
+  <meta name="description" content="KRX 금 99.99% 1g 실제 체결가 기반 자동매매(포워드 테스트) 시그널 데스크 — 매일 08:30 예측·09:40 체크·15:10 체결·15:45 정산. 투자 조언이 아니며 실제 주문 기능이 없습니다.">
+  <meta name="theme-color" id="theme-color" content="#f6f7f9">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1.2.0">
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1.2.0">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=1.2.0">
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-  <link rel="stylesheet" href="/styles.css?v=1.0.0-redesign">
+  <link rel="stylesheet" href="/styles.css?v=1.2.0">
 </head>
 <body>
 <div id="app">
   <header class="site-header">
     <div class="header-inner">
-      <a class="header-brand" href="#desk" aria-label="GOLD SIGNAL DESK 데스크">
-        <span class="wordmark-dot" aria-hidden="true"></span>
-        <span class="wordmark">GOLD SIGNAL DESK</span>
-      </a>
+      <div class="header-top">
+        <a class="header-brand" href="#desk" aria-label="GOLD SIGNAL DESK 데스크">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="wordmark">GOLD SIGNAL DESK</span>
+        </a>
+        <div class="header-right">
+          <span id="clock" class="clock" aria-live="off">--:--:-- KST</span>
+          <span id="market-pill" class="market-state is-closed" title="장 상태"><i class="dot" aria-hidden="true"></i><span class="ms-label">장 상태</span></span>
+          <span id="auth-area"></span>
+          <button id="theme-toggle" class="theme-btn" type="button" aria-label="다크 모드 전환">다크</button>
+        </div>
+      </div>
       <nav class="tabs" role="tablist" aria-label="주요 메뉴">
-        <div class="tabs-inner" id="tabs">
-          <button class="tab" type="button" role="tab" data-tab="desk" aria-selected="true">데스크</button>
-          <button class="tab" type="button" role="tab" data-tab="forward" aria-selected="false">포워드 리더보드</button>
-          <button class="tab" type="button" role="tab" data-tab="portfolio" aria-selected="false">모의투자</button>
-          <button class="tab" type="button" role="tab" data-tab="backtest" aria-selected="false">백테스트</button>
-          <button class="tab" type="button" role="tab" data-tab="news" aria-selected="false">뉴스</button>
+        <div class="tabs-inner" id="tabs" role="presentation">
+          <button class="tab" type="button" role="tab" id="tab-desk" aria-controls="view" data-tab="desk" aria-selected="true">데스크</button>
+          <button class="tab" type="button" role="tab" id="tab-forward" aria-controls="view" data-tab="forward" aria-selected="false">자동매매</button>
+          <button class="tab" type="button" role="tab" id="tab-backtest" aria-controls="view" data-tab="backtest" aria-selected="false">백테스트</button>
+          <button class="tab" type="button" role="tab" id="tab-news" aria-controls="view" data-tab="news" aria-selected="false">뉴스</button>
+          <button class="tab" type="button" role="tab" id="tab-portfolio" aria-controls="view" data-tab="portfolio" aria-selected="false">체험</button>
         </div>
       </nav>
-      <div class="header-right">
-        <span id="clock" class="clock" aria-live="off">--:--:-- KST</span>
-        <span id="market-pill" class="market-state is-closed" title="장 상태"><i class="dot" aria-hidden="true"></i><span class="ms-label">장 상태 확인 중</span></span>
-        <button id="theme-toggle" class="theme-btn" type="button" aria-label="다크 모드 전환">다크</button>
-      </div>
     </div>
   </header>
 
-  <main id="view" class="view" aria-live="polite">
+  <main id="view" class="view" role="tabpanel" aria-labelledby="tab-desk" tabindex="-1">
     <div class="loading"><span class="spinner"></span> 데스크를 불러오는 중…</div>
   </main>
 
   <footer class="footer">
     <div class="footer-inner">
-      <div class="disc">본 서비스는 실제 케이뱅크·NH투자증권 계좌 자동 주문 기능이 없는 가상 모의투자·전략 검증용 데스크입니다. 투자 조언이 아니며, 투자 판단과 손익의 책임은 투자자 본인에게 있습니다.</div>
-      <div>거래 규칙: KRX 금시장 1g 현물 · 정수 g 단위 · 10원 호가 · 수수료 매수/매도 각 0.22%(VAT 포함, 왕복 0.44%) · 매매차익 비과세 · 실물 인출 시 부가세 10% 별도 · 장 운영 평일 09:00~15:30 KST · 하루 최대 1회 (애매하면 관망·매매 없음).</div>
-      <div>시세·데이터: Yahoo Finance 공개 API(GC=F, USD/KRW, DX-Y.NYB, ^TNX, ^VIX)와 Google News RSS 기반. KRX 공개 시세 조회가 불가해 1g 가격은 이론 환산가(10원 호가 반올림)로 표시하며 실제 KRX 체결가와 괴리율이 있을 수 있습니다. 과거 백테스트는 '백테스트' 탭의 참고용이며, 메인 리더보드는 2026-12-22 개시 이후 매일 쌓이는 실전 포워드 테스트 기록입니다.</div>
-      <div class="foot-brand"><b>GOLD SIGNAL DESK</b> · v1.0.0</div>
+      <div>가상 모의투자·전략 검증용 · 투자 조언 아님 · 실제 주문 기능 없음 · 과거 백테스트는 참고용</div>
+      <div>시세: 네이버 증권 KRX 금시장 금 99.99% 1g 실제 체결가 + Yahoo Finance 이론 환산(GC=F × USD/KRW ÷ 31.1034768) · 뉴스: Google News RSS · <span class="foot-brand">GOLD SIGNAL DESK v1.2.0</span></div>
     </div>
   </footer>
 
-  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <div id="toast-root" class="toast-root" role="status" aria-live="polite"></div>
   <div id="modal-root"></div>
 </div>
-<script type="module" src="/app.js?v=1.0.0-redesign"></script>
+<script type="module" src="/app.js?v=1.2.0"></script>
 </body>
 </html>

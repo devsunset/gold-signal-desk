@@ -7,6 +7,8 @@ export const FEE_PCT = 0.22;
 export const ROUNDTRIP_PCT = 0.44;
 export const EXPECTED_MOVE_MULT = 0.8;
 export const EXPECTED_HORIZON_DAYS = 5;
+// 단순 AI 신호 봇: 관망 구간(±15) 안의 미세 신호로는 거래하지 않는다(횡보장 수수료 촐사 방지).
+export const AI_SIGNAL_BAND = 15.0;
 export const DEFAULT_INITIAL_CAPITAL = 10000000;
 export const DEFAULT_FEE_GUARD_MARGIN_PCT = 1.0;
 export const DEFAULT_TAKE_PROFIT_PCT = 5.0;
@@ -82,6 +84,60 @@ export function sellProceeds(grams, fillPrice) {
   return { gross, fee, proceeds: gross - fee };
 }
 
+// ---------------------------------------------------------------------------
+// 손익분기 (실제 호가·수수료 반올림 반영) — functions/_lib/domain.js · scripts/gold_core.py 와 동일 규칙
+// ---------------------------------------------------------------------------
+function beSettings(settings) {
+  const s = settings || {};
+  return {
+    enabled: s.slippage_enabled !== undefined ? !!s.slippage_enabled : DEFAULT_SLIPPAGE_ENABLED,
+    pct: s.slippage_pct !== undefined ? Number(s.slippage_pct) : DEFAULT_SLIPPAGE_PCT,
+    minKrw: s.slippage_min_krw !== undefined ? Number(s.slippage_min_krw) : DEFAULT_SLIPPAGE_MIN_KRW,
+  };
+}
+
+/** 평단(1g당, 수수료·매수 슬리피지 포함) 이상이 되는 최소 매도 기준가(10원 호가). */
+export function breakEvenSellRef(avgCostPerGram, settings = {}) {
+  const avg = Number(avgCostPerGram) || 0;
+  if (avg <= 0) return null;
+  const { enabled, pct, minKrw } = beSettings(settings);
+  let ref = ceilTick(avg);
+  for (let i = 0; i < 400; i += 1) {
+    const { fill } = slippageAdjust(ref, 'sell', enabled, pct, minKrw);
+    const { proceeds } = sellProceeds(1, fill);
+    if (proceeds >= avg) return ref;
+    ref += TICK;
+  }
+  return null;
+}
+
+/** 현재 기준가에서 1g 매수 직후 본전이 되는 실제 매도 기준가와 상승률(%) */
+export function roundTripBreakEven(refPrice, settings = {}) {
+  const ref = Math.trunc(Number(refPrice) || 0);
+  if (ref <= 0) return null;
+  const { enabled, pct, minKrw } = beSettings(settings);
+  const { fill: buyFill } = slippageAdjust(ref, 'buy', enabled, pct, minKrw);
+  const { total } = buyCost(1, buyFill);
+  const beRef = breakEvenSellRef(total, { slippage_enabled: enabled, slippage_pct: pct, slippage_min_krw: minKrw });
+  if (!beRef) return null;
+  return {
+    ref, buy_fill: buyFill, cost_1g: total,
+    break_even_ref: beRef,
+    rise_pct: Math.round((beRef / ref - 1) * 10000) / 100,
+  };
+}
+
+/** 손익분기 안내 문구 — 데스크·수동 체험·계좌 설정 공통 */
+export function breakEvenText(be, settings = {}) {
+  const { enabled, pct } = beSettings(settings);
+  const total = ROUNDTRIP_PCT + (enabled ? pct * 2 : 0);
+  const feeTxt = enabled ? `수수료 0.44% + 슬리피지 약 ${(total - 0.44).toFixed(2)}%` : '수수료 0.44% (슬리피지 OFF)';
+  if (be && be.break_even_ref) {
+    return `손익분기 매도 기준가 ${Number(be.break_even_ref).toLocaleString('ko-KR')}원 (+${Number(be.rise_pct).toFixed(2)}%) — ${feeTxt} (근사 +${total.toFixed(2)}%) · 10원 호가·수수료 반올림 반영`;
+  }
+  return `손익분기 약 +${total.toFixed(2)}% 상승해야 본전 (${feeTxt}) · 10원 호가·수수료 반올림 반영`;
+}
+
 export function expectedMovePct(score, vol20Pct, mult = EXPECTED_MOVE_MULT) {
   const vol = vol20Pct === null || vol20Pct === undefined ? 1.0 : Number(vol20Pct);
   return Math.round((Math.abs(score) / 100) * vol * Math.sqrt(EXPECTED_HORIZON_DAYS) * mult * 10000) / 10000;
@@ -140,7 +196,18 @@ export function mddPct(series) {
     if (e > peak) peak = e;
     if (peak > 0) { const dd = (e - peak) / peak * 100; if (dd < worst) worst = dd; }
   }
-  return Math.round(-worst * 100) / 100;
+  return Math.max(0, Math.round(-worst * 100) / 100);
+}
+
+/** 최근 window 거래일 구간의 누적 수수료 (tradingDates: 오늘까지의 거래일 배열) */
+export function feeWindowSum(feeHistory, tradingDates, window) {
+  if (!feeHistory || !feeHistory.length) return 0;
+  const w = Math.max(1, Math.trunc(window));
+  const cutoff = tradingDates.length >= w ? tradingDates[tradingDates.length - w] : (tradingDates[0] || null);
+  if (cutoff === null) return 0;
+  let sum = 0;
+  for (const [d, f] of feeHistory) if (d >= cutoff) sum += f;
+  return sum;
 }
 
 export function feeLastWindow(feeHistory, window) {
@@ -229,7 +296,13 @@ export function registerSellOutcome(acct, rules, realizedPnlKrw, isStopLoss = fa
   return events;
 }
 
-export function endOfDayCooldown(acct, cooldownBlockedToday) {
+export function cooldownStartedToday(events) {
+  return (events || []).some((e) => e && e.type === 'COOLDOWN');
+}
+
+export function endOfDayCooldown(acct, cooldownBlockedToday, cooldownStartedTodayFlag = false) {
+  // 오늘 매도로 새 쿨다운이 시작·갱신됐으면 오늘은 차감하지 않는다(이미 쿨다운 중 재손절 시 1거래일 부족 off-by-one 수정)
+  if (cooldownStartedTodayFlag) return;
   if (cooldownBlockedToday && (acct.cooldown_days_left || 0) > 0) acct.cooldown_days_left -= 1;
 }
 
@@ -268,12 +341,13 @@ export function decideAction(strategyId, acct, ctx, params, rules, risk) {
     return null;
   }
   if (strategyId === 'ai_signal') {
+    const buyThr = AI_SIGNAL_BAND + boost;
     if (grams === 0) {
-      if (!blockedBuy && score > boost && cash > 0) {
+      if (!blockedBuy && score > buyThr && cash > 0) {
         return { side: 'buy', budget_krw: Math.trunc(cash * sizeMult), reason: 'signal_buy', note: `복합 스코어 ${score.toFixed(1)} → 매수`, is_stop_loss: false };
       }
-    } else if (score < 0) {
-      return { side: 'sell', grams, reason: 'signal_sell', note: `복합 스코어 ${score.toFixed(1)} < 0 → 매도`, is_stop_loss: false };
+    } else if (score < -AI_SIGNAL_BAND) {
+      return { side: 'sell', grams, reason: 'signal_sell', note: `복합 스코어 ${score.toFixed(1)} < -15 → 매도`, is_stop_loss: false };
     }
     return null;
   }
@@ -353,7 +427,7 @@ function sma(values, idx, window = 20) {
   return s / window;
 }
 
-/** 과거 1년 참고 백테스트 (Python run_backtest 와 동일 규칙) */
+/** 과거 1년 참고 백테스트 (Python run_backtest 와 동일 규칙 — t-1 신호로 t일 체결, 룩어헤드 없음) */
 export function runBacktest(days, opts = {}) {
   const initialCapital = Math.trunc(opts.initial_capital === undefined ? DEFAULT_INITIAL_CAPITAL : opts.initial_capital);
   const params = {
@@ -365,6 +439,8 @@ export function runBacktest(days, opts = {}) {
   const slippagePct = opts.slippage_pct === undefined ? DEFAULT_SLIPPAGE_PCT : Number(opts.slippage_pct);
   const slippageMinKrw = opts.slippage_min_krw === undefined ? DEFAULT_SLIPPAGE_MIN_KRW : Math.trunc(opts.slippage_min_krw);
   const rules = mergeRiskRules(opts.rules);
+  const resumeDays = Math.max(0, Math.trunc(opts.pause_resume_days === undefined ? 10 : Number(opts.pause_resume_days)));
+  const dates = days.map((d) => String(d.date));
   const prices = days.map((d) => Number(d.price));
   const results = {}, equityCurves = {}, tradesByStrategy = {};
 
@@ -374,49 +450,65 @@ export function runBacktest(days, opts = {}) {
     const curve = [];
     const feeHistory = [];
     const isManaged = STRATEGY_BY_ID[sid].riskManaged;
-    let pauseMeta = { code: null, reason: null, at: null };
-    let permanentlyPaused = false;
+    let pausedAtI = null;
+    let pausedCode = null;
+    let hadPause = false;
+    let pauseMeta = { code: null, reason: null, at: null, resumed_at: null, resume_count: 0 };
 
     for (let i = 0; i < days.length; i += 1) {
       const d = days[i];
       const price = Math.trunc(d.price);
-      const score = Number(d.quant_score || 0);
-      const vol = d.vol20_pct;
-      const eMove = expectedMovePct(score, vol);
-      const dayRet = i > 0 ? (prices[i] / prices[i - 1] - 1) * 100 : 0;
-      const sma20 = sma(prices, i, 20);
+      // look-ahead 제거: t일 판단에는 t-1일까지의 정보만 사용 (i === 0 은 신호 없음)
+      let score = 0, eMove = 0, dayRet = 0, sma20 = null;
+      if (i >= 1) {
+        const prevDay = days[i - 1];
+        score = Number(prevDay.quant_score || 0);
+        eMove = expectedMovePct(score, prevDay.vol20_pct);
+        dayRet = i >= 2 ? (prices[i - 1] / prices[i - 2] - 1) * 100 : 0;
+        sma20 = sma(prices, i - 1, 20);
+      }
       const ctx = { score, expected_move_pct: eMove, price, day_ret_pct: dayRet, sma20, open_overheat: false };
       let risk, cooldownBlockedToday = false;
       if (isManaged) {
-        if (permanentlyPaused) {
+        if (pausedAtI !== null && String(pausedCode || '').startsWith('CIRCUIT') && resumeDays > 0 && (i - pausedAtI) >= resumeDays) {
+          const eqResume = marketValue(acct, price);
+          acct.risk_baseline_equity = Number(eqResume);
+          acct.peak_equity = Number(eqResume);
+          acct.defensive = 0; acct.fee_brake = 0; acct.cooldown_days_left = 0; acct.consecutive_stops = 0;
+          pausedAtI = null; pausedCode = null;
+          pauseMeta.resumed_at = dates[i];
+          pauseMeta.resume_count = (pauseMeta.resume_count || 0) + 1;
+        }
+        if (pausedAtI !== null) {
           risk = { paused: true, blocked_buy: true, defensive: false, fee_brake: false, liquidate: false, cooldown_active: false };
         } else {
           const equityNow = marketValue(acct, price);
-          const feesWin = feeLastWindow(feeHistory, Number(rules.fee_window_days));
-          risk = evaluateRisk(acct, rules, equityNow, acct.peak_equity || initialCapital, feesWin, Boolean(acct.fee_brake), Boolean(acct.defensive));
+          const feesWin = feeWindowSum(feeHistory, dates.slice(0, i + 1), Number(rules.fee_window_days));
+          risk = evaluateRisk(acct, rules, equityNow, acct.peak_equity || initialCapital, feesWin, Boolean(acct.fee_brake), Boolean(acct.defensive), acct.risk_baseline_equity);
           cooldownBlockedToday = Boolean(risk.cooldown_active);
           if (risk.circuit_triggered || risk.pause_code === 'MANUAL') {
-            permanentlyPaused = true;
-            pauseMeta = { code: risk.pause_code, reason: risk.pause_reason, at: d.date };
-            acct.fee_brake = risk.fee_brake ? 1 : 0;
-            acct.defensive = risk.defensive ? 1 : 0;
-          } else {
-            acct.fee_brake = risk.fee_brake ? 1 : 0;
-            acct.defensive = risk.defensive ? 1 : 0;
+            pausedAtI = i; pausedCode = risk.pause_code; hadPause = true;
+            pauseMeta = { code: risk.pause_code, reason: risk.pause_reason, at: dates[i], resumed_at: null, resume_count: pauseMeta.resume_count || 0 };
           }
+          acct.fee_brake = risk.fee_brake ? 1 : 0;
+          acct.defensive = risk.defensive ? 1 : 0;
         }
       } else {
         risk = { paused: false, blocked_buy: false, defensive: false, fee_brake: false, liquidate: false, cooldown_active: false };
       }
       const action = decideAction(sid, acct, ctx, params, rules, risk);
       const trade = executeAction(acct, action, price, slippageEnabled, slippagePct, slippageMinKrw);
+      let cooldownStartedFlag = false;
       if (trade) {
         trade.date = d.date;
         trades.push(trade);
         feeHistory.push([d.date, trade.fee_krw]);
-        if (trade.side === 'sell' && isManaged) registerSellOutcome(acct, rules, trade.realized_pnl_krw, Boolean(trade.is_stop_loss));
+        if (trade.side === 'sell' && isManaged) {
+          const evs = registerSellOutcome(acct, rules, trade.realized_pnl_krw, Boolean(trade.is_stop_loss));
+          cooldownStartedFlag = cooldownStartedToday(evs);
+        }
       }
-      if (isManaged) endOfDayCooldown(acct, cooldownBlockedToday);
+      if (isManaged) endOfDayCooldown(acct, cooldownBlockedToday, cooldownStartedFlag);
       const equity = marketValue(acct, price);
       acct.peak_equity = Math.max(Number(acct.peak_equity || initialCapital), Number(equity));
       curve.push({ date: d.date, equity });
@@ -435,7 +527,7 @@ export function runBacktest(days, opts = {}) {
       net_profit_krw: netProfit, return_pct: retPct, total_fees_krw: acct.total_fees_krw,
       trade_count: acct.trade_count, win_rate_pct: winRate, mdd_pct: mddPct(eq),
       final_grams: acct.grams, final_cash_krw: acct.cash_krw,
-      paused_during_test: permanentlyPaused, pause_meta: pauseMeta.code ? pauseMeta : null,
+      paused_during_test: hadPause, pause_meta: hadPause ? pauseMeta : null,
     };
     equityCurves[sid] = curve;
     tradesByStrategy[sid] = trades;
@@ -446,7 +538,7 @@ export function runBacktest(days, opts = {}) {
     results[sid].excess_vs_hold_krw = results[sid].final_value - results.buy_hold.final_value;
   }
   return {
-    params: { initial_capital: initialCapital, ...params, slippage_enabled: slippageEnabled, slippage_pct: slippagePct, slippage_min_krw: slippageMinKrw },
+    params: { initial_capital: initialCapital, ...params, slippage_enabled: slippageEnabled, slippage_pct: slippagePct, slippage_min_krw: slippageMinKrw, pause_resume_days: resumeDays },
     start_date: days.length ? days[0].date : null,
     end_date: days.length ? days[days.length - 1].date : null,
     trading_days: days.length,

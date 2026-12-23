@@ -1,8 +1,10 @@
-// 포워드 테스트 데이터 로더 — 실전 포워드(오늘부터 앞으로 쌓이는 기록) 계산
+// 포워드(자동매매) 테스트 데이터 로더 — 오늘부터 앞으로 쌓이는 자동매매 기록 계산
 import {
   STRATEGY_IDS, MANAGED_IDS, STRATEGY_META, STATUS_LABELS, SCHEDULE,
-  normalizeRules, mddPct, kstDateStr, marketStatus, readSettings, VERSION,
+  normalizeRules, mddPct, kstDateStr, marketStatus, readSettings, VERSION, nextPredictionDate,
+  krxHolidayName,
 } from './domain.js';
+import { loadReferencePrice } from './price.js';
 
 async function bq(env, items) {
   const stmts = items.map(([sql, params = []]) => env.DB.prepare(sql).bind(...params));
@@ -12,10 +14,29 @@ async function bq(env, items) {
 
 function round2(n) { return Math.round(Number(n || 0) * 100) / 100; }
 
+/** KRX 거래일 여부(평일이고 공휴일 아님) */
+export function isKrxTradingDate(ds) {
+  const s = String(ds || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const dow = new Date(`${s}T00:00:00Z`).getUTCDay();
+  return dow !== 0 && dow !== 6 && !krxHolidayName(s);
+}
+
+/**
+ * 수수료 브레이크 창(최근 N거래일)에 쓸 거래일 목록 — 완료 스냅샷 거래일 + 오늘(거래일일 때만).
+ * 오늘이 주말·휴장일이면 목록에 넣지 않는다. 휴장일을 끼워 넣으면 창이 가장 오래된 거래일을
+ * 하루 일찍 밀어내는 경계 버그(휴장일 낀 경우)가 생기므로 거래일만 담는다.
+ */
+export function feeWindowTradingDates(dates, today) {
+  const set = new Set((dates || []).map((d) => String(d)));
+  if (isKrxTradingDate(today)) set.add(String(today));
+  return [...set].sort();
+}
+
 export async function loadCore(env) {
   const today = kstDateStr();
   const [
-    accounts, snapRows, ruleRows, settings, sellRows, feeWinRows, latestPriceRows, eventRows,
+    accounts, snapRows, ruleRows, settings, sellRows, feeRows, eventRows, ref,
   ] = await Promise.all([
     bq(env, [['SELECT * FROM forward_accounts', []]]).then((x) => x[0]),
     bq(env, [['SELECT strategy_id, trade_date, equity_krw, cash_krw, grams, price_krw, daily_return_pct, cum_return_pct FROM forward_daily_snapshots ORDER BY trade_date ASC, strategy_id ASC', []]]).then((x) => x[0]),
@@ -23,11 +44,9 @@ export async function loadCore(env) {
     readSettings(env),
     bq(env, [[`SELECT strategy_id, COUNT(*) AS n, SUM(CASE WHEN realized_pnl_krw > 0 THEN 1 ELSE 0 END) AS w
                FROM forward_trades WHERE side = 'sell' GROUP BY strategy_id`, []]]).then((x) => x[0]),
-    bq(env, [[`SELECT strategy_id, SUM(fee_krw) AS s FROM forward_trades
-               WHERE trade_date >= COALESCE((SELECT MIN(trade_date) FROM (SELECT DISTINCT trade_date FROM forward_daily_snapshots ORDER BY trade_date DESC LIMIT 20)), '0000-00-00')
-               GROUP BY strategy_id`, []]]).then((x) => x[0]),
-    bq(env, [['SELECT trade_date, gold_krw FROM daily_prices ORDER BY trade_date DESC LIMIT 1', []]]).then((x) => x[0]),
+    bq(env, [['SELECT strategy_id, trade_date, fee_krw FROM forward_trades', []]]).then((x) => x[0]),
     bq(env, [['SELECT * FROM risk_events ORDER BY id DESC LIMIT 25', []]]).then((x) => x[0]),
+    loadReferencePrice(env),
   ]);
 
   const acctBySid = {};
@@ -36,14 +55,26 @@ export async function loadCore(env) {
   for (const r of ruleRows) ruleBySid[r.strategy_id] = normalizeRules(r);
   const commonRules = normalizeRules(ruleRows.find((r) => r.strategy_id === 'fee_guard') || ruleRows[0] || {});
   const sellBySid = {}; sellRows.forEach((r) => { sellBySid[r.strategy_id] = r; });
-  const feeWinBySid = {}; feeWinRows.forEach((r) => { feeWinBySid[r.strategy_id] = Number(r.s || 0); });
 
   const startDate = accounts.length ? accounts[0].start_date : today;
   const dates = [...new Set(snapRows.map((r) => r.trade_date))].sort();
   const latestSnapDate = dates.length ? dates[dates.length - 1] : null;
   const latestSnapPriceRow = [...snapRows].reverse().find((r) => r.trade_date === latestSnapDate);
-  const latestDailyPrice = latestPriceRows.length ? Number(latestPriceRows[0].gold_krw) : null;
-  const price = latestSnapPriceRow ? Number(latestSnapPriceRow.price_krw) : latestDailyPrice;
+  const latestDailyPrice = ref ? Number(ref.price) : (latestSnapPriceRow ? Number(latestSnapPriceRow.price_krw) : null);
+  const price = ref ? Number(ref.price) : latestDailyPrice;
+
+  // 수수료 브레이크 창: 파이프라인(_fees_last_window)과 동일하게 '최근 N거래일(스냅샷 거래일 + 오늘)' 합산
+  // 휴장일(주말·공휴일)인 오늘은 창에 넣지 않는다(거래일 경계 유지).
+  const tradingDates = feeWindowTradingDates(dates, today);
+  const feeWinBySid = {};
+  for (const sid of STRATEGY_IDS) {
+    const w = Math.max(1, Number((ruleBySid[sid] || commonRules).fee_window_days || 20));
+    const winDates = tradingDates.slice(-w);
+    const cutoff = winDates.length ? winDates[0] : today;
+    feeWinBySid[sid] = feeRows
+      .filter((r) => r.strategy_id === sid && String(r.trade_date) >= cutoff && String(r.trade_date) <= today)
+      .reduce((s, r) => s + Number(r.fee_krw || 0), 0);
+  }
 
   // 전략별 스냅샷 시리즈
   const seriesBySid = {};
@@ -167,7 +198,6 @@ export async function loadCore(env) {
     });
   }
 
-  const pendingPredictions = [];
   return {
     start_date: startDate,
     trading_days_completed: tradingDaysCompleted,
@@ -176,6 +206,17 @@ export async function loadCore(env) {
     latest_snapshot_date: latestSnapDate,
     price,
     latest_daily_price: latestDailyPrice,
+    ref,
+    price_meta: ref ? {
+      price: Number(ref.price), price_as_of: ref.price_as_of, price_as_of_is_date: ref.source_kind === 'daily_close',
+      source_kind: ref.source_kind, source_label: ref.source_label, trade_date: ref.trade_date,
+      quote_time: ref.quote_time || null,
+      krx_price: ref.krx_price !== undefined ? ref.krx_price : null,
+      theoretical_price: ref.theoretical_price !== undefined ? ref.theoretical_price : null,
+      premium_pct: ref.premium_pct !== undefined ? ref.premium_pct : null,
+      is_fallback: !!(ref.is_fallback || !ref.krx_price),
+    } : null,
+    next_prediction_date: nextPredictionDate(),
     accounts: STRATEGY_IDS.map((sid) => baseAccounts[sid]).filter(Boolean),
     accountsById: baseAccounts,
     equity_series: equitySeries,
@@ -194,13 +235,15 @@ export async function loadCore(env) {
 
 export async function loadPredictions(env) {
   const today = kstDateStr();
-  const [predRows, countRows, openRows, todayTradeRows] = await Promise.all([
+  const [predRows, countRows, openRows, todayTradeRows, tradeRunRows] = await Promise.all([
     bq(env, [['SELECT * FROM forward_predictions ORDER BY predict_date DESC LIMIT 90', []]]).then((x) => x[0]),
     bq(env, [[`SELECT COUNT(*) AS total, SUM(CASE WHEN evaluated_at IS NOT NULL THEN 1 ELSE 0 END) AS evaluated,
                SUM(CASE WHEN hit = 1 THEN 1 ELSE 0 END) AS hits FROM forward_predictions`, []]]).then((x) => x[0]),
     bq(env, [['SELECT * FROM forward_open_checks ORDER BY trade_date DESC LIMIT 10', []]]).then((x) => x[0]),
     bq(env, [['SELECT strategy_id, COUNT(*) AS n FROM forward_trades WHERE trade_date = ? GROUP BY strategy_id', [today]]]).then((x) => x[0]),
+    bq(env, [["SELECT status, summary FROM pipeline_runs WHERE job = 'trade' AND trade_date = ? ORDER BY id DESC LIMIT 1", [today]]]).then((x) => x[0]),
   ]);
+  const tradeRun = tradeRunRows[0] || null;
   const c = countRows[0] || { total: 0, evaluated: 0, hits: 0 };
   const total = Number(c.total || 0), evaluated = Number(c.evaluated || 0), hits = Number(c.hits || 0);
   const predictions = predRows.map((p) => ({
@@ -233,6 +276,7 @@ export async function loadPredictions(env) {
       open_check: todayOpenCheck,
       trades_today_by_strategy: tradesTodayBy,
       trades_today_total: Object.values(tradesTodayBy).reduce((a, b) => a + b, 0),
+      trade_run_status: tradeRun ? tradeRun.status : null,
     },
   };
 }
@@ -252,14 +296,15 @@ export async function buildForwardPayload(env) {
     composite_score: t.composite_score === null ? null : Number(t.composite_score), price_source: t.price_source,
   }));
   const ms = marketStatus();
-  // 오늘 4단계 진행 상태
+  // 오늘 4단계 진행 상태 (trade 단계는 성공한 trade 실행이 있을 때만 'no_trade')
   const todayPred = preds.today.prediction;
   const todayCheck = preds.today.open_check;
   const snapshotToday = core.equity_series.find((r) => r.date === preds.today.date) || null;
+  const tradeRunOk = preds.today.trade_run_status === 'ok';
   const phases = {
     premarket: todayPred ? 'done' : 'pending',
     open_check: todayCheck ? (todayCheck.status === 'overheated' ? 'overheated' : 'done') : 'pending',
-    trade: preds.today.trades_today_total > 0 ? 'done' : (snapshotToday && todayPred ? 'no_trade' : 'pending'),
+    trade: preds.today.trades_today_total > 0 ? 'done' : (tradeRunOk && todayPred ? 'no_trade' : 'pending'),
     settle: snapshotToday ? 'done' : 'pending',
   };
   return {
@@ -271,7 +316,19 @@ export async function buildForwardPayload(env) {
       status: core.status,
       latest_snapshot_date: core.latest_snapshot_date,
       price: core.price,
+      price_as_of: core.ref ? core.ref.price_as_of : null,
+      price_as_of_is_date: core.ref ? core.ref.source_kind === 'daily_close' : true,
+      source_kind: core.ref ? core.ref.source_kind : null,
+      source_label: core.ref ? core.ref.source_label : null,
+      krx_price: core.ref && core.ref.krx_price !== undefined ? core.ref.krx_price : null,
+      theoretical_price: core.ref && core.ref.theoretical_price !== undefined ? core.ref.theoretical_price : null,
+      premium_pct: core.ref && core.ref.premium_pct !== undefined ? core.ref.premium_pct : null,
+      is_fallback: core.ref ? !!(core.ref.is_fallback || !core.ref.krx_price) : true,
+      next_prediction_date: core.next_prediction_date,
     },
+    price_meta: core.price_meta,
+    settings: core.settings,
+    calendar: { today: core.today, next_prediction_date: core.next_prediction_date, next_trading_day: ms.next_trading_day },
     schedule: core.schedule,
     accounts: core.accounts,
     equity_series: core.equity_series,

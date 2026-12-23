@@ -1,5 +1,5 @@
 // 뉴스·리서치 API — Google News RSS 로 수집한 금·거시 뉴스 (감성 태그·점수·원문 링크)
-import { VERSION, kstIso, jsonResponse, errorResponse } from '../_lib/domain.js';
+import { VERSION, kstIso, jsonResponse, serverError } from '../_lib/domain.js';
 
 function parseKeywords(s) {
   try { const a = JSON.parse(s || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; }
@@ -9,22 +9,31 @@ export async function onRequestGet(context) {
   const { env, request } = context;
   try {
     const url = new URL(request.url);
-    const limit = Math.min(120, Math.max(1, Number(url.searchParams.get('limit') || 80)));
-    const sentiment = url.searchParams.get('sentiment') || 'all';
-    const lang = url.searchParams.get('lang') || 'all';
+    const rawLimit = url.searchParams.get('limit');
+    const parsedLimit = rawLimit === null || rawLimit === '' ? NaN : Number(rawLimit);
+    const limit = Number.isFinite(parsedLimit) ? Math.min(120, Math.max(1, Math.trunc(parsedLimit))) : 80;
+    const sentimentParam = url.searchParams.get('sentiment') || 'all';
+    const sentiment = ['all', 'pos', 'neg', 'neu'].includes(sentimentParam) ? sentimentParam : 'all';
+    const langParam = url.searchParams.get('lang') || 'all';
+    const lang = ['all', 'ko', 'en'].includes(langParam) ? langParam : 'all';
 
     const [newsRes, aggRes, sigRes] = await Promise.all([
       env.DB.prepare('SELECT * FROM news ORDER BY published_at DESC LIMIT 150').all(),
-      env.DB.prepare('SELECT COUNT(*) AS c, MAX(collected_at) AS last FROM news').all(),
+      env.DB.prepare(`SELECT COUNT(*) AS c, MAX(collected_at) AS last,
+                        SUM(CASE WHEN sentiment_score >= 15 THEN 1 ELSE 0 END) AS pos,
+                        SUM(CASE WHEN sentiment_score <= -15 THEN 1 ELSE 0 END) AS neg,
+                        SUM(CASE WHEN sentiment_score > -15 AND sentiment_score < 15 THEN 1 ELSE 0 END) AS neu,
+                        SUM(CASE WHEN lang = 'ko' THEN 1 ELSE 0 END) AS ko,
+                        SUM(CASE WHEN lang = 'en' THEN 1 ELSE 0 END) AS en
+                      FROM news`).all(),
       env.DB.prepare('SELECT news_score, generated_at, news_meta_json FROM market_signal WHERE id = 1').all(),
     ]);
     const rows = newsRes.results || [];
-    const counts = { all: rows.length, pos: 0, neg: 0, neu: 0, ko: 0, en: 0 };
-    for (const n of rows) {
-      const sc = Number(n.sentiment_score || 0);
-      if (sc >= 15) counts.pos += 1; else if (sc <= -15) counts.neg += 1; else counts.neu += 1;
-      if (n.lang === 'ko') counts.ko += 1; else if (n.lang === 'en') counts.en += 1;
-    }
+    const aggRow = aggRes.results?.[0] || {};
+    const counts = {
+      all: Number(aggRow.c || rows.length), pos: Number(aggRow.pos || 0), neg: Number(aggRow.neg || 0),
+      neu: Number(aggRow.neu || 0), ko: Number(aggRow.ko || 0), en: Number(aggRow.en || 0),
+    };
     let items = rows.filter((n) => {
       if (lang !== 'all' && n.lang !== lang) return false;
       const sc = Number(n.sentiment_score || 0);
@@ -35,7 +44,8 @@ export async function onRequestGet(context) {
     }).slice(0, limit);
 
     items = items.map((n) => ({
-      url_hash: n.url_hash, title: n.title, link: n.link, source: n.source,
+      url_hash: n.url_hash, title: n.title, title_ko: (n.title_ko && String(n.title_ko).trim()) || null,
+      link: n.link, source: n.source,
       published_at: n.published_at, query: n.query, lang: n.lang, summary: n.summary,
       sentiment_score: Number(n.sentiment_score || 0), sentiment_label: n.sentiment_label,
       keywords: parseKeywords(n.keywords), collected_at: n.collected_at,
@@ -52,6 +62,6 @@ export async function onRequestGet(context) {
       items,
     });
   } catch (e) {
-    return errorResponse('NEWS_FAILED', String(e && e.message || e), 500);
+    return serverError('NEWS_FAILED', e);
   }
 }

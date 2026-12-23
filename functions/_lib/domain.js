@@ -1,7 +1,9 @@
 // gold-signal-desk — Pages Functions 공용 도메인 규칙 (Cloudflare Pages Functions)
 // 1g 정수 · 10원 호가 · 수수료 0.22%/0.22% · 슬리피지 0.05%(최소 10원) · 하루 최대 1회
+import { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay } from './krx-calendar.js';
 
-export const VERSION = '1.0.0';
+export const VERSION = '1.2.0';
+export { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay };
 
 export const TICK = 10;
 export const FEE_RATE = 0.0022;
@@ -101,40 +103,68 @@ export function kstIso(date = new Date()) {
 export function marketStatus(date = new Date()) {
   const p = kstParts(date);
   const mins = p.hh * 60 + p.mm;
+  const dateStr = kstDateStr(date);
   const weekend = p.dow === 0 || p.dow === 6;
+  const holiday = krxHolidayName(dateStr);
   let open = false, phase, label;
   if (weekend) {
     phase = 'weekend'; label = '주말 휴장';
+  } else if (holiday) {
+    phase = 'holiday'; label = `휴장 — ${holiday}`;
   } else if (mins < 9 * 60) {
     phase = 'preopen'; label = '장 개장 전 (09:00 개장)';
   } else if (mins <= 15 * 60 + 30) {
     open = true; phase = 'open';
     label = mins >= 15 * 60 + 20 ? '장중 · 종가 동시호가 (15:20~15:30)' : '장중 (09:00~15:30)';
   } else {
-    phase = 'closed'; label = '장 마감 (15:30) · 장외';
+    phase = 'closed'; label = '장 마감 (15:30)';
   }
   return {
     open, phase, label,
-    kstNow: kstIso(date), kstDate: kstDateStr(date), kstTime: kstHm(date), weekday: p.dow,
+    is_holiday: !!holiday, holiday: holiday || null,
+    closure_reason: weekend ? '주말' : (holiday || null),
+    next_trading_day: nextKrxTradingDay(dateStr, false),
+    kstNow: kstIso(date), kstDate: dateStr, kstTime: kstHm(date), weekday: p.dow,
   };
 }
 
+/** 다음 장전 예측이 확정될 KRX 거래일(오늘 09:30 이전의 거래일이면 오늘, 아니면 다음 거래일) */
+export function nextPredictionDate(date = new Date()) {
+  const p = kstParts(date);
+  const mins = p.hh * 60 + p.mm;
+  const ds = kstDateStr(date);
+  const weekend = p.dow === 0 || p.dow === 6;
+  const holiday = krxHolidayName(ds);
+  if (!weekend && !holiday && mins < 9 * 60 + 30) return ds;
+  return nextKrxTradingDay(ds, false);
+}
+
 // ---------------------------------------------------------------------------
-// HTTP 응답 헬퍼
+// HTTP 응답 헬퍼 — 동일 오리진 전용 (CORS 와일드카드 제거)
 // ---------------------------------------------------------------------------
-export function jsonResponse(data, status = 200) {
+export const SECURITY_HEADERS = {
+  'Content-Type': 'application/json; charset=utf-8',
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'same-origin',
+  'X-Frame-Options': 'DENY',
+};
+
+export function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'Access-Control-Allow-Origin': '*',
-    },
+    headers: { ...SECURITY_HEADERS, ...(extraHeaders || {}) },
   });
 }
 
 export function errorResponse(code, message, status = 400, extra = {}) {
   return jsonResponse({ ok: false, code, message, ...extra }, status);
+}
+
+/** 500 내부 오류 — 상세 예외 메시지(테이블·SQL 정보 등)는 서버 로그에만 남기고 응답에는 노출하지 않는다. */
+export function serverError(code, e) {
+  try { console.error(`[${code}]`, e && e.stack ? e.stack : e); } catch (_) { /* ignore */ }
+  return jsonResponse({ ok: false, code, message: '서버 내부 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.' }, 500);
 }
 
 // ---------------------------------------------------------------------------
@@ -163,15 +193,15 @@ export async function readSettings(env) {
 
 // 포워드 스케줄 (규칙 시각 / GitHub cron 실행 시각 — cron 은 지연 대비 오프셋)
 export const SCHEDULE = [
-  { key: 'premarket', label: '장전 리서치·예측 확정', ruleTime: '08:30', cronTime: '08:23', desc: '밤사이 뉴스·지표 수집 → 오늘의 신호를 미리 저장 (룩어헤드 차단)' },
-  { key: 'open_check', label: '개장 40분 진정 체크', ruleTime: '09:40', cronTime: '09:40', desc: '08:30 기준가 대비 ±1.5% 이상 급등락이면 추격매수 보류(관망)' },
-  { key: 'trade', label: '최종 판단·체결', ruleTime: '15:10', cronTime: '15:08', desc: '마감 15:30 전 · 하루 최대 1회 (애매하면 관망·매매 없음) · 슬리피지 반영' },
+  { key: 'premarket', label: '장전 리서치·예측 확정', ruleTime: '08:30', cronTime: '08:23', desc: '밤사이 뉴스·지표 수집 → 오늘의 신호를 미리 저장 (룩어헤드 차단 · KRX 휴장일은 건너뜀)' },
+  { key: 'open_check', label: '개장 진정 체크', ruleTime: '09:40', cronTime: '09:40', desc: '08:30 기준가 대비 ±1.5% 이상 급등락이면 추격매수 보류(관망) — 15:10에도 당일 시세로 재평가' },
+  { key: 'trade', label: '최종 판단·체결', ruleTime: '15:10', cronTime: '15:08', desc: '마감 15:30 전 · 하루 최대 1회 · 09:40 가드 재평가(당일 급변 시 보류) · 슬리피지 반영' },
   { key: 'settle', label: '장마감 종가 정산', ruleTime: '15:45', cronTime: '15:43', desc: '종가 기준 자산 스냅샷 · 08:30 예측 적중 여부 정산' },
 ];
 
 export const STRATEGY_META = {
   buy_hold: { name: '단순 보유 · 기준선', badge: '기준선', tagline: '첫 거래일에 전량 매수 후 그대로 보유', riskManaged: false },
-  ai_signal: { name: '단순 AI 신호 봇', badge: '공격형', tagline: '복합 스코어 양수면 매수, 음수면 매도', riskManaged: true },
+  ai_signal: { name: '단순 AI 신호 봇', badge: '공격형', tagline: '복합 스코어 ±15점 밖(매수·매도 신호)일 때만 매수·청산', riskManaged: true },
   fee_guard: { name: '수수료 방어형 봇', badge: '핵심 추천', tagline: '왕복 수수료+안전마진 이상 기대될 때만 진입·청산', riskManaged: true },
   momentum_dca: { name: '분할·모멘텀 봇', badge: '분할형', tagline: '하락 구간 4분할 매수 + 익절/손절/쿨다운', riskManaged: true },
 };
@@ -206,7 +236,57 @@ export function mddPct(series) {
       if (dd < worst) worst = dd;
     }
   }
-  return Math.round((-worst) * 100) / 100;
+  return Math.max(0, Math.round((-worst) * 100) / 100);
+}
+
+// ---------------------------------------------------------------------------
+// 손익분기 (실제 호가·수수료 반올림 반영)
+// ---------------------------------------------------------------------------
+/** 평단(1g당, 수수료·매수 슬리피지 포함) 이상이 되는 최소 매도 기준가(10원 호가). */
+export function breakEvenSellRef(avgCostPerGram, settings = {}) {
+  const avg = Number(avgCostPerGram) || 0;
+  if (avg <= 0) return null;
+  const enabled = settings.slippage_enabled !== undefined ? !!settings.slippage_enabled : DEFAULT_SLIPPAGE_ENABLED;
+  const pct = settings.slippage_pct !== undefined ? Number(settings.slippage_pct) : DEFAULT_SLIPPAGE_PCT;
+  const minKrw = settings.slippage_min_krw !== undefined ? Number(settings.slippage_min_krw) : DEFAULT_SLIPPAGE_MIN_KRW;
+  let ref = ceilTick(avg);
+  for (let i = 0; i < 400; i += 1) {
+    const { fill } = slippageAdjust(ref, 'sell', enabled, pct, minKrw);
+    const { proceeds } = sellProceeds(1, fill);
+    if (proceeds >= avg) return ref;
+    ref += TICK;
+  }
+  return null;
+}
+
+/** 현재 기준가에서 1g 매수 직후 본전이 되는 실제 매도 기준가와 상승률(%) */
+export function roundTripBreakEven(refPrice, settings = {}) {
+  const ref = Math.trunc(Number(refPrice) || 0);
+  if (ref <= 0) return null;
+  const enabled = settings.slippage_enabled !== undefined ? !!settings.slippage_enabled : DEFAULT_SLIPPAGE_ENABLED;
+  const pct = settings.slippage_pct !== undefined ? Number(settings.slippage_pct) : DEFAULT_SLIPPAGE_PCT;
+  const minKrw = settings.slippage_min_krw !== undefined ? Number(settings.slippage_min_krw) : DEFAULT_SLIPPAGE_MIN_KRW;
+  const { fill: buyFill } = slippageAdjust(ref, 'buy', enabled, pct, minKrw);
+  const { total } = buyCost(1, buyFill);
+  const beRef = breakEvenSellRef(total, { slippage_enabled: enabled, slippage_pct: pct, slippage_min_krw: minKrw });
+  if (!beRef) return null;
+  return {
+    ref, buy_fill: buyFill, cost_1g: total,
+    break_even_ref: beRef,
+    rise_pct: Math.round((beRef / ref - 1) * 10000) / 100,
+  };
+}
+
+/** 손익분기 안내 문구 — 데스크·수동 체험·계좌 설정이 같은 실제 기준가·상승률을 표시하도록 통일 */
+export function breakEvenText(be, settings = {}) {
+  const enabled = settings.slippage_enabled !== undefined ? !!settings.slippage_enabled : DEFAULT_SLIPPAGE_ENABLED;
+  const pct = settings.slippage_pct !== undefined ? Number(settings.slippage_pct) : DEFAULT_SLIPPAGE_PCT;
+  const total = frictionPct(pct, enabled);
+  const feeTxt = enabled ? `수수료 0.44% + 슬리피지 약 ${(total - 0.44).toFixed(2)}%` : '수수료 0.44% (슬리피지 OFF)';
+  if (be && be.break_even_ref) {
+    return `손익분기 매도 기준가 ${Number(be.break_even_ref).toLocaleString('ko-KR')}원 (+${Number(be.rise_pct).toFixed(2)}%) — ${feeTxt} (근사 +${total.toFixed(2)}%) · 10원 호가·수수료 반올림 반영`;
+  }
+  return `손익분기 약 +${total.toFixed(2)}% 상승해야 본전 (${feeTxt}) · 10원 호가·수수료 반올림 반영`;
 }
 
 /** 리스크 기준 한 줄 요약 (기본값과 다르면 표시용) */

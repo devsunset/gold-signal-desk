@@ -35,6 +35,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import gold_core as gc  # noqa: E402
+import krx_calendar as krx  # noqa: E402
 from db import Store  # noqa: E402
 
 KST = ZoneInfo("Asia/Seoul")
@@ -46,6 +47,15 @@ YAHOO_SYMBOLS = {
     "us10y": "^TNX",
     "vix": "^VIX",
 }
+
+# KRX 금현물 실거래가 — 네이버 증권 marketindex '국내 금'(KRX 금 99.99% 1kg, 원/g) 공개 JSON.
+#   현재가/전일 종가: https://api.stock.naver.com/marketindex/metals/M04020000
+#   일별 종가 이력 : https://api.stock.naver.com/marketindex/metals/M04020000/prices?page=1&pageSize=60
+# 실제 라이브 응답으로 검증한 공개 엔드포인트(무료·인증키 없음). 실패 시 Yahoo 이론가로 폴백한다.
+NAVER_KRX_GOLD_URL = "https://api.stock.naver.com/marketindex/metals/M04020000"
+NAVER_KRX_GOLD_PRICES_URL = "https://api.stock.naver.com/marketindex/metals/M04020000/prices"
+KRX_HISTORY_PAGE_SIZE = 60
+KRX_HISTORY_MAX_PAGES = 14   # 최대 840거래일(약 3.3년) — 최근 2년 지표 계산에 충분
 
 NEWS_QUERIES = [
     ("ko", "금값 전망 when:7d"),
@@ -178,31 +188,170 @@ def fetch_intraday_last(symbol: str) -> dict | None:
     return {"symbol": symbol, "price": float(price), "ts": int(ts) if ts else int(time.time())}
 
 
+def _parse_krw_int(v) -> int | None:
+    """'155,900' / 155900 같은 원화 정수 문자열·숫자를 int 로 정규화."""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return int(round(v))
+    s = str(v).replace(",", "").strip()
+    if not s:
+        return None
+    try:
+        return int(round(float(s)))
+    except ValueError:
+        return None
+
+
+def fetch_krx_gold_quote() -> dict | None:
+    """KRX 금시장(금 99.99% 1g) 현재가/전일 종가 — 네이버 증권 marketindex JSON.
+
+    장전(PREOPEN)에는 직전 거래일 종가, 장중(OPEN)에는 실시간 체결가, 장후에는 당일 종가가 온다.
+    응답이 없거나 값이 비정상이면 None (호출부에서 Yahoo 이론가로 폴백).
+    """
+    try:
+        j = curl_json(NAVER_KRX_GOLD_URL, retries=2, timeout=15)
+    except Exception as e:  # noqa: BLE001
+        print(f"[krx] 현재가 조회 실패 — 이론가 폴백: {e}", file=sys.stderr)
+        return None
+    if not isinstance(j, dict):
+        return None
+    price = _parse_krw_int(j.get("closePrice"))
+    if not price or price <= 0:
+        return None
+    prev_close = None
+    for it in (j.get("marketIndexTotalInfos") or []):
+        if isinstance(it, dict) and it.get("code") == "lastClosePrice":
+            prev_close = _parse_krw_int(it.get("value"))
+            break
+    ratio = j.get("fluctuationsRatio")
+    try:
+        ratio_f = float(str(ratio).replace(",", "")) if ratio is not None else None
+    except ValueError:
+        ratio_f = None
+    return {
+        "price": price,
+        "prev_close": prev_close,
+        "fluctuations": _parse_krw_int(j.get("fluctuations")),
+        "fluctuations_ratio": ratio_f,
+        "market_status": str(j.get("marketStatus") or ""),
+        "traded_at": j.get("localTradedAt"),
+        "unit": j.get("unit") or "원/g",
+        "name": j.get("name") or "국내 금",
+        "source": "naver_marketindex",
+    }
+
+
+def fetch_krx_gold_daily(max_pages: int = KRX_HISTORY_MAX_PAGES) -> dict[str, int]:
+    """KRX 금시장 일별 종가 {'YYYY-MM-DD': 원/g} — 네이버 증권 marketindex 일별 시세(최신순).
+
+    시가/고가/저가는 0 으로 오고 종가(closePrice)만 제공된다. 실패하면 그때까지 모은 값만 반환.
+    """
+    out: dict[str, int] = {}
+    for page in range(1, max(1, int(max_pages)) + 1):
+        url = f"{NAVER_KRX_GOLD_PRICES_URL}?page={page}&pageSize={KRX_HISTORY_PAGE_SIZE}"
+        try:
+            items = curl_json(url, retries=2, timeout=20)
+        except Exception as e:  # noqa: BLE001
+            print(f"[krx] 일별 시세 {page}페이지 조회 실패: {e}", file=sys.stderr)
+            break
+        if not isinstance(items, list) or not items:
+            break
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            d = str(it.get("localTradedAt") or "")[:10]
+            px = _parse_krw_int(it.get("closePrice"))
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d) and px and px > 0 and d not in out:
+                out[d] = px
+        if len(items) < KRX_HISTORY_PAGE_SIZE:
+            break
+    return out
+
+
+def _krx_status_label(status: str) -> str:
+    s = (status or "").upper()
+    if s == "PREOPEN":
+        return "KRX 전일 종가 (실제 체결가)"
+    if s == "OPEN":
+        return "KRX 금시장 실시간 체결가"
+    if s in ("CLOSE", "POSTCLOSE"):
+        return "KRX 장마감 종가 (실제 체결가)"
+    return "KRX 금시장 실제 체결가"
+
+
 def fetch_live_quote(store: Store | None = None) -> dict:
-    """장중 기준가(이론 환산가, 10원 호가 반올림). 실패 시 최근 일봉 종가로 폴백."""
+    """실시간 기준가 — KRX 실제 체결가(네이버 증권) 우선, 실패 시 Yahoo 이론가 대체 표시.
+
+    반환 dict: price(메인 기준가) · krx_price(실제) · theory_price(이론 환산) · premium_pct · premium_krw ·
+              source · source_label · is_fallback.
+    """
+    now = now_iso()
     g = fetch_intraday_last("GC=F")
     k = fetch_intraday_last("KRW=X")
-    if g and k:
-        price = gc.theory_price_krw(g["price"], k["price"])
-        ts = max(g["ts"], k["ts"])
+    theory = gc.theory_price_krw(g["price"], k["price"]) if (g and k) else None
+    gold_usd = g["price"] if g else None
+    usdkrw = k["price"] if k else None
+    ts = max(g["ts"], k["ts"]) if (g and k) else int(time.time())
+    krx = fetch_krx_gold_quote()
+
+    if krx and krx.get("price"):
+        price = int(krx["price"])
+        prem_pct = round(gc.premium_pct(price, theory), 4) if theory else None
+        prem_krw = int(price - theory) if theory else None
+        status = krx.get("market_status") or ""
+        return {
+            "price": price, "krx_price": price, "theory_price": theory,
+            "premium_pct": prem_pct, "premium_krw": prem_krw,
+            "gold_usd": gold_usd, "usdkrw": usdkrw,
+            "quote_time": now, "quote_hm": now_kst().strftime("%H:%M"),
+            "krx_traded_at": krx.get("traded_at"), "krx_market_status": status,
+            "source": "krx_live", "source_label": _krx_status_label(status),
+            "is_fallback": False, "fetched_at": now,
+        }
+
+    if g and k and theory:
         t_kst = dt.datetime.fromtimestamp(ts, KST)
         return {
-            "price": price, "gold_usd": g["price"], "usdkrw": k["price"],
-            "quote_time": t_kst.isoformat(timespec="seconds"),
-            "quote_hm": t_kst.strftime("%H:%M"),
-            "source": "theoretical_live",
-            "source_label": "이론 환산가 (장중 실시간 스냅샷)",
-            "fetched_at": now_iso(),
+            "price": theory, "krx_price": None, "theory_price": theory,
+            "premium_pct": None, "premium_krw": None,
+            "gold_usd": gold_usd, "usdkrw": usdkrw,
+            "quote_time": t_kst.isoformat(timespec="seconds"), "quote_hm": t_kst.strftime("%H:%M"),
+            "source": "theoretical_live", "source_label": "이론가 대체 표시 (KRX 시세 조회 불가 · Yahoo 이론 환산)",
+            "is_fallback": True, "fetched_at": now,
         }
+
     if store is not None:
-        row = store.query("SELECT trade_date, gold_krw FROM daily_prices ORDER BY trade_date DESC LIMIT 1")
+        try:
+            row = store.query("SELECT trade_date, gold_krw, gold_krw_krx, gold_krw_theory, gold_usd, usdkrw FROM daily_prices WHERE is_trading_day = 1 ORDER BY trade_date DESC LIMIT 1")
+        except Exception:  # noqa: BLE001 — 0003 이전 스키마
+            row = store.query("SELECT trade_date, gold_krw, gold_usd, usdkrw FROM daily_prices ORDER BY trade_date DESC LIMIT 1")
         if row:
+            r = row[0]
+            krx_px = r.get("gold_krw_krx") if hasattr(r, "get") else None
+            th = r.get("gold_krw_theory") if hasattr(r, "get") else None
+            main_px = int(r["gold_krw"])
+            prem = round(gc.premium_pct(krx_px, th), 4) if (krx_px and th) else None
+            if krx_px:
+                label = f"KRX 종가 ({r['trade_date']}) 폴백"
+                return {
+                    "price": main_px, "krx_price": int(krx_px), "theory_price": int(th) if th else None,
+                    "premium_pct": prem, "premium_krw": (main_px - int(th)) if th else None,
+                    "gold_usd": r.get("gold_usd"), "usdkrw": r.get("usdkrw"),
+                    "quote_time": now, "quote_hm": now_kst().strftime("%H:%M"),
+                    "source": "krx_close_fallback", "source_label": label,
+                    "is_fallback": False, "fetched_at": now,
+                }
             return {
-                "price": int(row[0]["gold_krw"]), "gold_usd": None, "usdkrw": None,
-                "quote_time": now_iso(), "quote_hm": now_kst().strftime("%H:%M"),
+                "price": main_px, "krx_price": None, "theory_price": main_px,
+                "premium_pct": None, "premium_krw": None,
+                "gold_usd": r.get("gold_usd"), "usdkrw": r.get("usdkrw"),
+                "quote_time": now, "quote_hm": now_kst().strftime("%H:%M"),
                 "source": "daily_close_fallback",
-                "source_label": f"직전 일봉 종가 ({row[0]['trade_date']}) 폴백",
-                "fetched_at": now_iso(),
+                "source_label": f"이론가 대체 표시 (직전 일봉 종가 {r['trade_date']} 폴백)",
+                "is_fallback": True, "fetched_at": now,
             }
     raise RuntimeError("실시간 시세를 가져오지 못했고 폴백 데이터도 없습니다.")
 
@@ -211,9 +360,14 @@ def fetch_live_quote(store: Store | None = None) -> dict:
 # 일봉 병합 + 지표 + 정량 스코어
 # ---------------------------------------------------------------------------
 def build_daily_rows() -> list[dict]:
-    """최근 2년 일봉 수집 → 지표 계산 → 최근 1년(약 251거래일) 반환."""
+    """최근 2년 일봉 수집 → 지표 계산 → 최근 1년(약 251거래일) 반환. KRX 휴장일은 제외.
+
+    메인 기준가(gold_krw)는 KRX 금시장 실제 종가(gold_krw_krx)를 쓴다.
+    Yahoo 이론기(gold_krw_theory)는 괴리율(premium_pct) 계산과 KRX 실패일 폴백용으로 함께 저장한다.
+    """
     raw = {k: fetch_yahoo_daily(sym, "2y") for k, sym in YAHOO_SYMBOLS.items()}
-    base_dates = sorted(raw["gold_usd"])
+    krx_daily = fetch_krx_gold_daily()   # {'YYYY-MM-DD': 원/g} — 실패 시 비어 있을 수 있음
+    base_dates = sorted(d for d in raw["gold_usd"] if krx.is_trading_day(d))
     aligned = []
     for d in base_dates:
         if d not in raw["usdkrw"]:
@@ -226,10 +380,20 @@ def build_daily_rows() -> list[dict]:
         for k in ("dxy", "us10y", "vix"):
             prior = [x for x in raw[k] if x <= d]
             row[k] = round(float(raw[k][max(prior)]), 4) if prior else None
-        row["gold_krw"] = gc.theory_price_krw(row["gold_usd"], row["usdkrw"])
-        row["gold_krw_krx"] = None
-        row["premium_pct"] = None
-        row["price_source"] = "theoretical"
+        theory = gc.theory_price_krw(row["gold_usd"], row["usdkrw"])
+        krx_px = krx_daily.get(d.isoformat())
+        row["gold_krw_theory"] = theory
+        if krx_px and krx_px > 0:
+            row["gold_krw"] = int(krx_px)
+            row["gold_krw_krx"] = int(krx_px)
+            row["premium_pct"] = round(gc.premium_pct(int(krx_px), theory), 4)
+            row["price_source"] = "krx"
+        else:
+            row["gold_krw"] = theory
+            row["gold_krw_krx"] = None
+            row["premium_pct"] = None
+            row["price_source"] = "theoretical"
+        row["is_trading_day"] = 1
         aligned.append(row)
 
     # 지표 (룩어헤드 없음: 각 행은 그날까지의 데이터만 사용)
@@ -264,9 +428,9 @@ def _pstdev(vals: list[float]) -> float:
 
 def upsert_daily_prices(store: Store, rows: list[dict], now: str) -> int:
     cols = ["trade_date", "gold_usd", "usdkrw", "dxy", "us10y", "vix", "gold_krw", "gold_krw_krx",
-            "premium_pct", "price_source", "mom5_pct", "mom20_pct", "fx10_pct", "dxy10_pct",
-            "us10y_bp", "vol20_pct", "quant_score", "updated_at"]
-    data = [[r.get(c) for c in cols[:-1]] + [now] for r in rows]
+            "gold_krw_theory", "premium_pct", "price_source", "mom5_pct", "mom20_pct", "fx10_pct", "dxy10_pct",
+            "us10y_bp", "vol20_pct", "quant_score", "is_trading_day", "updated_at"]
+    data = [[r.get(c, 1 if c == "is_trading_day" else None) for c in cols[:-1]] + [now] for r in rows]
     return store.multi_insert("daily_prices", cols, data, chunk=40)
 
 
@@ -431,7 +595,9 @@ def build_signal(latest: dict, news_score: float, news_count: int, news_items: l
     slip_on = settings["slippage_enabled"]
     slip_pct = settings["slippage_pct"]
     friction = round(gc.friction_pct(slip_pct, slip_on), 2)
-    fee_edge = round(e - gc.FEE_ROUNDTRIP_PCT, 2)
+    # 표시(소수 둘째 자리)와 같은 반올림 기준으로 초과/미달을 판정("0.00%p · 수수료 초과" 모순 제거)
+    e_r = round(e, 2)
+    fee_edge, passes_fee, passes_friction = gc.fee_pass_flags(e, friction)
     reasons = gc.build_reasons(comp, quant, news_score, parts, ind, code, e,
                                slip_pct, slip_on, news_count)
     return {
@@ -451,8 +617,8 @@ def build_signal(latest: dict, news_score: float, news_count: int, news_items: l
         "fee_roundtrip_pct": gc.FEE_ROUNDTRIP_PCT,
         "fee_edge_pct": fee_edge,
         "friction_pct": friction,
-        "passes_fee": 1 if e > gc.FEE_ROUNDTRIP_PCT else 0,
-        "passes_friction": 1 if e > friction else 0,
+        "passes_fee": passes_fee,
+        "passes_friction": passes_friction,
         "confidence": round(min(100.0, abs(comp)), 1),
         "vol20_pct": vol,
         "reason1": reasons[0], "reason2": reasons[1], "reason3": reasons[2],
@@ -586,6 +752,72 @@ def log_pipeline_run(store: Store, job: str, trade_date: str, status: str, summa
         (job, trade_date, now_iso(), status, json.dumps(summary, ensure_ascii=False)))
 
 
+def holiday_skip_summary(store: Store, job: str, date: str) -> dict | None:
+    """KRX 휴장일(주말·공휴일)이면 holiday 로그만 남기고 건너뛴다. 거래일이면 None."""
+    reason = krx.closure_reason(date)
+    if reason is None:
+        return None
+    summary = {"date": date, "status": "holiday", "holiday": reason, "skipped": True}
+    log_pipeline_run(store, job, date, "holiday", summary)
+    return summary
+
+
+def prune_news(store: Store, keep_days: int = 90) -> int:
+    """뉴스 보존 정책: 최근 keep_days(기본 90일)를 넘긴 기사 정리."""
+    cutoff = (now_kst() - dt.timedelta(days=keep_days)).isoformat(timespec="seconds")
+    rows = store.query("SELECT COUNT(*) AS n FROM news WHERE COALESCE(published_at, collected_at) < ?", (cutoff,))
+    n = int((rows[0]["n"] if rows else 0) or 0)
+    if n > 0:
+        store.execute("DELETE FROM news WHERE COALESCE(published_at, collected_at) < ?", (cutoff,))
+    return n
+
+
+def save_latest_quote(store: Store, price: int, gold_usd, usdkrw, quote_time: str,
+                      source: str, source_label: str,
+                      krx_price=None, theory_price=None, premium_pct=None, krx_traded_at=None) -> None:
+    """기준가 단일 소스(latest_quote, id=1) — 데스크·모의투자·자동매매 현황·리스크가 함께 읽는다.
+
+    price_krw 는 메인 기준가(KRX 실제가, 실패 시 이론가), krx_price 가 NULL 이면 이론가 대체 표시 상태.
+    """
+    ts = now_iso()
+    try:
+        store.execute(
+            """INSERT OR REPLACE INTO latest_quote
+               (id, price_krw, gold_usd, usdkrw, quote_time, source, source_label,
+                krx_price, theory_price, premium_pct, krx_traded_at, fetched_at, updated_at)
+               VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (int(price), gold_usd, usdkrw, quote_time, source, source_label,
+             int(krx_price) if krx_price else None,
+             int(theory_price) if theory_price else None,
+             round(float(premium_pct), 4) if premium_pct is not None else None,
+             krx_traded_at, ts, ts))
+    except Exception as e:  # noqa: BLE001 — 0003 이전 스키마면 기존 컬럼만 저장
+        try:
+            store.execute(
+                """INSERT OR REPLACE INTO latest_quote
+                   (id, price_krw, gold_usd, usdkrw, quote_time, source, source_label, fetched_at, updated_at)
+                   VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (int(price), gold_usd, usdkrw, quote_time, source, source_label, ts, ts))
+        except Exception as e2:  # noqa: BLE001
+            print(f"[quote] latest_quote 저장 건너뜀: {e2 or e}", file=sys.stderr)
+
+
+def save_live_quote_for_step(store: Store, live: dict, step: str) -> None:
+    """fetch_live_quote 결과를 단계별 소스 라벨로 latest_quote 에 저장(폴백 종가면 저장하지 않음)."""
+    if not live or live.get("source") not in ("theoretical_live", "krx_live"):
+        return
+    labels = {
+        "open_check": ("intraday", "KRX 장중 실시간 (개장 체크)" if live.get("krx_price") else "이론가 대체 표시 (개장 체크)"),
+        "trade": ("intraday", "KRX 장중 실시간 (체결 기준)" if live.get("krx_price") else "이론가 대체 표시 (체결 기준)"),
+        "settle": ("close_snapshot", "KRX 장마감 종가 스냅샷" if live.get("krx_price") else "이론가 대체 표시 (장마감)"),
+    }
+    src, label = labels.get(step, ("intraday", live.get("source_label") or "장중 실시간"))
+    save_latest_quote(store, int(live["price"]), live.get("gold_usd"), live.get("usdkrw"),
+                      live.get("quote_time") or now_iso(), src, label,
+                      krx_price=live.get("krx_price"), theory_price=live.get("theory_price"),
+                      premium_pct=live.get("premium_pct"), krx_traded_at=live.get("krx_traded_at"))
+
+
 def store_trade(store: Store, strategy_id: str, trade_date: str, executed_at: str, timing: str,
                 timing_note: str, trade: dict, signal: str | None, composite: float | None,
                 price_source: str | None) -> None:
@@ -608,7 +840,11 @@ def collect_and_store(store: Store) -> dict:
     ts = now_iso()
     rows = build_daily_rows()
     upsert_daily_prices(store, rows, ts)
-    items = collect_news()
+    try:
+        items = collect_news()
+    except Exception as e:  # noqa: BLE001 — 뉴스 소스 일부 실패해도 시세·신호 파이프라인은 계속
+        print(f"[news] 수집 실패 — 이번 주기는 뉴스 없이 진행: {e}", file=sys.stderr)
+        items = []
     upsert_news(store, items)
     news_score = gc.aggregate_news_score(items, ts)
     latest = rows[-1]
@@ -654,9 +890,12 @@ def cmd_init(store: Store, date: str) -> dict:
     # 개시일 기준 스냅샷 (아직 없으면 초기 시드 그대로) — D+0 출발선
     try:
         live = fetch_live_quote(store)
+        save_live_quote_for_step(store, live, "settle")
         price = int(live["price"])
     except Exception:  # noqa: BLE001
         price = int(res["latest"]["gold_krw"])
+        save_latest_quote(store, price, res["latest"].get("gold_usd"), res["latest"].get("usdkrw"),
+                          ts, "premarket", "이론가 대체 표시 (장전)", theory_price=price)
     for st in gc.STRATEGIES:
         sid = st["id"]
         has = store.query("SELECT 1 AS x FROM forward_daily_snapshots WHERE trade_date = ? AND strategy_id = ?", (date, sid))
@@ -680,6 +919,9 @@ def cmd_init(store: Store, date: str) -> dict:
 # JOB: premarket (08:30 KST 장전 예측 확정)
 # ---------------------------------------------------------------------------
 def cmd_premarket(store: Store, date: str) -> dict:
+    skip = holiday_skip_summary(store, "premarket", date)
+    if skip is not None:
+        return skip
     ts = now_iso()
     ensure_forward_accounts(store, date, now=ts)
     ensure_risk_rules(store, now=ts)
@@ -690,6 +932,19 @@ def cmd_premarket(store: Store, date: str) -> dict:
         summary = {"date": date, "status": "already_evaluated_skip"}
         log_pipeline_run(store, "premarket", date, "skip", summary)
         return summary
+    # 장전 기준가 저장: KRX 전일 종가(실제 체결가) 우선, 실패 시 이론가 대체 표시.
+    try:
+        live = fetch_live_quote(store)
+        save_latest_quote(store, int(live["price"]), live.get("gold_usd"), live.get("usdkrw"),
+                          ts, "premarket", live.get("source_label") or "KRX 전일 종가 (실제 체결가)",
+                          krx_price=live.get("krx_price"), theory_price=live.get("theory_price"),
+                          premium_pct=live.get("premium_pct"), krx_traded_at=live.get("krx_traded_at"))
+    except Exception as e:  # noqa: BLE001
+        print(f"[quote] 장전 실시간 시세 실패 — 예측 기준가로 저장: {e}", file=sys.stderr)
+        save_latest_quote(store, int(sig["price_basis"]), res["latest"].get("gold_usd"),
+                          res["latest"].get("usdkrw"), ts, "premarket",
+                          "이론가 대체 표시 (장전)", theory_price=int(sig["price_basis"]))
+    prune_news(store)
     store.execute(
         """INSERT INTO forward_predictions
            (predict_date, generated_at, price_basis, price_basis_source, composite_score, quant_score,
@@ -726,9 +981,26 @@ def cmd_premarket(store: Store, date: str) -> dict:
 # JOB: open_check (09:40 KST 개장 40분 후 진정 체크)
 # ---------------------------------------------------------------------------
 def cmd_open_check(store: Store, date: str) -> dict:
+    skip = holiday_skip_summary(store, "open_check", date)
+    if skip is not None:
+        return skip
     ts = now_iso()
-    live = fetch_live_quote(store)
+    # 당일 첫 체크만 인정(09:40 결과를 뒤늦은 수동 실행이 덮어쓰지 않음). no_prediction 은 예측 생성 후 재실행 허용.
+    prev_oc = store.query("SELECT status, checked_at FROM forward_open_checks WHERE trade_date = ?", (date,))
+    if prev_oc and prev_oc[0]["status"] in ("normal", "overheated"):
+        summary = {"date": date, "status": "already_checked", "existing_status": prev_oc[0]["status"],
+                   "checked_at": prev_oc[0]["checked_at"]}
+        log_pipeline_run(store, "open_check", date, "skip", summary)
+        return summary
+    live = None
+    try:
+        live = fetch_live_quote(store)
+    except Exception as e:  # noqa: BLE001 — 시세 소스 실패 시 상태 기록 후 실패 종료(계좌·체크 테이블 무변경)
+        summary = {"date": date, "status": "error", "error": f"시세 조회 실패: {e}"}
+        log_pipeline_run(store, "open_check", date, "error", summary)
+        return summary
     price = int(live["price"])
+    save_live_quote_for_step(store, live, "open_check")
     settings = get_settings(store)
     threshold = float(settings["open_check_gap_pct"])
     pred = get_prediction(store, date)
@@ -765,18 +1037,28 @@ def cmd_open_check(store: Store, date: str) -> dict:
 # JOB: trade (15:10 KST 장중 체결 — 마감 15:30 전)
 # ---------------------------------------------------------------------------
 def _fees_last_window(store: Store, strategy_id: str, date: str, window: int) -> int:
-    snap_dates = [r["trade_date"] for r in store.query(
-        "SELECT DISTINCT trade_date FROM forward_daily_snapshots ORDER BY trade_date DESC LIMIT ?",
-        (max(1, window - 1),))]
-    cutoff = min(snap_dates + [date]) if snap_dates else date
+    """최근 N거래일(완료 스냅샷 거래일 + 오늘) 창의 누적 수수료 — UI(functions/_lib/forward.js)와 동일 기준.
+
+    휴장일(주말·공휴일)인 date 는 거래일 창에 넣지 않는다(휴장일이 창에 끼면 가장 오래된 거래일이
+    하루 일찍 밀려나는 경계 버그 방지).
+    """
+    w = max(1, int(window))
     rows = store.query(
-        "SELECT COALESCE(SUM(fee_krw), 0) AS s FROM forward_trades WHERE strategy_id = ? AND trade_date >= ?",
-        (strategy_id, cutoff))
-    return int(rows[0]["s"] or 0)
+        "SELECT DISTINCT trade_date FROM forward_daily_snapshots WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT ?",
+        (date, w))
+    dates = [r["trade_date"] for r in rows]
+    if krx.is_trading_day(date):
+        dates.append(date)
+    dates = sorted(set(dates))[-w:]
+    cutoff = dates[0] if dates else date
+    fee_rows = store.query(
+        "SELECT COALESCE(SUM(fee_krw), 0) AS s FROM forward_trades WHERE strategy_id = ? AND trade_date >= ? AND trade_date <= ?",
+        (strategy_id, cutoff, date))
+    return int(fee_rows[0]["s"] or 0)
 
 
 def _sma_context(store: Store, ref_price: int) -> tuple[float | None, float]:
-    rows = store.query("SELECT trade_date, gold_krw FROM daily_prices ORDER BY trade_date DESC LIMIT 20")
+    rows = store.query("SELECT trade_date, gold_krw FROM daily_prices WHERE is_trading_day = 1 ORDER BY trade_date DESC LIMIT 20")
     closes = [int(r["gold_krw"]) for r in reversed(rows)]
     prev_close = closes[-1] if closes else ref_price
     series = (closes[-19:] + [int(ref_price)]) if closes else [int(ref_price)]
@@ -786,8 +1068,15 @@ def _sma_context(store: Store, ref_price: int) -> tuple[float | None, float]:
 
 
 def cmd_trade(store: Store, date: str) -> dict:
+    skip = holiday_skip_summary(store, "trade", date)
+    if skip is not None:
+        return skip
     ts = now_iso()
     settings = get_settings(store)
+    # 같은 날 trade 단계가 이미 성공한 뒤 다시 실행(중복 실행)되면 쿨다운 일수를 두 번 차감하지 않는다.
+    prior_ok = store.query(
+        "SELECT 1 AS x FROM pipeline_runs WHERE job = 'trade' AND trade_date = ? AND status = 'ok' LIMIT 1", (date,))
+    already_ran_today = bool(prior_ok)
     try:
         live = fetch_live_quote(store)
     except Exception as e:  # noqa: BLE001
@@ -795,6 +1084,7 @@ def cmd_trade(store: Store, date: str) -> dict:
         log_pipeline_run(store, "trade", date, "error", summary)
         return summary
     ref_price = int(live["price"])
+    save_live_quote_for_step(store, live, "trade")
     kst_now = now_kst()
     in_session = (kst_now.weekday() < 5) and (dt.time(9, 0) <= kst_now.time() <= dt.time(15, 30))
     timing = "intraday" if in_session else "delayed"
@@ -808,8 +1098,32 @@ def cmd_trade(store: Store, date: str) -> dict:
         log_pipeline_run(store, "trade", date, "skip", summary)
         return summary
 
+    # 09:40 open_check 상태를 맹신하지 않고, 15:10 현재 시세와 08:30 기준가를 다시 비교한다.
+    # (오전 정상 → 오후 급변 시 보류 / 오전 과열 → 오후 진정 시 허용 / open_check 가 없거나 no_prediction 이어도 가드 동작)
     oc = store.query("SELECT status FROM forward_open_checks WHERE trade_date = ?", (date,))
-    open_overheat = bool(oc and oc[0]["status"] == "overheated")
+    oc_status = oc[0]["status"] if oc else None
+    gap_threshold = float(settings.get("open_check_gap_pct") or gc.DEFAULT_OPEN_GAP_GUARD_PCT)
+    basis = int(pred["price_basis"]) or 0
+    gap_now = round((ref_price - basis) / basis * 100, 4) if basis else 0.0
+    if abs(gap_now) >= gap_threshold:
+        open_overheat = True
+        guard_action = "blocked_overheat"
+        guard_side = "급등" if gap_now > 0 else "급락"
+        guard_note = (f"15:10 재평가: 현재 기준가 {ref_price:,}원이 08:30 기준가 {basis:,}원 대비 {gap_now:+.2f}% {guard_side} "
+                      f"(±{gap_threshold:.1f}% 초과) → 오늘 신규 매수 보류")
+    else:
+        open_overheat = False
+        if oc_status == "overheated":
+            guard_action = "allowed_recovered"
+            guard_note = f"15:10 재평가: 오전 과열({oc_status})이었으나 현재 {gap_now:+.2f}%(±{gap_threshold:.1f}% 이내)로 진정 → 매수 허용"
+        elif oc_status in (None, "no_prediction"):
+            guard_action = "allowed_no_open_check"
+            guard_note = f"15:10 재평가: 09:40 체크 기록 없음({oc_status}) — 현재 기준가 대비 {gap_now:+.2f}% (±{gap_threshold:.1f}% 이내)로 매수 허용"
+        else:
+            guard_action = "allowed"
+            guard_note = f"15:10 재평가: 08:30 기준가 대비 {gap_now:+.2f}% (±{gap_threshold:.1f}% 이내) → 매수 허용"
+    guard = {"threshold_pct": gap_threshold, "gap_vs_basis_pct": gap_now, "open_check_status": oc_status,
+             "action": guard_action, "note": guard_note}
     sma20, day_ret = _sma_context(store, ref_price)
 
     actions_summary = []
@@ -825,6 +1139,7 @@ def cmd_trade(store: Store, date: str) -> dict:
             "price": ref_price, "day_ret_pct": day_ret, "sma20": sma20, "open_overheat": open_overheat,
         }
         cooldown_blocked_today = False
+        cooldown_started_flag = False
         if st["risk_managed"]:
             if int(acct.get("paused") or 0):
                 risk = {"paused": True, "blocked_buy": True, "defensive": False, "fee_brake": False,
@@ -835,18 +1150,24 @@ def cmd_trade(store: Store, date: str) -> dict:
                 risk = gc.evaluate_risk(acct, rules, equity_now, acct.get("peak_equity") or acct["initial_capital"],
                                         fees_win, bool(acct.get("fee_brake")), bool(acct.get("defensive")))
                 cooldown_blocked_today = risk["cooldown_active"]
+                pause_event_logged = False
                 for ev in risk["events"]:
                     log_risk_event(store, sid, ev["type"], ev["code"], ev["message"], date,
                                    {"cum_return_pct": risk["cum_return_pct"], "drawdown_pct": risk["drawdown_pct"]})
+                    if ev.get("type") == "PAUSE":
+                        pause_event_logged = True
                 acct["fee_brake"] = int(risk["fee_brake"])
                 acct["defensive"] = int(risk["defensive"])
                 if risk["circuit_triggered"] or risk.get("pause_code") == "MANUAL":
+                    # 상태 전이(정상→정지) 시에만 1건 기록 — evaluate_risk 이벤트와 중복 기록하지 않음
                     acct["paused"] = 1
                     acct["pause_code"] = risk["pause_code"]
                     acct["pause_reason"] = risk["pause_reason"]
                     acct["paused_at"] = ts
-                    log_risk_event(store, sid, "PAUSE", risk["pause_code"], risk["pause_reason"], date,
-                                   {"cum_return_pct": risk["cum_return_pct"], "drawdown_pct": risk["drawdown_pct"]})
+                    if not pause_event_logged:
+                        log_risk_event(store, sid, "PAUSE", risk["pause_code"],
+                                       risk["pause_reason"] or "자동매매 일시정지", date,
+                                       {"cum_return_pct": risk["cum_return_pct"], "drawdown_pct": risk["drawdown_pct"]})
         else:
             risk = {"paused": False, "blocked_buy": False, "defensive": False, "fee_brake": False,
                     "liquidate": False, "cooldown_active": False}
@@ -864,6 +1185,7 @@ def cmd_trade(store: Store, date: str) -> dict:
                         pred["signal"], pred["composite_score"], live["source"])
             if trade["side"] == "sell" and st["risk_managed"]:
                 evs = gc.register_sell_outcome(acct, rules, trade["realized_pnl_krw"], bool(trade.get("is_stop_loss")))
+                cooldown_started_flag = gc.cooldown_started_today(evs)
                 for ev in evs:
                     log_risk_event(store, sid, ev["type"], ev["code"], ev["message"], date,
                                    {"realized_pnl_krw": trade["realized_pnl_krw"]})
@@ -873,8 +1195,8 @@ def cmd_trade(store: Store, date: str) -> dict:
                 "fee": trade["fee_krw"], "reason": trade["reason"], "realized": trade.get("realized_pnl_krw"),
             })
         if st["risk_managed"]:
-            if not int(acct.get("paused") or 0):
-                gc.end_of_day_cooldown(acct, cooldown_blocked_today)
+            if not int(acct.get("paused") or 0) and not already_ran_today:
+                gc.end_of_day_cooldown(acct, cooldown_blocked_today, cooldown_started_flag)
             acct["status"] = gc.current_status(acct, bool(int(acct.get("paused") or 0)))
         else:
             acct["status"] = gc.STATUS_NORMAL
@@ -885,7 +1207,7 @@ def cmd_trade(store: Store, date: str) -> dict:
 
     summary = {"date": date, "ref_price": ref_price, "price_source": live["source"], "timing": timing,
                "timing_note": timing_note, "signal": pred["signal"], "open_overheat": open_overheat,
-               "actions": actions_summary}
+               "guard": guard, "actions": actions_summary}
     log_pipeline_run(store, "trade", date, "ok", summary)
     return summary
 
@@ -894,15 +1216,20 @@ def cmd_trade(store: Store, date: str) -> dict:
 # JOB: settle (15:45 KST 장마감 종가 정산)
 # ---------------------------------------------------------------------------
 def cmd_settle(store: Store, date: str) -> dict:
+    skip = holiday_skip_summary(store, "settle", date)
+    if skip is not None:
+        return skip
     ts = now_iso()
     try:
         live = fetch_live_quote(store)
         close_price = int(live["price"])
         close_source = live["source"]
+        save_live_quote_for_step(store, live, "settle")
     except Exception as e:  # noqa: BLE001
         summary = {"date": date, "status": "error", "error": f"종가 시세 실패: {e}"}
         log_pipeline_run(store, "settle", date, "error", summary)
         return summary
+    prune_news(store)
 
     eval_summary = None
     pred = get_prediction(store, date)
@@ -990,8 +1317,9 @@ def main(argv=None) -> int:
                           "signal": sig}, ensure_ascii=False, indent=1))
         return 0
 
-    store = Store(local_path=args.local_db)
+    store = None
     try:
+        store = Store(local_path=args.local_db)
         if job == "init":
             out = cmd_init(store, date)
         elif job == "premarket":
@@ -1005,9 +1333,19 @@ def main(argv=None) -> int:
         else:
             raise SystemExit(f"unknown job {job}")
         print(json.dumps({"job": job, "date": date, "result": out}, ensure_ascii=False, indent=1))
+        # 치명 오류는 GitHub Actions 실패(비-0 종료 코드)로 전파 — 조용한 초록불 금지. 휴장일/스킵은 정상(0).
+        if isinstance(out, dict) and out.get("status") == "error":
+            print(f"[pipeline] {job} {date} ERROR: {out.get('error')}", file=sys.stderr)
+            return 1
         return 0
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001
+        print(f"[pipeline] {job} {date} FATAL: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
     finally:
-        store.close()
+        if store is not None:
+            store.close()
 
 
 if __name__ == "__main__":

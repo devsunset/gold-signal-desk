@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import math
+import re
 import statistics
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 
@@ -59,6 +60,9 @@ QUANT_WEIGHTS = {
 
 EXPECTED_MOVE_MULT = 0.8              # |score|/100 * vol20 * sqrt(5) * mult (%)
 EXPECTED_HORIZON_DAYS = 5             # 향후 5거래일 기준 기대 변동폭
+# 단순 AI 신호 봇(v2): 관망 구간(±15) 안의 미세 신호로는 거래하지 않는다(횡보장 수수료 촐사 방지).
+#   매수: score > +15 (+ 보수 모드 상향) / 청산: score < -15
+AI_SIGNAL_BAND = 15.0
 
 SIGNAL_BANDS = [
     ("strong_buy", "강력 매수", 35.0),
@@ -91,7 +95,7 @@ STRATEGIES = [
         "id": "ai_signal",
         "name": "단순 AI 신호 봇",
         "short": "AI 신호",
-        "tagline": "복합 스코어 양수면 매수, 음수면 매도",
+        "tagline": "복합 스코어 ±15점 밖(매수·매도 신호)일 때만 매수·청산",
         "badge": "공격형",
         "risk_managed": True,
     },
@@ -222,9 +226,59 @@ def friction_pct(slippage_pct: float = DEFAULT_SLIPPAGE_PCT,
 
 
 def break_even_rise_text(slippage_pct: float = DEFAULT_SLIPPAGE_PCT,
-                         slippage_enabled: bool = True) -> str:
+                         slippage_enabled: bool = True,
+                         ref_price: int | None = None,
+                         min_krw: int = DEFAULT_SLIPPAGE_MIN_KRW) -> str:
+    """손익분기 안내 문구 — 반올림을 반영한 실제 매도 기준가·상승률을 기준으로 통일한다.
+
+    ref_price 를 주면 round_trip_break_even(ref_price) 의 실제 손익분기 매도 기준가와
+    상승률(+0.55% 등)을 앞세우고, 근사 마찰비용(수수료 0.44% + 슬리피지)은 괄호로 병기한다.
+    """
     total = friction_pct(slippage_pct, slippage_enabled)
-    return f"최소 +{total:.2f}% 이상 상승해야 본전 (수수료 0.44% + 슬리피지 약 {total - 0.44:.2f}%)"
+    fee_txt = (f"수수료 0.44% + 슬리피지 약 {total - 0.44:.2f}%" if slippage_enabled
+               else "수수료 0.44% (슬리피지 OFF)")
+    if ref_price:
+        be = round_trip_break_even(int(ref_price), slippage_pct, slippage_enabled, min_krw)
+        if be and be.get("break_even_ref"):
+            return (f"손익분기 매도 기준가 {be['break_even_ref']:,}원 (+{be['rise_pct']:.2f}%) — {fee_txt} "
+                    f"(근사 +{total:.2f}%) · 10원 호가·수수료 반올림 반영")
+    return f"손익분기 약 +{total:.2f}% 상승해야 본전 ({fee_txt}) · 10원 호가·수수료 반올림 반영"
+
+
+def break_even_sell_ref(avg_cost_per_gram, slippage_pct: float = DEFAULT_SLIPPAGE_PCT,
+                        slippage_enabled: bool = True, min_krw: int = DEFAULT_SLIPPAGE_MIN_KRW):
+    """1g당 평단(수수료·매수 슬리피지 포함) 이상이 되는 최소 매도 기준가(10원 호가)."""
+    avg = float(avg_cost_per_gram or 0)
+    if avg <= 0:
+        return None
+    ref = ceil_tick(avg)
+    for _ in range(400):
+        fill, _ = slippage_adjust(ref, "sell", slippage_enabled, slippage_pct, min_krw)
+        _, _, proceeds = sell_proceeds(1, fill)
+        if proceeds >= avg:
+            return ref
+        ref += TICK_KRW
+    return None
+
+
+def round_trip_break_even(ref_price: int, slippage_pct: float = DEFAULT_SLIPPAGE_PCT,
+                          slippage_enabled: bool = True, min_krw: int = DEFAULT_SLIPPAGE_MIN_KRW):
+    """현재 기준가에서 1g 매수 직후 본전이 되는 실제 매도 기준가·상승률(%)"""
+    ref = int(ref_price)
+    buy_fill, _ = slippage_adjust(ref, "buy", slippage_enabled, slippage_pct, min_krw)
+    _, _, total = buy_cost(1, buy_fill)
+    be = break_even_sell_ref(total, slippage_pct, slippage_enabled, min_krw)
+    return {
+        "ref": ref, "buy_fill": buy_fill, "cost_1g": total, "break_even_ref": be,
+        "rise_pct": round((be / ref - 1) * 100, 2) if be else None,
+    }
+
+
+def fee_pass_flags(expected_move: float, friction: float):
+    """표시 반올림(소수 둘째 자리) 기준으로 수수료/마찰비용 초과 여부를 판정 → (fee_edge_pct, passes_fee, passes_friction)."""
+    e_r = round(float(expected_move), 2)
+    fee_edge = round(e_r - FEE_ROUNDTRIP_PCT, 2)
+    return fee_edge, (1 if fee_edge > 0 else 0), (1 if round(e_r - round(float(friction), 2), 2) > 0 else 0)
 
 
 # ---------------------------------------------------------------------------
@@ -315,19 +369,24 @@ def build_reasons(score: float, quant: float, news: float, parts: dict, ind: dic
           f"→ 정량 {quant:+.1f}점, 뉴스 감성 {news:+.1f}점({news_count}건) → 복합 {score:+.1f}점으로 "
           f"'{SIGNAL_LABELS.get(signal_code, signal_code)}' 신호입니다.")
     total_friction = friction_pct(slippage_pct, slippage_enabled)
-    e = expected_move
-    if e > total_friction:
-        r3 = (f"기대 변동폭 {e:.2f}%가 왕복 마찰비용 {total_friction:.2f}%"
-              f"(수수료 0.44% + 슬리피지 {total_friction - 0.44:.2f}%)를 "
-              f"{e - total_friction:+.2f}%p 상회합니다.")
-    elif e > FEE_ROUNDTRIP_PCT:
-        slip_txt = f" + 슬리피지 {total_friction - 0.44:.2f}%" if slippage_enabled else ""
-        r3 = (f"기대 변동폭 {e:.2f}%가 수수료 0.44%{slip_txt}는 넘지만 왕복 마찰비용 "
-              f"{total_friction:.2f}%에는 못 미칩니다 — 신중 진입 구간입니다.")
+    # 표시(q2)와 같은 반올림 기준으로 비교해 "0.54%를 넘지만 0.54%에는 못 미친다" 같은 모순을 제거
+    e = round(float(expected_move), 2)
+    total_r = round(total_friction, 2)
+    fee_r = round(float(FEE_ROUNDTRIP_PCT), 2)
+    slip_r = round(max(0.0, total_friction - FEE_ROUNDTRIP_PCT), 2)
+    if e > total_r:
+        r3 = (f"기대 변동폭 {e:.2f}%가 왕복 마찰비용 {total_r:.2f}%"
+              f"(수수료 0.44% + 슬리피지 {slip_r:.2f}%)를 "
+              f"{e - total_r:+.2f}%p 상회합니다.")
+    elif slippage_enabled and e > fee_r:
+        r3 = (f"기대 변동폭 {e:.2f}%는 수수료 왕복 0.44%는 넘지만, 슬리피지 {slip_r:.2f}%를 포함한 "
+              f"왕복 마찰비용 {total_r:.2f}%에는 {e - total_r:+.2f}%p 못 미칩니다 — 신중 진입 구간입니다.")
+    elif not slippage_enabled:
+        r3 = (f"기대 변동폭 {e:.2f}%가 왕복 수수료 {fee_r:.2f}%를 "
+              f"{'넘습니다' if e > fee_r else '넘지 못해 관망이 유리합니다'}.")
     else:
-        slip_txt = f" + 슬리피지 {total_friction - 0.44:.2f}% = {total_friction:.2f}%" if slippage_enabled else ""
-        r3 = (f"기대 변동폭 {e:.2f}%가 왕복 마찰비용(수수료 0.44%{slip_txt})을 "
-              f"넘지 못해 관망이 유리합니다.")
+        r3 = (f"기대 변동폭 {e:.2f}%가 왕복 수수료 0.44%를 "
+              f"{'넘지만 슬리피지를 포함한 왕복 마찰비용보다 작아 신중 진입 구간입니다' if e > fee_r else '넘지 못해 관망이 유리합니다'}.")
     return [r1, r2, r3]
 
 
@@ -424,7 +483,7 @@ def market_value(acct: dict, price: int) -> int:
 
 
 def mdd_pct(equity_series: list[float]) -> float:
-    """최대낙폭(고점 대비 최저, 양수 %)."""
+    """최대낙폭(고점 대비 최저, 양수 %). 0이면 -0.0 이 아닌 0.0."""
     if not equity_series:
         return 0.0
     peak = equity_series[0]
@@ -434,7 +493,7 @@ def mdd_pct(equity_series: list[float]) -> float:
         if peak > 0:
             dd = (e - peak) / peak * 100.0
             worst = min(worst, dd)
-    return round(-worst, 2)
+    return round(max(0.0, -worst), 2)
 
 
 # ---------------------------------------------------------------------------
@@ -450,7 +509,7 @@ def merge_risk_rules(base: dict | None = None) -> dict:
 
 
 def fee_last_window(fee_history: list[tuple[str, int]], window: int) -> int:
-    """최근 window 거래일 구간의 누적 수수료. fee_history: [(date, fee)] 날짜 오름차순."""
+    """최근 window '체결일' 구간의 누적 수수료(구 함수·테스트 호환). fee_history: [(date, fee)] 날짜 오름차순."""
     if not fee_history:
         return 0
     recent_dates = []
@@ -461,6 +520,20 @@ def fee_last_window(fee_history: list[tuple[str, int]], window: int) -> int:
             break
     cutoff = recent_dates[-1] if recent_dates else None
     return sum(f for d, f in fee_history if cutoff is not None and d >= cutoff)
+
+
+def fee_window_sum(fee_history: list[tuple[str, int]], trading_dates: list[str], window: int) -> int:
+    """최근 window '거래일' 구간의 누적 수수료 (수수료 브레이크 창 — 파이프라인·UI와 동일 기준).
+
+    fee_history: [(date, fee)] 오늘까지 누적, trading_dates: 오늘까지의 거래일(날짜 오름차순).
+    """
+    if not fee_history:
+        return 0
+    w = max(1, int(window))
+    cutoff = trading_dates[-w] if len(trading_dates) >= w else (trading_dates[0] if trading_dates else None)
+    if cutoff is None:
+        return 0
+    return sum(f for d, f in fee_history if d >= cutoff)
 
 
 def evaluate_risk(acct: dict, rules: dict, equity: int, peak_equity: float,
@@ -581,8 +654,20 @@ def register_sell_outcome(acct: dict, rules: dict, realized_pnl_krw: int, is_sto
     return events
 
 
-def end_of_day_cooldown(acct: dict, cooldown_blocked_today: bool):
-    """쿨다운 중이던 거래일이 끝나면 잔여 일수 1일 차감."""
+def cooldown_started_today(events) -> bool:
+    """register_sell_outcome 이벤트 목록에 새 쿨다운 시작(COOLDOWN)이 있는지."""
+    return any(e.get("type") == "COOLDOWN" for e in (events or []))
+
+
+def end_of_day_cooldown(acct: dict, cooldown_blocked_today: bool, cooldown_started_today: bool = False):
+    """쿨다운 중이던 거래일이 끝나면 잔여 일수 1일 차감.
+
+    오늘 매도(손절·연속 손절)로 새 쿨다운이 시작·갱신된 경우에는 오늘을 쿨다운 1일차로 세지 않는다.
+    이미 쿨다운 중이던 날에 손절이 또 나면 새 쿨다운에서 1거래일이 모자라던 off-by-one 수정:
+    쿨다운 시작일(오늘) 다음 거래일부터 정확히 cooldown_days 거래일을 막는다.
+    """
+    if cooldown_started_today:
+        return
     if cooldown_blocked_today and int(acct.get("cooldown_days_left", 0)) > 0:
         acct["cooldown_days_left"] = int(acct["cooldown_days_left"]) - 1
 
@@ -653,17 +738,18 @@ def decide_action(strategy_id: str, acct: dict, ctx: dict, params: dict, rules: 
         return None
 
     if strategy_id == "ai_signal":
+        buy_thr = AI_SIGNAL_BAND + boost
         if grams == 0:
-            if (not blocked_buy) and score > boost and cash > 0:
+            if (not blocked_buy) and score > buy_thr and cash > 0:
                 budget = int(cash * size_mult)
                 return {"side": "buy", "budget_krw": budget, "reason": "signal_buy",
-                        "note": f"복합 스코어 {score:+.1f} > +{boost:.0f} → 매수"
+                        "note": f"복합 스코어 {score:+.1f} > +{buy_thr:.0f} → 매수"
                                 + (" (방어 모드 50% 축소)" if defensive else ""),
                         "is_stop_loss": False}
         else:
-            if score < 0:
+            if score < -AI_SIGNAL_BAND:
                 return {"side": "sell", "grams": grams, "reason": "signal_sell",
-                        "note": f"복합 스코어 {score:+.1f} < 0 → 매도", "is_stop_loss": False}
+                        "note": f"복합 스코어 {score:+.1f} < -{AI_SIGNAL_BAND:.0f} → 매도", "is_stop_loss": False}
         return None
 
     if strategy_id == "fee_guard":
@@ -760,54 +846,338 @@ def execute_action(acct: dict, action: dict, ref_price: int, slippage_enabled: b
 
 
 # ---------------------------------------------------------------------------
-# 뉴스 감성 휴리스틱 (무키 환경 폴백) — 한/영 금·거시 금융 키워드 사전
+# 뉴스 감성 휴리스틱 v2.1 (무키 환경·기존 뉴스 재점수화용)
+#
+# 금 가격 기준 호재(+)/악재(-) 규칙
+#  - 달러 강세 · 금리 상승/긴축/매파 → 금 악재 (−)   /  달러 약세 · 금리 인하/완화 → 금 호재 (+)
+#  - 단어 경계(\b) 매칭으로 부분문자열 오탐(예: below 안의 low) 방지
+#  - 부정어 반전(not/no/won't/안 … 않) 처리
+#  - 문맥 주어(달러·금리·환율·금)별 방향 판정 후 해당 구간을 '소비'해 이중 가산 방지
+#  v2.1: 금 가격의 직접 동사(fall/drop/dip/slide/surge/rally …)에 라벨(±15)을 넘는 가중치,
+#        'strong/weak dollar' 처럼 주어 앞에 오는 수식어 반영, 'steadies/steady' 같은 약한 중립어는
+#        방향으로 읽지 않음(중립어가 금 하락·상승을 상쇄하지 않음), 일반 악재 단어는 음수로 반영.
 # ---------------------------------------------------------------------------
-POSITIVE_KEYWORDS = {
-    # 상승·강세
-    "급등": 18, "상승": 10, "강세": 14, "사상 최고": 22, "최고치": 18, "신고가": 20, "반등": 10, "회복": 8,
-    "랠리": 14, "오름세": 10, "치솟": 16, "고공행진": 16, "상향": 8, "돌파": 14,
-    # 안전자산·금 우호
-    "안전자산": 14, "금 매수": 12, "금값 상승": 16, "금 수요": 10, "중앙은행 매입": 14, "달러 약세": 12,
-    "금리 인하": 16, "기준금리 인하": 18, "금리 동결": 6, "연준 완화": 14, "비둘기": 10, "인플레이션 헤지": 12,
-    "지정학": 10, "불확실성": 6, "위험 회피": 12, "경기 침체 우려": 8,
-    # English
-    "surge": 16, "rally": 14, "record high": 20, "all-time high": 20, "gain": 8, "jumps": 14, "climbs": 10,
-    "rebound": 10, "safe haven": 14, "safe-haven": 14, "rate cut": 16, "rate cuts": 16, "dovish": 12,
-    "dollar weak": 12, "weaker dollar": 12, "weak dollar": 12, "central bank buying": 14, "bullish": 14,
-    "outperform": 8, "soars": 18, "rises": 8, "upside": 10, "eases": 8, "easing": 8,
-    "recovers": 10, "recovery": 6, "advance": 8, "advances": 8, "strengthens": 8, "firm": 6,
-    "demand": 6, "inflow": 8, "inflows": 8,
-}
-NEGATIVE_KEYWORDS = {
-    # 하락·약세
-    "급락": 20, "하락": 10, "약세": 14, "폭락": 24, "최저": 14, "신저가": 20, "추락": 20, "급감": 14,
-    "하향": 8, "우려": 6, "부담": 8, "차익 실현": 12, "매도": 8, "이탈": 10, "조정": 8, "약보합": 6,
-    # 금 악재
-    "달러 강세": 12, "강달러": 14, "금리 인상": 16, "기준금리 인상": 18, "매파": 12, "긴축": 12,
-    "위험 선호": 10, "위험자산 선호": 12, "금값 하락": 16, "금 수요 감소": 12,
-    # English
-    "plunge": 20, "slump": 14, "drop": 10, "falls": 10, "tumbles": 18, "selloff": 16, "sell-off": 16,
-    "record low": 18, "bearish": 14, "rate hike": 16, "hawkish": 12, "strong dollar": 12, "stronger dollar": 12,
-    "profit taking": 12, "profit-taking": 12, "downside": 10, "slides": 12, "declines": 10,
-    "fall": 8, "falls": 8, "fell": 8, "dip": 8, "dips": 10, "slip": 8, "slips": 10, "slipped": 10,
-    "low": 4, "weaker": 8, "weakens": 10, "pressure": 8, "pressures": 8, "rate-hike": 14, "rate-hikes": 14,
-    "outflow": 8, "outflows": 8, "loses": 8, "drops": 10, "lower": 6, "cuts forecast": 8, "downgrade": 10,
-}
+_NEG_EN_TAIL = re.compile(
+    r"(?:\bnot|\bno|\bnever|\bwon'?t|\bwill\s+not|\bdoesn'?t|\bdidn'?t|\bisn'?t|\baren'?t|\bwithout|\bfails?\s+to|\bunlikely\s+to)\b[\s\w'-]{0,18}$"
+)
+_SENT_SPLIT = re.compile(r"[.!?…\n]|·{2,}")
+_KOR_NEG_BEFORE = re.compile(r"(?:안|못)\s*$")
+_KOR_NEG_AFTER = re.compile(r"^[\s\w]{0,6}?(?:지\s?)?(?:않|못하|못\s|없)")
+
+_DOLLAR_SUBJ = re.compile(r"(?:달러인덱스|달러화|(?<![0-9])달러|미\s?달러|dxy|\bdollar(?:\s+index)?\b|greenback)")
+_RATE_SUBJ = re.compile(r"(?:기준금리|국채\s?수익률|국채금리|채권\s?금리|금리|수익률|\byields?\b|\btreasury\b|\bfed\b|연준|연방준비제도|\brates?\b)")
+_FX_SUBJ = re.compile(r"(?:원/달러\s?환율|원달러\s?환율|환율|\busd/?krw\b)")
+_GOLD_SUBJ = re.compile(r"(?:금값|금\s?가격|금\s?시세|금\s?현물|금\s?선물|국제\s?금|\bgold(?:\s+prices?)?\b|\bxau(?:/usd)?\b)")
+_OTHER_SUBJ_CUT = re.compile(r"(?:금값|금\s?가격|금\s?시세|금\s?현물|금\s?선물|국제\s?금|\bgold\b|비트코인|유가|주가|코스피|코스닥|나스닥|다우|환율|\busd/?krw\b)")
+
+_DOLLAR_RISE = re.compile(r"(?:강세|강해|상승세?|오름|오른|급등|랠리|최고치?|신고가|고점|반등|솟|\bstrong(?:er)?\b|\bstrengthens?\b|\bfirms?\b|\bfirmer\b|\bris(?:e|es|ing)\b|\bclimb(?:s|ed|ing)?\b|\brall(?:y|ies|ied)\b|\bgain(?:s|ed)?\b|\bsurg(?:e|es|ed)\b|\bjump(?:s|ed)?\b|\bhighest\b|\bhigh\b)")
+_DOLLAR_FALL = re.compile(r"(?:약세|약해|하락세?|하락|내림|내려|밀림|후퇴|\bweak(?:er)?\b|\bweakens?\b|\bsoftens?\b|\beas(?:e|es|ing)\b|\bfall(?:s|ing)?\b|\bfell\b|\bslip(?:s|ped)?\b|\bdip(?:s|ped)?\b|\bdrop(?:s|ped)?\b|\bslid(?:e|es)\b|\bdeclin(?:e|es|ed)\b|\blos(?:e|es)\b|\blower\b|\blow\b|\blowest\b)")
+_HIGH_THEN_FALL = re.compile(r"(?:최고치?|신고가|고점|정점|\bhigh\b|\brecord\b)[^.!?…\n]{0,10}?(?:서|에서|후|이후|\bfrom\b|\bafter\b)[^.!?…\n]{0,10}?(?:하락|약세|내림|후퇴|밀림|내려|\bweak|\bfall|\bfell|\bslip|\bdip|\bdrop|\bslid|\bdeclin|\blower|\bdown)")
+
+_RATE_HIKE = re.compile(r"(?:인상|상승세?|오름|급등|긴축|매파|\bhikes?\b|\braise[sd]?\b|\bhigher\b|\bhawkish\b|\btighten(?:s|ing)?\b|\bjump(?:s|ed)?\b|\bsurg(?:e|es|ed)\b|\bris(?:e|es|ing)\b)")
+_RATE_EASE = re.compile(r"(?:인하|동결|완화|비둘기|\bcuts?\b|\blower\b|\bdovish\b|\bpause\b|\beas(?:e|es|ing)\b|\bfall(?:s|ing)?\b|\bfell\b|\bslip(?:s|ped)?\b|\bdrop(?:s|ped)?\b|\bdeclin(?:e|es|ed)\b|하락)")
+# v2.1: 'rate cut bets rise' / 'hike bets fall' — 방향 동사가 금리 자체가 아니라 '배팅·기대'를 수식하는 패턴
+_RATE_BET = re.compile(
+    r"\b(cuts?|hikes?|raises?|pauses?|tighten(?:s|ing)?|eas(?:e|es|ing))\b[^.;!?]{0,26}?"
+    r"\b(?:bets?|hopes?|expectations?|odds|probabilit(?:y|ies)|chances?)\b[^.;!?]{0,14}?"
+    r"\b(rise|rises|rising|higher|grow|grows|growing|fall|falls|falling|ease|eases|easing|slip|slips|lower|drop|drops|decline|declines|fade|fades|fading|wane|wanes|cut|cuts)\b"
+)
+_RATE_BET_RISE = re.compile(r"\b(?:rise|rises|rising|higher|grow|grows|growing)\b")
+_CAUSE_CUT = re.compile(r"(?:힘입어|덕분|덕택|영향(?:으로|에)|여파(?:로|에)|기대(?:에|감에|로)|때문)")
+# 절 경계(쉼표·세미콜론·대시) — 뒤 절의 다른 주어 동사(예: 'Wall Street surges')가 달러·금리 방향으로 오인되지 않게
+_CLAUSE_CUT = re.compile(r"[,;—–]|\s-\s")
+
+# v2.1 직접 동사 가중치: 금(price) 주어 + 하락/상승 동사 한 번이면 라벨 경계(±15)를 넘는다.
+_GOLD_RISE_WORDS = [
+    ("급등", 16), ("상승세", 12), ("상승", 10), ("강세", 14), ("사상\\s?최고", 20), ("최고치", 16), ("신고가", 18),
+    ("반등", 10), ("회복", 8), ("랠리", 16), ("오름세", 10), ("치솟", 16), ("고공행진", 16), ("상향", 8), ("돌파", 12),
+    (r"\bsurges?\b", 18), (r"\bsurged\b", 18), (r"\brall(?:y|ies|ied)\b", 16), (r"\ball[- ]time\s+high\b", 20),
+    (r"\b(?:hits?|hit|reaches?|reached|sets?|set|posts?|notches?|touches?|surges?\s+to|rises?\s+to|climbs?\s+to)\s+(?:a\s+|new\s+|fresh\s+)?record(?:\s+high)?\b", 20),
+    (r"\brecord\s+high\b", 10),  # 수준 언급(예: 'near record high')은 약하게만
+    (r"\bgains?\b", 14), (r"\bgained\b", 14), (r"\bjumps?\b", 16), (r"\bjumped\b", 16), (r"\bjumping\b", 16),
+    (r"\bclimbs?\b", 16), (r"\bclimbed\b", 16), (r"\bclimbing\b", 16),
+    (r"\brebounds?\b", 12), (r"\brebounded\b", 12), (r"\bsoars?\b", 18), (r"\bsoared\b", 18), (r"\bsoaring\b", 18),
+    (r"\brises?\b", 16), (r"\brising\b", 16), (r"\brose\b", 16), (r"\badvances?\b", 16), (r"\badvanced\b", 16),
+    (r"\blifts?\b", 12), (r"\bupside\b", 10),
+    (r"\bedges?\s+(?:higher|up)\b", 12),
+    (r"\boptimistic\b", 15), (r"\bbullish\b", 14), (r"\bup\b", 6),
+]
+_GOLD_FALL_WORDS = [
+    ("급락", 20), ("폭락", 24), ("하락", 10), ("약세", 14), ("신저가", 20), ("최저", 12), ("추락", 20), ("급감", 14),
+    ("하향", 8), ("차익\\s?실현", 12), ("매도", 8), ("이탈", 10), ("조정", 8), ("약보합", 6), ("떨어", 10), ("빠지", 10), ("밀려", 8),
+    (r"\bplunges?\b", 20), (r"\bplunging\b", 20), (r"\bslumps?\b", 16), (r"\bdrops?\b", 16), (r"\bdropped\b", 16),
+    (r"\bdropping\b", 16), (r"\bfalls?\b", 16), (r"\bfalling\b", 16), (r"\bfell\b", 16),
+    (r"\btumbles?\b", 18), (r"\btumbling\b", 18), (r"\bsell-?off\b", 16), (r"\brecord\s+lows?\b", 18), (r"\bbearish\b", 14),
+    (r"\bdownside\b", 10), (r"\bslides?\b", 16), (r"\bsliding\b", 16), (r"\bdeclines?\b", 16), (r"\bdeclining\b", 16),
+    (r"\bdips?\b", 16), (r"\bdipped\b", 16), (r"\bdropped\b", 16),
+    (r"\bslips?\b", 12), (r"\bslipped\b", 12), (r"\bslipping\b", 12), (r"\bdowngrades?\b", 10), (r"\bdown\b", 10), (r"\blowest\b", 10),
+    (r"\bedges?\s+(?:lower|down|off)\b", 16), (r"\bretreats?\b", 14), (r"\bretreating\b", 14),
+    (r"\bweak(?:er|ens)?\b", 10), (r"\bpressures?\b", 8), (r"\boutflows?\b", 8), (r"\bloses\b", 8), (r"\blower\b", 12),
+]
+_GENERIC_POS_WORDS = [
+    ("안전자산", 14), ("지정학", 12), ("위험\\s?회피", 12), ("불확실성", 6), ("전쟁", 8), ("긴장", 6), ("위기", 6),
+    ("금\\s?매수", 12), ("금\\s?수요", 10), ("중앙은행\\s?매입", 14), ("인플레이션", 6), ("투자\\s?매력", 8),
+    ("비둘기", 10), ("연준\\s?완화", 12),
+    (r"\boptimistic\b", 15), (r"\bbullish\b", 14), (r"\bupside\b", 10),
+    (r"\bsafe[- ]haven\b", 14), (r"\bgeopolitical\b", 12), (r"\btensions?\b", 8), (r"\brisk\s+aversion\b", 12),
+    (r"\bhaven\s+demand\b", 12), (r"\bcentral\s+bank\s+buying\b", 14), (r"\bdemand\b", 6),
+    (r"\binflows?\b", 8), (r"\boutperform\b", 8), (r"\brecovery\b", 6), (r"\beasing\b", 8), (r"\bdovish\b", 12),
+    (r"\bwar\b", 8),
+]
+_GENERIC_NEG_WORDS = [
+    ("매파", 10), ("긴축", 12), ("위험\\s?선호", 8), ("차익\\s?실현", 12), ("우려", 6), ("부담", 8),
+    (r"\bprofit[- ]taking\b", 12), (r"\bselloff\b", 16), (r"\bhawkish\b", 12), (r"\brisk[- ]on\b", 8),
+    (r"\bpressures?\b", 8), (r"\boutflows?\b", 8), (r"\bweighs?\b", 8), (r"\bweighed\b", 8),
+]
+# 주어 앞에 오는 달러 수식어(v2.1) — 'strong dollar' 처럼 방향이 주어 앞에 있는 경우를 직접 판정
+_DOLLAR_PRE_STRONG = re.compile(r"\b(?:strong(?:er)?|firm(?:er)?|rising|higher|rallying)\s+(?:u\.?s\.?\s+)?(?:dollar|greenback|dxy)\b")
+_DOLLAR_PRE_WEAK = re.compile(r"\b(?:weak(?:er)?|soft(?:er)?|falling|lower|slipping)\s+(?:u\.?s\.?\s+)?(?:dollar|greenback|dxy)\b")
+# 금을 목적어로 취하는 직접 동사(v2.1): 'dollar lifts gold' → 금값 상승 / 'weighs on gold' → 금값 하락
+_GOLD_OBJ_RISE = re.compile(r"\b(?:lifts?|boosts?|fuels?|underpins?|supports?)\s+(?:gold|bullion|gold\s+prices?|prices?)\b")
+_GOLD_OBJ_FALL = re.compile(r"\b(?:weighs?\s+on|drags?|caps?|pressures?)\s+(?:gold|bullion|gold\s+prices?|prices?)\b")
+# 한국어 선행 수식(v2.1): '급락한 국제 금값' · '상승세인 금값' (방향어가 금값보다 앞에 오는 문형)
+_GOLD_PRE_KO_FALL = re.compile(r"(?:급락|폭락|추락|하락|약세|밀리는)\s*(?:한|하는|세|중|인)?\s*(?:국제\s*)?(?:금값|금\s?가격|금\s?시세)")
+_GOLD_PRE_KO_RISE = re.compile(r"(?:급등|상승|반등|랠리|강세|오름)\s*(?:한|하는|세|중|인)?\s*(?:국제\s*)?(?:금값|금\s?가격|금\s?시세)")
+
+
+def _compile_rules(words):
+    out = []
+    for k, w in words:
+        pat = k if ("\\" in k or "(" in k) else re.escape(k)
+        out.append((re.compile(pat, re.IGNORECASE), w, k))
+    return out
+
+
+_GENERIC_POS_RULES = _compile_rules(_GENERIC_POS_WORDS)
+_GENERIC_NEG_RULES = _compile_rules(_GENERIC_NEG_WORDS)
+_GOLD_RISE_RULES = _compile_rules(_GOLD_RISE_WORDS)
+_GOLD_FALL_RULES = _compile_rules(_GOLD_FALL_WORDS)
+
+
+def _is_negated(text: str, start: int, end: int) -> bool:
+    pre = text[max(0, start - 28):start]
+    cut = -1
+    for sep in ".!?…\n,·—":
+        idx = pre.rfind(sep)
+        if idx > cut:
+            cut = idx
+    if cut >= 0:
+        pre = pre[cut + 1:]
+    if _NEG_EN_TAIL.search(pre):
+        return True
+    if _KOR_NEG_BEFORE.search(pre):
+        return True
+    post = text[end:end + 10]
+    if _KOR_NEG_AFTER.search(post):
+        return True
+    return False
+
+
+def _window(text: str, start: int, limit: int = 30, stop_at_other_subject: bool = True) -> str:
+    w = text[start:start + limit]
+    cut = len(w)
+    mm = _SENT_SPLIT.search(w)
+    if mm:
+        cut = min(cut, mm.start())
+    if stop_at_other_subject:
+        mm = _OTHER_SUBJ_CUT.search(w)
+        if mm:
+            cut = min(cut, mm.start())
+        mm = _CAUSE_CUT.search(w)
+        if mm:
+            cut = min(cut, mm.start())
+        lead = len(w) - len(w.lstrip(" ,;:—–-"))
+        mm = _CLAUSE_CUT.search(w, lead)
+        if mm:
+            cut = min(cut, mm.start())
+    return w[:cut]
+
+
+def _last_match(regex, w: str):
+    last = None
+    for mm in regex.finditer(w):
+        last = mm
+    return last
+
+
+def _add_context(text: str, subj_re, kind: str, spans: list, hits: list):
+    """달러·금리·환율 문맥 주어별 방향 판정. 반환: 점수 합."""
+    total = 0.0
+    for sm in subj_re.finditer(text):
+        s_start, s_end = sm.span()
+        if any(not (s_end <= a or s_start >= b) for a, b in spans):
+            continue  # 이미 소비된 구간(다른 문맥 안)은 건너뜀
+        w = _window(text, s_end, 30, True)
+        if not w.strip():
+            continue
+        if kind == "dollar":
+            if _HIGH_THEN_FALL.search(w):
+                dirn = "fall"
+            else:
+                r, f = _last_match(_DOLLAR_RISE, w), _last_match(_DOLLAR_FALL, w)
+                if r is None and f is None:
+                    continue
+                dirn = "rise" if (r is not None and (f is None or r.start() > f.start())) else "fall"
+            if dirn == "rise":
+                wt, lab = -18, "달러 강세→금 약세"
+            else:
+                wt, lab = 12, "달러 약세→금 호재"
+        elif kind == "rate":
+            bet = _RATE_BET.search(w)
+            if bet:
+                # 'cut bets rise' → 완화 쪽으로 해석 / 'hike bets fall' → 인하·완화 쪽으로 해석
+                stance_ease = bool(re.match(r"(?:cut|ease|pause)", bet.group(1)))
+                dir_rise = bool(_RATE_BET_RISE.match(bet.group(2)))
+                toward_ease = stance_ease if dir_rise else (not stance_ease)
+                wt, lab = (14, "금리 인하·완화→금 호재") if toward_ease else (-16, "금리 인상·긴축→금 악재")
+                if _is_negated(text, s_start, s_end):
+                    wt = -wt
+                total += wt
+                if lab not in hits:
+                    hits.append(lab)
+                spans.append((s_start, s_end + len(w)))
+                continue
+            e, h = _last_match(_RATE_EASE, w), _last_match(_RATE_HIKE, w)
+            if e is None and h is None:
+                continue
+            if e is not None and (h is None or e.start() > h.start()):
+                wt, lab = 14, "금리 인하·완화→금 호재"
+            else:
+                wt, lab = -16, "금리 인상·긴축→금 악재"
+        else:  # fx (원/달러 환율)
+            r, f = _last_match(_DOLLAR_RISE, w), _last_match(_DOLLAR_FALL, w)
+            if r is None and f is None:
+                continue
+            if r is not None and (f is None or r.start() > f.start()):
+                wt, lab = 6, "환율 상승(원화 약세)→원화 금값 우호"
+            else:
+                wt, lab = -6, "환율 하락(원화 강세)→원화 금값 부담"
+        if _is_negated(text, s_start, s_end):
+            wt = -wt
+        total += wt
+        if lab not in hits:
+            hits.append(lab)
+        spans.append((s_start, s_end + len(w)))
+    return total
+
+
+def _add_direct(text: str, regex, weight: int, label: str, spans: list, hits: list):
+    total = 0.0
+    for mm in regex.finditer(text):
+        a, b = mm.span()
+        if any(not (b <= x or a >= y) for x, y in spans):
+            continue
+        wt = -weight if _is_negated(text, a, b) else weight
+        total += wt
+        if label not in hits:
+            hits.append(label)
+        spans.append((a, b))
+    return total
+
+
+def _add_gold_context(text: str, spans: list, hits: list):
+    total = 0.0
+    for sm in _GOLD_SUBJ.finditer(text):
+        s_start, s_end = sm.span()
+        if any(not (s_end <= a or s_start >= b) for a, b in spans):
+            continue
+        w = _window(text, s_end, 36, False)
+        if not w.strip():
+            continue
+        hi = _HIGH_THEN_FALL.search(w)
+        if hi:
+            g_a, g_b = s_end + hi.start(), s_end + hi.end()
+            if not any(not (g_b <= a or g_a >= b) for a, b in spans):
+                wt = -12
+                if _is_negated(text, g_a, g_b):
+                    wt = -wt
+                total += wt
+                if "금값 하락" not in hits:
+                    hits.append("금값 하락")
+                spans.append((g_a, g_b))
+            continue
+        val = 0.0
+        for rx, wt, _kw in _GOLD_RISE_RULES:
+            for mm in rx.finditer(w):
+                g_a, g_b = s_end + mm.start(), s_end + mm.end()
+                if any(not (g_b <= a or g_a >= b) for a, b in spans):
+                    continue
+                ww = -wt if _is_negated(text, g_a, g_b) else wt
+                val += ww
+                spans.append((g_a, g_b))
+        for rx, wt, _kw in _GOLD_FALL_RULES:
+            for mm in rx.finditer(w):
+                g_a, g_b = s_end + mm.start(), s_end + mm.end()
+                if any(not (g_b <= a or g_a >= b) for a, b in spans):
+                    continue
+                ww = wt if _is_negated(text, g_a, g_b) else -wt
+                val += ww
+                spans.append((g_a, g_b))
+        if val == 0:
+            continue
+        # 'steadies/steady' 같은 약한 중립어는 방향 판정에 쓰지 않는다(상쇄 없음).
+        val = max(-30, min(30, val))
+        total += val
+        hits.append("금값 상승" if val > 0 else "금값 하락")
+    return total
+
+
+def _clean_keyword_label(kw: str) -> str:
+    """정규식 키워드 패턴 → 사람이 읽는 키워드 라벨(예: '\\bpressures?\\b' → 'pressures')."""
+    s = str(kw)
+    s = s.replace("\\b", "").replace("\\s?", "").replace("\\s+", " ").replace("\\s", " ")
+    s = s.replace("(?:", "").replace("[- ]", " ").replace("\\", "")
+    s = re.sub(r"[?*+()\[\]|]", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
 
 
 def score_text_sentiment(text: str):
-    """헤드라인/요약 텍스트 → (score -100..100, keywords list, label)."""
+    """헤드라인/요약 텍스트 → (score -100..100, keywords list, label). 금 가격 기준 호재(+)/악재(-)."""
     t = (text or "").lower()
     score = 0.0
-    hits = []
-    for kw, w in POSITIVE_KEYWORDS.items():
-        if kw.lower() in t:
-            score += w
-            hits.append("+" + kw)
-    for kw, w in NEGATIVE_KEYWORDS.items():
-        if kw.lower() in t:
-            score -= w
-            hits.append("-" + kw)
+    hits: list[str] = []
+    spans: list[tuple[int, int]] = []
+
+    # 0) 주어 앞 달러 수식어(v2.1 — 'strong/weak dollar')·금 목적어 동사. 소비 구간을 먼저 잡아 문맥과 이중 가산 방지
+    score += _add_direct(t, _DOLLAR_PRE_STRONG, -14, "달러 강세→금 약세", spans, hits)
+    score += _add_direct(t, _DOLLAR_PRE_WEAK, 12, "달러 약세→금 호재", spans, hits)
+    score += _add_direct(t, _GOLD_OBJ_RISE, 8, "금값 상승", spans, hits)
+    score += _add_direct(t, _GOLD_OBJ_FALL, -8, "금값 하락", spans, hits)
+    score += _add_direct(t, _GOLD_PRE_KO_RISE, 16, "금값 상승", spans, hits)
+    score += _add_direct(t, _GOLD_PRE_KO_FALL, -16, "금값 하락", spans, hits)
+    # 1) 문맥 주어(달러·금리·환율) 역상관 규칙 — 먼저 판정하고 해당 구간을 소비
+    score += _add_context(t, _DOLLAR_SUBJ, "dollar", spans, hits)
+    score += _add_context(t, _RATE_SUBJ, "rate", spans, hits)
+    score += _add_context(t, _FX_SUBJ, "fx", spans, hits)
+    # 강달러/약달러 복합어
+    score += _add_direct(t, re.compile(r"강달러"), -14, "강달러→금 약세", spans, hits)
+    score += _add_direct(t, re.compile(r"약달러"), 12, "약달러→금 호재", spans, hits)
+    # 2) 금 주어 문맥
+    score += _add_gold_context(t, spans, hits)
+    # 3) 일반 방향·안전자산 키워드 (단어 경계, 부정어 반전, 소비 구간 제외)
+    #    v2.1: 일반 악재(_GENERIC_NEG)는 음수로 반영(부정어가 붙으면 양수로 반전).
+    for rx, wt, kw in _GENERIC_POS_RULES:
+        for mm in rx.finditer(t):
+            a, b = mm.span()
+            if any(not (b <= x or a >= y) for x, y in spans):
+                continue
+            score += -wt if _is_negated(t, a, b) else wt
+            label = _clean_keyword_label(kw)
+            if label not in hits:
+                hits.append(label)
+            spans.append((a, b))
+    for rx, wt, kw in _GENERIC_NEG_RULES:
+        for mm in rx.finditer(t):
+            a, b = mm.span()
+            if any(not (b <= x or a >= y) for x, y in spans):
+                continue
+            score += wt if _is_negated(t, a, b) else -wt
+            label = _clean_keyword_label(kw)
+            if label not in hits:
+                hits.append(label)
+            spans.append((a, b))
+
     score = clamp(score)
     if score >= 15:
         label = "호재"
@@ -862,10 +1232,15 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
                  slippage_enabled: bool = True,
                  slippage_pct: float = DEFAULT_SLIPPAGE_PCT,
                  slippage_min_krw: int = DEFAULT_SLIPPAGE_MIN_KRW,
-                 rules: dict | None = None):
+                 rules: dict | None = None,
+                 pause_resume_days: int = 10,
+                 trace: bool = False):
     """days: 날짜 오름차순 리스트 [{date, price, quant_score, vol20_pct}, ...].
 
-    각 날: 종가(price) 기준으로 판단·체결·평가 (과거 참고용, 룩어헤드 없음).
+    룩어헤드 제거: t일 체결은 t-1일 마감까지의 지표(quant_score·vol20_pct·20일선·전일 수익률)로
+    판단한다(신호·지표 시프트). 기준선 buy_hold 만 예외적으로 첫날 종가에 전량 매수한다.
+    pause_resume_days: 서킷브레이커로 정지된 봇을 N거래일 냉각 후 현재 자산을 새 기준선으로 자동 재개
+    (0 이면 기간 끝까지 정지). 수수료 브레이크 창은 '최근 N거래일' 기준으로 계산한다.
     """
     rules = merge_risk_rules(rules)
     params = {
@@ -873,78 +1248,133 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
         "take_profit_pct": float(take_profit_pct),
         "stop_loss_pct": float(stop_loss_pct),
     }
+    dates = [str(d["date"]) for d in days]
     prices = [float(d["price"]) for d in days]
     results = {}
     equity_curves = {}
     trades_by_strategy = {}
+    traces: dict[str, list[dict]] = {}
+    resume_days = max(0, int(pause_resume_days if pause_resume_days is not None else 0))
 
     for sid in STRATEGY_IDS:
         acct = new_account(initial_capital)
         trades = []
+        sid_trace: list[dict] = []
         curve = []
         fee_history = []
         is_managed = STRATEGY_BY_ID[sid]["risk_managed"]
-        # 서킷브레이커에 걸린 봇은 사용자 재개 전까지 계속 PAUSED 상태 (백테스트에서는 기간 끝까지 정지)
-        pause_meta = {"code": None, "reason": None, "at": None}
-        permanently_paused = False
+        paused_at_i = None
+        paused_code = None
+        had_pause = False
+        pause_meta = {"code": None, "reason": None, "at": None, "resumed_at": None, "resume_count": 0}
 
         for i, d in enumerate(days):
             price = int(d["price"])
-            score = float(d.get("quant_score") or 0.0)
-            vol = d.get("vol20_pct")
-            e_move = expected_move_pct(score, vol)
-            day_ret = (prices[i] / prices[i - 1] - 1.0) * 100.0 if i > 0 else 0.0
-            sma20 = _sma(prices, i, 20)
+            # --- look-ahead 제거: t일 판단에는 t-1일까지의 정보만 사용 (i=0 은 신호 없음) ---
+            if i >= 1:
+                prev_day = days[i - 1]
+                score = float(prev_day.get("quant_score") or 0.0)
+                vol = prev_day.get("vol20_pct")
+                e_move = expected_move_pct(score, vol)
+                day_ret = (prices[i - 1] / prices[i - 2] - 1.0) * 100.0 if i >= 2 else 0.0
+                sma20 = _sma(prices, i - 1, 20)
+            else:
+                score = 0.0
+                e_move = 0.0
+                day_ret = 0.0
+                sma20 = None
             ctx = {
                 "score": score, "expected_move_pct": e_move, "price": price,
                 "day_ret_pct": day_ret, "sma20": sma20, "open_overheat": False,
             }
 
+            day_events: list[dict] = []
+            risk_for_trace: dict = {}
             # 1) 리스크 평가 (자동매매 봇만)
+            cooldown_blocked_today = False
             if is_managed:
-                if permanently_paused:
+                # 서킷 정지 후 N거래일 냉각 → 현재 자산을 새 기준선으로 자동 재개
+                if (paused_at_i is not None and (paused_code or "").startswith("CIRCUIT")
+                        and resume_days > 0 and (i - paused_at_i) >= resume_days):
+                    eq_resume = market_value(acct, price)
+                    acct["risk_baseline_equity"] = float(eq_resume)
+                    acct["peak_equity"] = float(eq_resume)
+                    acct["defensive"] = 0
+                    acct["fee_brake"] = 0
+                    acct["cooldown_days_left"] = 0
+                    acct["consecutive_stops"] = 0
+                    paused_at_i = None
+                    paused_code = None
+                    pause_meta["resumed_at"] = dates[i]
+                    pause_meta["resume_count"] = int(pause_meta.get("resume_count", 0)) + 1
+                    day_events.append({"type": "RESUME", "code": "AUTO_RESUME",
+                                       "message": f"{resume_days}거래일 냉각 후 현재 자산 {int(eq_resume):,}원을 새 기준선으로 자동 재개"})
+
+                if paused_at_i is not None:
                     risk = {"paused": True, "blocked_buy": True, "defensive": False,
                             "fee_brake": False, "liquidate": False, "cooldown_active": False}
-                    cooldown_blocked_today = False
                 else:
                     equity_now = market_value(acct, price)
-                    fees_win = fee_last_window(fee_history, int(rules["fee_window_days"]))
-                    was_fb = bool(acct.get("fee_brake"))
-                    was_def = bool(acct.get("defensive"))
+                    fees_win = fee_window_sum(fee_history, dates[:i + 1], int(rules["fee_window_days"]))
                     risk = evaluate_risk(acct, rules, equity_now, acct.get("peak_equity", initial_capital),
-                                         fees_win, was_fb, was_def)
+                                         fees_win, bool(acct.get("fee_brake")), bool(acct.get("defensive")),
+                                         baseline_equity=acct.get("risk_baseline_equity"))
                     cooldown_blocked_today = risk["cooldown_active"]
+                    day_events.extend(risk.get("events") or [])
                     if risk["circuit_triggered"] or risk.get("pause_code") == "MANUAL":
-                        permanently_paused = True
-                        pause_meta = {"code": risk["pause_code"], "reason": risk["pause_reason"], "at": d["date"]}
-                        acct["fee_brake"] = int(risk["fee_brake"])
-                        acct["defensive"] = int(risk["defensive"])
-                    else:
-                        acct["fee_brake"] = int(risk["fee_brake"])
-                        acct["defensive"] = int(risk["defensive"])
+                        paused_at_i = i
+                        paused_code = risk["pause_code"]
+                        had_pause = True
+                        pause_meta = {"code": risk["pause_code"], "reason": risk["pause_reason"], "at": dates[i],
+                                      "resumed_at": None, "resume_count": int(pause_meta.get("resume_count", 0))}
+                    acct["fee_brake"] = int(risk["fee_brake"])
+                    acct["defensive"] = int(risk["defensive"])
+                risk_for_trace = risk
             else:
                 risk = {"paused": False, "blocked_buy": False, "defensive": False,
                         "fee_brake": False, "liquidate": False, "cooldown_active": False}
-                cooldown_blocked_today = False
+                risk_for_trace = risk
 
             # 2) 판단·체결 (하루 최대 1회)
             action = decide_action(sid, acct, ctx, params, rules, risk)
             trade = execute_action(acct, action, price, slippage_enabled, slippage_pct, slippage_min_krw)
+            cooldown_started_flag = False
             if trade:
                 trade.update({"date": d["date"]})
                 trades.append(trade)
                 fee_history.append((d["date"], trade["fee_krw"]))
                 if trade["side"] == "sell" and is_managed:
-                    register_sell_outcome(acct, rules, trade["realized_pnl_krw"],
-                                          bool(trade.get("is_stop_loss")))
+                    evs = register_sell_outcome(acct, rules, trade["realized_pnl_krw"],
+                                                bool(trade.get("is_stop_loss")))
+                    cooldown_started_flag = cooldown_started_today(evs)
+                    day_events.extend(evs)
 
-            # 3) 쿨다운 일수 차감 (쿨다운 중이던 거래일 종료)
+            # 3) 쿨다운 일수 차감 (쿨다운 중이던 거래일 종료 — 오늘 새로 시작한 쿨다운은 차감하지 않음)
             if is_managed:
-                end_of_day_cooldown(acct, cooldown_blocked_today)
+                end_of_day_cooldown(acct, cooldown_blocked_today, cooldown_started_flag)
 
             equity = market_value(acct, price)
             acct["peak_equity"] = max(float(acct.get("peak_equity", initial_capital)), float(equity))
             curve.append({"date": d["date"], "equity": equity})
+            if trace:
+                sid_trace.append({
+                    "date": d["date"], "price": int(price), "equity": int(equity),
+                    "cash_krw": int(acct["cash_krw"]), "grams": int(acct["grams"]),
+                    "avg_cost": float(acct.get("avg_cost", 0.0) or 0.0),
+                    "paused": paused_at_i is not None, "pause_code": paused_code,
+                    "defensive": int(acct.get("defensive", 0)), "fee_brake": int(acct.get("fee_brake", 0)),
+                    "cooldown_days_left": int(acct.get("cooldown_days_left", 0)),
+                    "consecutive_stops": int(acct.get("consecutive_stops", 0)),
+                    "cooldown_blocked": bool(cooldown_blocked_today),
+                    "blocked_buy": bool(risk_for_trace.get("blocked_buy")),
+                    "action": action.get("side") if action else None,
+                    "action_reason": action.get("reason") if action else None,
+                    "trade": ({"side": trade["side"], "grams": trade["grams"], "fill_price": trade["fill_price"],
+                               "fee_krw": trade["fee_krw"], "net_krw": trade["net_krw"],
+                               "realized_pnl_krw": trade.get("realized_pnl_krw"),
+                               "reason": trade.get("reason")} if trade else None),
+                    "events": day_events,
+                })
 
         # 성과 지표
         final_value = curve[-1]["equity"] if curve else initial_capital
@@ -954,7 +1384,6 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
         wins = [t for t in sells if (t["realized_pnl_krw"] or 0) > 0]
         win_rate = round(len(wins) / len(sells) * 100.0, 1) if sells else None
         eq = [c["equity"] for c in curve]
-        # 일별 수익률 기반 변동성 / MDD
         results[sid] = {
             "strategy_id": sid,
             "name": STRATEGY_BY_ID[sid]["name"],
@@ -970,11 +1399,13 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
             "mdd_pct": mdd_pct(eq),
             "final_grams": acct["grams"],
             "final_cash_krw": acct["cash_krw"],
-            "paused_during_test": permanently_paused,
-            "pause_meta": pause_meta if pause_meta["code"] else None,
+            "paused_during_test": had_pause,
+            "pause_meta": pause_meta if had_pause else None,
         }
         equity_curves[sid] = curve
         trades_by_strategy[sid] = trades
+        if trace:
+            traces[sid] = sid_trace
 
     # 초과수익 Alpha vs buy_hold
     bh_ret = results["buy_hold"]["return_pct"]
@@ -982,7 +1413,7 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
         results[sid]["alpha_pct"] = round(results[sid]["return_pct"] - bh_ret, 2)
         results[sid]["excess_vs_hold_krw"] = results[sid]["final_value"] - results["buy_hold"]["final_value"]
 
-    return {
+    out = {
         "params": {
             "initial_capital": int(initial_capital),
             "fee_guard_margin_pct": float(fee_guard_margin_pct),
@@ -991,6 +1422,7 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
             "slippage_enabled": bool(slippage_enabled),
             "slippage_pct": float(slippage_pct),
             "slippage_min_krw": int(slippage_min_krw),
+            "pause_resume_days": resume_days,
         },
         "start_date": days[0]["date"] if days else None,
         "end_date": days[-1]["date"] if days else None,
@@ -999,3 +1431,6 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
         "equity_curves": equity_curves,
         "trades": trades_by_strategy,
     }
+    if trace:
+        out["trace"] = traces
+    return out

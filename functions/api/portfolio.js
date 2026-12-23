@@ -1,49 +1,73 @@
-// 내 수동 모의투자 계좌 API — 1g 정수 · 10원 호가 · 수수료 0.22% · 슬리피지 · 하루 최대 1회
+// 내 수동 모의투자(수동 체험) 계좌 API — 1g 정수 · 10원 호가 · 수수료 0.22% · 슬리피지 · 하루 최대 1회
+// 쓰기(POST)는 guardWrite(동일 오리진 · application/json · 비밀번호 설정 시 세션) + 낙관적 락(version/op_id)으로 보호된다.
 import {
   VERSION, FEE_PCT, ROUNDTRIP_PCT, TAX_PCT, TICK,
   calcFee, slippageAdjust, buyCost, sellProceeds, maxBuyGrams, frictionPct,
-  ceilTick, kstDateStr, kstIso, marketStatus, jsonResponse, errorResponse, readSettings,
+  ceilTick, kstDateStr, kstIso, marketStatus, jsonResponse, errorResponse, serverError, readSettings,
+  breakEvenSellRef, roundTripBreakEven, breakEvenText, kstParts,
 } from '../_lib/domain.js';
+import { loadReferencePrice } from '../_lib/price.js';
+import { guardWrite, logAdminAudit } from '../_lib/auth.js';
 
 const MIN_SEED = 1000000;
 const MAX_SEED = 1000000000;
 
 async function loadRaw(env) {
-  const [acctRes, priceRes, tradesRes, settings] = await Promise.all([
+  const [acctRes, tradesRes, settings, ref] = await Promise.all([
     env.DB.prepare('SELECT * FROM manual_account WHERE id = 1').all(),
-    env.DB.prepare('SELECT trade_date, gold_usd, usdkrw, gold_krw, gold_krw_krx, price_source FROM daily_prices ORDER BY trade_date DESC LIMIT 1').all(),
     env.DB.prepare('SELECT * FROM manual_trades ORDER BY id DESC LIMIT 100').all(),
     readSettings(env),
+    loadReferencePrice(env),
   ]);
   let acct = acctRes.results?.[0];
   if (!acct) {
     await env.DB.prepare(`INSERT OR IGNORE INTO manual_account (id, seed_krw, cash_krw, free_fill, updated_at) VALUES (1, 10000000, 10000000, 1, ?)`).bind(kstIso()).run();
     acct = (await env.DB.prepare('SELECT * FROM manual_account WHERE id = 1').all()).results[0];
   }
-  const priceRow = priceRes.results?.[0] || null;
-  return { acct, priceRow, trades: tradesRes.results || [], settings };
+  return { acct, ref, trades: tradesRes.results || [], settings };
 }
 
-function buildPayload({ acct, priceRow, trades, settings }) {
+function round2(n) { return Math.round(Number(n || 0) * 100) / 100; }
+
+function buildPayload({ acct, ref, trades, settings }) {
   const ms = marketStatus();
   const today = ms.kstDate;
-  const ref = priceRow ? Number(priceRow.gold_krw) : 0;
+  const refPrice = ref ? Number(ref.price) : 0;
   const seed = Number(acct.seed_krw), cash = Number(acct.cash_krw), grams = Number(acct.grams), avg = Number(acct.avg_cost || 0);
-  const marketValue = grams * ref;
+  const marketValue = grams * refPrice;
   const equity = cash + marketValue;
   const unrealized = grams > 0 ? Math.round(marketValue - avg * grams) : 0;
-  const unrealizedPct = grams > 0 && avg > 0 ? Math.round((ref / avg - 1) * 10000) / 100 : 0;
+  const unrealizedPct = grams > 0 && avg > 0 ? Math.round((refPrice / avg - 1) * 10000) / 100 : 0;
   const totalPnl = equity - seed;
   const friction = frictionPct(settings.slippage_pct, settings.slippage_enabled);
-  const breakEvenPrice = grams > 0 && avg > 0 ? ceilTick(avg / (1 - 0.0022)) : null;
+  // 1g 매수→매도 기준 손익분기(현재 기준가 기준) — 데스크·수동 체험 미리보기가 같은 값을 쓴다.
+  const roundBe = roundTripBreakEven(refPrice, settings);
+  // 실제 손익분기: 보유 중이면 평단(수수료·매수 슬리피지 포함) 기준, 미보유면 현재 기준가 1g 매수 가정(roundBe 와 동일)
+  let be = null, beBasis = null;
+  if (grams > 0 && avg > 0) {
+    const beRef = breakEvenSellRef(avg, settings);
+    if (beRef) { be = { break_even_ref: beRef, rise_pct: refPrice ? round2((beRef / refPrice - 1) * 100) : 0 }; beBasis = 'holdings'; }
+  }
+  if (!be) { be = roundBe; beBasis = 'new_buy_1g'; }
   const todayTraded = acct.last_trade_date === today;
   return {
     ok: true, version: VERSION, kstNow: ms.kstNow, market_status: ms,
     price: {
-      ref, as_of_date: priceRow?.trade_date || null,
-      source: 'theoretical', source_label: '이론 환산가 (10원 호가 반올림)',
-      usd_oz: priceRow ? Number(priceRow.gold_usd) : null,
-      usdkrw: priceRow ? Number(priceRow.usdkrw) : null,
+      ref: refPrice,
+      price_as_of: ref ? ref.price_as_of : null,
+      price_as_of_is_date: ref ? ref.source_kind === 'daily_close' : true,
+      quote_time: ref ? ref.quote_time || null : null,
+      as_of_date: ref ? ref.trade_date : null,
+      source: ref ? ref.source_kind : 'daily_close',
+      source_kind: ref ? ref.source_kind : 'daily_close',
+      source_label: ref ? ref.source_label : 'KRX 종가 기준',
+      price_kind: ref && ref.price_kind ? ref.price_kind : ((ref && ref.krx_price) ? 'krx' : 'theoretical'),
+      is_fallback: ref ? !!(ref.is_fallback || !ref.krx_price) : true,
+      krx_price: ref && ref.krx_price !== undefined ? ref.krx_price : null,
+      theoretical_price: ref && ref.theoretical_price !== undefined ? ref.theoretical_price : null,
+      premium_pct: ref && ref.premium_pct !== undefined ? ref.premium_pct : null,
+      usd_oz: ref ? ref.gold_usd : null,
+      usdkrw: ref ? ref.usdkrw : null,
     },
     settings: {
       slippage_enabled: settings.slippage_enabled,
@@ -53,8 +77,14 @@ function buildPayload({ acct, priceRow, trades, settings }) {
     fees: {
       buy_pct: FEE_PCT, sell_pct: FEE_PCT, roundtrip_pct: ROUNDTRIP_PCT, tax_pct: TAX_PCT,
       slippage_pct: settings.slippage_pct, slippage_enabled: settings.slippage_enabled,
-      friction_pct: Math.round(friction * 100) / 100,
+      friction_pct: round2(friction),
       tick: TICK,
+      // 손익분기 통일 필드 — 현재 기준가 1g 매수→매도 실제 매도 기준가·상승률(10원 호가·수수료 반올림)
+      break_even_price: roundBe ? roundBe.break_even_ref : null,
+      break_even_rise_pct: roundBe ? roundBe.rise_pct : null,
+      break_even_buy_fill: roundBe ? roundBe.buy_fill : null,
+      break_even_cost_1g: roundBe ? roundBe.cost_1g : null,
+      break_even_text: breakEvenText(roundBe, settings),
     },
     account: {
       seed_krw: seed, cash_krw: cash, grams, avg_cost: avg,
@@ -67,10 +97,12 @@ function buildPayload({ acct, priceRow, trades, settings }) {
       last_trade_date: acct.last_trade_date || null,
       today_traded: todayTraded,
       free_fill: Number(acct.free_fill ? 1 : 0),
-      break_even_price: breakEvenPrice,
-      break_even_rise_pct: ROUNDTRIP_PCT,
-      break_even_rise_with_slippage_pct: Math.round(friction * 100) / 100,
-      max_buy_grams_without_slippage: maxBuyGrams(cash, ref),
+      break_even_price: be ? be.break_even_ref : null,
+      break_even_rise_pct: be ? be.rise_pct : null,
+      break_even_basis: beBasis,
+      break_even_fee_only_price: (grams > 0 && avg > 0) ? ceilTick(avg / (1 - 0.0022)) : null,
+      break_even_rise_with_slippage_pct: round2(friction),
+      max_buy_grams_without_slippage: maxBuyGrams(cash, refPrice),
     },
     limits: {
       daily_limit: 1, today_traded: todayTraded,
@@ -91,14 +123,24 @@ export async function onRequestGet(context) {
     const raw = await loadRaw(context.env);
     return jsonResponse(buildPayload(raw));
   } catch (e) {
-    return errorResponse('PORTFOLIO_LOAD_FAILED', String(e && e.message || e), 500);
+    return serverError('PORTFOLIO_LOAD_FAILED', e);
   }
+}
+
+function parseGramsInput(v) {
+  let n;
+  if (typeof v === 'number') n = v;
+  else if (typeof v === 'string' && v.trim() !== '' && /^-?\d+$/.test(v.trim())) n = Number(v);
+  else return null;
+  if (!Number.isInteger(n)) return null;
+  return n;
 }
 
 export async function onRequestPost(context) {
   const { env, request } = context;
-  let body;
-  try { body = await request.json(); } catch (e) { return errorResponse('BAD_JSON', 'JSON 본문이 필요합니다.', 400); }
+  const gate = await guardWrite(context);
+  if (gate.error) return gate.error;
+  const body = gate.body;
   const action = body.action;
   const now = kstIso();
   const ms = marketStatus();
@@ -107,18 +149,23 @@ export async function onRequestPost(context) {
   try {
     const raw = await loadRaw(env);
     const acct = raw.acct;
-    const ref = raw.priceRow ? Number(raw.priceRow.gold_krw) : 0;
+    const ref = raw.ref ? Number(raw.ref.price) : 0;
     const settings = raw.settings;
 
     if (action === 'set_free_fill') {
+      if (typeof body.value !== 'boolean') {
+        return errorResponse('INVALID_VALUE', 'value 는 true 또는 false (boolean) 여야 합니다.', 400);
+      }
       const val = body.value ? 1 : 0;
       await env.DB.prepare('UPDATE manual_account SET free_fill=?, updated_at=? WHERE id=1').bind(val, now).run();
+      await logAdminAudit(env, request, 'PORTFOLIO_SET_FREE_FILL', `free_fill=${val}`);
       const fresh = await loadRaw(env);
       return jsonResponse({ ...buildPayload(fresh), message: val ? '시뮬레이션 자유 체결을 켰습니다. 장외에도 현재 기준가로 즉시 체결됩니다.' : '시뮬레이션 자유 체결을 껐습니다. 평일 09:00~15:30 KST 장중에만 체결됩니다.' });
     }
 
     if (action === 'reset_daily') {
       await env.DB.prepare('UPDATE manual_account SET last_trade_date=NULL, updated_at=? WHERE id=1').bind(now).run();
+      await logAdminAudit(env, request, 'PORTFOLIO_RESET_DAILY', '당일 매매 한도 리셋');
       const fresh = await loadRaw(env);
       return jsonResponse({ ...buildPayload(fresh), message: '오늘 매매 한도를 리셋했습니다 (시뮬레이션). 다시 1회 체결할 수 있습니다.' });
     }
@@ -126,19 +173,24 @@ export async function onRequestPost(context) {
     if (action === 'reset' || action === 'set_seed') {
       let seed = Number(acct.seed_krw);
       if (action === 'set_seed') {
-        seed = Math.trunc(Number(body.seed_krw));
-        if (!Number.isFinite(seed) || seed < MIN_SEED || seed > MAX_SEED) {
-          return errorResponse('INVALID_SEED', '초기 시드는 1,000,000원 ~ 1,000,000,000원 범위여야 합니다.', 400);
+        const rawSeed = body.seed_krw;
+        if (typeof rawSeed !== 'number' || !Number.isFinite(rawSeed) || !Number.isInteger(rawSeed)
+            || rawSeed < MIN_SEED || rawSeed > MAX_SEED) {
+          return errorResponse('INVALID_SEED', '초기 시드는 1,000,000원 ~ 1,000,000,000원 범위의 정수여야 합니다.', 400);
         }
+        seed = rawSeed;
       }
       const keepFree = Number(acct.free_fill ? 1 : 0);
+      const opId = crypto.randomUUID();
       await env.DB.batch([
         env.DB.prepare(
           `UPDATE manual_account SET seed_krw=?, cash_krw=?, grams=0, avg_cost=0, realized_pnl_krw=0,
-             total_fees_krw=0, trade_count=0, last_trade_date=NULL, free_fill=?, updated_at=? WHERE id=1`
-        ).bind(seed, seed, keepFree, now),
+             total_fees_krw=0, trade_count=0, last_trade_date=NULL, free_fill=?, updated_at=?,
+             version=COALESCE(version, 0) + 1, last_op_id=? WHERE id=1`
+        ).bind(seed, seed, keepFree, now, opId),
         env.DB.prepare('DELETE FROM manual_trades'),
       ]);
+      await logAdminAudit(env, request, action === 'set_seed' ? 'PORTFOLIO_SET_SEED' : 'PORTFOLIO_RESET', `seed=${seed}`);
       const fresh = await loadRaw(env);
       return jsonResponse({
         ...buildPayload(fresh),
@@ -149,11 +201,11 @@ export async function onRequestPost(context) {
     }
 
     if (action === 'buy' || action === 'sell' || action === 'sell_all') {
-      if (!ref) return errorResponse('NO_PRICE', '기준가 시세가 없어 주문할 수 없습니다.', 500);
+      if (!ref) return errorResponse('NO_PRICE', '기준가 시세가 없어 주문할 수 없습니다.', 503);
       const freeFill = Number(acct.free_fill ? 1 : 0) === 1;
       if (!ms.open && !freeFill) {
         return errorResponse('MARKET_CLOSED',
-          `현재 장외 시간입니다(${ms.kstTime} KST · 평일 09:00~15:30 장 운영). '시뮬레이션 자유 체결'을 켜면 언제든 현재 기준가로 체결됩니다.`, 403);
+          `현재 장외 시간입니다(${ms.kstTime} KST · 평일 09:00~15:30 장 운영${ms.is_holiday ? ` · 오늘은 휴장일(${ms.holiday})` : ''}). '시뮬레이션 자유 체결'을 켜면 언제든 현재 기준가로 체결됩니다.`, 403);
       }
       if (acct.last_trade_date === today) {
         return errorResponse('DAILY_LIMIT',
@@ -167,13 +219,14 @@ export async function onRequestPost(context) {
         grams = Number(acct.grams);
         if (grams < 1) return errorResponse('NO_HOLDINGS', '보유 중인 금이 없어 전량 매도할 수 없습니다.', 400);
       } else {
-        grams = Math.trunc(Number(body.grams));
-        if (!Number.isFinite(grams) || grams < 1) return errorResponse('INVALID_GRAMS', '매매 수량은 1g 이상의 정수여야 합니다.', 400);
+        grams = parseGramsInput(body.grams);
+        if (grams === null || grams < 1) return errorResponse('INVALID_GRAMS', '매매 수량은 1g 이상의 정수여야 합니다.', 400);
         if (grams > 100000) return errorResponse('INVALID_GRAMS', '한 번에 100,000g 을 넘을 수 없습니다.', 400);
       }
       const { fill, slip } = slippageAdjust(ref, side, settings.slippage_enabled, settings.slippage_pct, settings.slippage_min_krw);
       const mode = ms.open ? '장중 체결' : '시뮬레이션 자유 체결';
       const cash = Number(acct.cash_krw), held = Number(acct.grams), avg = Number(acct.avg_cost || 0);
+      const version = Number(acct.version || 0);
       let message = '';
       let tradeRow;
       let upd;
@@ -188,7 +241,7 @@ export async function onRequestPost(context) {
         const newAvg = (avg * held + total) / newG;
         const newCash = cash - total;
         tradeRow = [today, now, 'buy', grams, ref, fill, slip, gross, fee, total, null, newCash, newG, mode,
-          `매수 ${grams}g · 기준가 ${ref.toLocaleString('ko-KR')}원 → 체결가 ${fill.toLocaleString('ko-KR')}원(슬리피지 ${slip.toLocaleString('ko-KR')}원)`];
+          `매수 ${grams}g · 기준가 ${ref.toLocaleString('ko-KR')}원 → 체결가 ${fill.toLocaleString('ko-KR')}원(슬리피지 +${slip.toLocaleString('ko-KR')}원)`];
         upd = [newCash, newG, newAvg, Number(acct.realized_pnl_krw || 0), Number(acct.total_fees_krw || 0) + fee,
           Number(acct.trade_count || 0) + 1, today, now];
         message = `매수 체결: ${grams}g × ${fill.toLocaleString('ko-KR')}원 · 수수료 ${fee.toLocaleString('ko-KR')}원 · 총 결제 ${total.toLocaleString('ko-KR')}원 (${mode})`;
@@ -202,26 +255,37 @@ export async function onRequestPost(context) {
         const newAvg = newG > 0 ? avg : 0;
         const newCash = cash + proceeds;
         tradeRow = [today, now, 'sell', grams, ref, fill, slip, gross, fee, proceeds, realized, newCash, newG, mode,
-          `매도 ${grams}g · 기준가 ${ref.toLocaleString('ko-KR')}원 → 체결가 ${fill.toLocaleString('ko-KR')}원(슬리피지 ${slip.toLocaleString('ko-KR')}원)`];
+          `매도 ${grams}g · 기준가 ${ref.toLocaleString('ko-KR')}원 → 체결가 ${fill.toLocaleString('ko-KR')}원(슬리피지 −${slip.toLocaleString('ko-KR')}원)`];
         upd = [newCash, newG, newAvg, Number(acct.realized_pnl_krw || 0) + realized, Number(acct.total_fees_krw || 0) + fee,
           Number(acct.trade_count || 0) + 1, today, now];
         message = `매도 체결: ${grams}g × ${fill.toLocaleString('ko-KR')}원 · 수수료 ${fee.toLocaleString('ko-KR')}원 · 실수령 ${proceeds.toLocaleString('ko-KR')}원 · 실현손익 ${realized >= 0 ? '+' : ''}${realized.toLocaleString('ko-KR')}원`;
       }
-      await env.DB.batch([
-        env.DB.prepare(
-          `UPDATE manual_account SET cash_krw=?, grams=?, avg_cost=?, realized_pnl_krw=?, total_fees_krw=?,
-             trade_count=?, last_trade_date=?, updated_at=? WHERE id=1`).bind(...upd),
-        env.DB.prepare(
-          `INSERT INTO manual_trades (trade_date, executed_at, side, grams, ref_price, fill_price, slippage_krw,
-             gross_krw, fee_krw, net_krw, realized_pnl_krw, cash_after, grams_after, mode, note)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(...tradeRow),
-      ]);
+
+      // 낙관적 락: version + 최근 거래일 조건이 모두 맞을 때만 갱신. 실패(0행) 시 거래 기록도 INSERT 되지 않는다(op_id 가드).
+      const opId = crypto.randomUUID();
+      const updStmt = env.DB.prepare(
+        `UPDATE manual_account SET cash_krw=?, grams=?, avg_cost=?, realized_pnl_krw=?, total_fees_krw=?,
+           trade_count=?, last_trade_date=?, updated_at=?, version=COALESCE(version, 0) + 1, last_op_id=?
+         WHERE id=1 AND version=? AND (last_trade_date IS NULL OR last_trade_date<>?) AND cash_krw=? AND grams=?`
+      ).bind(...upd, opId, version, today, cash, held);
+      const insStmt = env.DB.prepare(
+        `INSERT INTO manual_trades (trade_date, executed_at, side, grams, ref_price, fill_price, slippage_krw,
+           gross_krw, fee_krw, net_krw, realized_pnl_krw, cash_after, grams_after, mode, note)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM manual_account WHERE id = 1 AND last_op_id = ? AND version = ?)`
+      ).bind(...tradeRow, opId, version + 1);
+      const batchRes = await env.DB.batch([updStmt, insStmt]);
+      const changed = Number(batchRes?.[0]?.meta?.changes || 0);
+      if (changed !== 1) {
+        return errorResponse('CONCURRENT_ORDER', '다른 요청이 먼저 처리되어 주문이 취소되었습니다(동시 주문·중복 클릭 방지). 새로고침 후 다시 시도해 주세요.', 409);
+      }
+      await logAdminAudit(env, request, 'PORTFOLIO_ORDER', `${action} ${grams}g @${fill} (${mode})`);
       const fresh = await loadRaw(env);
       return jsonResponse({ ...buildPayload(fresh), message });
     }
 
-    return errorResponse('UNKNOWN_ACTION', `알 수 없는 action: ${action}`, 400);
+    return errorResponse('UNKNOWN_ACTION', `알 수 없는 action: ${typeof action === 'string' ? action.slice(0, 40) : typeof action}`, 400);
   } catch (e) {
-    return errorResponse('PORTFOLIO_ACTION_FAILED', String(e && e.message || e), 500);
+    return serverError('PORTFOLIO_ACTION_FAILED', e);
   }
 }

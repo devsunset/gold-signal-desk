@@ -62,6 +62,48 @@ class TestTickFeeSlippage(unittest.TestCase):
         self.assertIn("수수료 0.44%", gc.break_even_rise_text(0.05, True))
         self.assertIn("+0.44%", gc.break_even_rise_text(0.05, False))
 
+    def test_break_even_text_unified_with_actual_roundtrip(self):
+        """R4: 손익분기 안내 문구는 근사 0.54%가 아니라 실제 기준가·상승률(155,480원·+0.55%)을 앞세운다."""
+        t = gc.break_even_rise_text(0.05, True, ref_price=154630)
+        self.assertIn("155,480원", t)
+        self.assertIn("+0.55%", t)
+        self.assertIn("수수료 0.44%", t)
+        self.assertIn("슬리피지 약 0.10%", t)
+        self.assertIn("근사 +0.54%", t)
+        # 슬리피지 OFF: 수수료만 반영한 실제 손익분기 기준가·상승률
+        be_off = gc.round_trip_break_even(154630, 0.05, False, 10)
+        t_off = gc.break_even_rise_text(0.05, False, ref_price=154630)
+        self.assertIn(f"{be_off['break_even_ref']:,}원", t_off)
+        self.assertIn(f"+{be_off['rise_pct']:.2f}%", t_off)
+        self.assertIn("슬리피지 OFF", t_off)
+
+    def test_round_trip_break_even_rise_pct_consistent_across_prices(self):
+        """여러 기준가·설정에서 상승률(%)·원화가 같은 round_trip_break_even 결과로 정합하다."""
+        for ref in (10000, 154630, 154820, 200010, 350000):
+            for enabled in (True, False):
+                for pct in (0.0, 0.05, 0.1):
+                    be = gc.round_trip_break_even(ref, pct, enabled, 10)
+                    self.assertEqual(be["ref"], ref)
+                    self.assertEqual(be["break_even_ref"] % 10, 0)
+                    self.assertEqual(be["rise_pct"], round((be["break_even_ref"] / ref - 1) * 100, 2))
+                    # 실제 본전: break_even_ref 의 매도 체결 순수령 >= 1g 매수 총비용
+                    fill, _ = gc.slippage_adjust(be["break_even_ref"], "sell", enabled, pct, 10)
+                    _, _, proceeds = gc.sell_proceeds(1, fill)
+                    self.assertGreaterEqual(proceeds, be["cost_1g"])
+                    # 한 틱 아래 기준가에서는 아직 본전이 아니다(최소 기준가 조건)
+                    below = be["break_even_ref"] - gc.TICK_KRW
+                    if below > ref:
+                        f2, _ = gc.slippage_adjust(below, "sell", enabled, pct, 10)
+                        _, _, p2 = gc.sell_proceeds(1, f2)
+                        self.assertLess(p2, be["cost_1g"])
+
+    def test_break_even_sell_ref_uses_avg_cost_incl_fees(self):
+        """보유 평단 기준: 평단(수수료·슬리피지 포함) 이상이 되는 최소 매도 기준가."""
+        be = gc.round_trip_break_even(154630, 0.05, True, 10)
+        be_ref = gc.break_even_sell_ref(be["cost_1g"], 0.05, True, 10)
+        self.assertEqual(be_ref, be["break_even_ref"])
+        self.assertIsNone(gc.break_even_sell_ref(0))
+
 
 class TestPriceFormula(unittest.TestCase):
     def test_theory_price_formula(self):
@@ -306,19 +348,23 @@ class TestRiskGuard(unittest.TestCase):
         self.assertAlmostEqual(h["to_defensive_pp"], 1.0, places=2)
 
     def test_risk_rules_in_backtest(self):
-        # 급락 시나리오: 첫날 매수 후 -8% 하루에 → 다음날 서킷브레이커로 정지 → 이후 거래 없음
+        # t-1 신호 → t 체결(룩어헤드 제거). d0 신호 30 → d1(150,000) 매수, d2 -8% 급락 → 서킷 정지, d3 반등해도 거래 없음
         days = [
             {"date": "2026-01-01", "price": 150000, "quant_score": 30, "vol20_pct": 2.0},
-            {"date": "2026-01-02", "price": 138000, "quant_score": 30, "vol20_pct": 2.0},
-            {"date": "2026-01-03", "price": 145000, "quant_score": 40, "vol20_pct": 2.0},
+            {"date": "2026-01-02", "price": 150000, "quant_score": 30, "vol20_pct": 2.0},
+            {"date": "2026-01-03", "price": 138000, "quant_score": 40, "vol20_pct": 2.0},
+            {"date": "2026-01-04", "price": 145000, "quant_score": 40, "vol20_pct": 2.0},
         ]
-        bt = gc.run_backtest(days, initial_capital=10_000_000, slippage_enabled=False)
+        bt = gc.run_backtest(days, initial_capital=10_000_000, slippage_enabled=False, pause_resume_days=0)
         ai = bt["results"]["ai_signal"]
         self.assertTrue(ai["paused_during_test"])
         self.assertIn(ai["pause_meta"]["code"], ("CIRCUIT_LOSS", "CIRCUIT_BOTH"))
+        self.assertEqual(ai["pause_meta"]["at"], "2026-01-03")
+        self.assertIsNone(ai["pause_meta"]["resumed_at"])
         self.assertEqual(ai["trade_count"], 1)   # 정지 후 추가 매매 없음
-        # 매수는 1일차(첫날) → ai_signal 은 그날 매수
-        self.assertEqual(bt["trades"]["ai_signal"][0]["date"], "2026-01-01")
+        # t-1(d0) 신호로 t(d1) 체결
+        self.assertEqual(bt["trades"]["ai_signal"][0]["date"], "2026-01-02")
+        self.assertIsNone(ai["pause_meta"]["resume_count"] or None)
 
     def test_open_gap_overheat_blocks_buys(self):
         rules = gc.merge_risk_rules()
@@ -377,6 +423,628 @@ class TestScoringAndSentiment(unittest.TestCase):
         self.assertEqual(lab2, "악재")
         s_neu, _, lab3 = gc.score_text_sentiment("오늘의 날씨")
         self.assertEqual(lab3, "중립")
+
+
+class TestKrxCalendar(unittest.TestCase):
+    def test_known_holidays_and_trading_days(self):
+        import krx_calendar as krx
+        self.assertFalse(krx.is_trading_day("2026-05-05"))
+        self.assertEqual(krx.holiday_name("2026-05-05"), "어린이날")
+        self.assertEqual(krx.holiday_name("2026-06-03"), "전국동시지방선거일")
+        self.assertEqual(krx.holiday_name("2026-02-16"), "설날 연휴")
+        self.assertEqual(krx.holiday_name("2026-07-17"), "제헌절")
+        self.assertEqual(krx.holiday_name("2026-12-31"), "연말 휴장일")
+        self.assertEqual(krx.holiday_name("2025-01-27"), "임시공휴일 (설 연휴)")
+        self.assertEqual(krx.holiday_name("2027-02-09"), "설날 대체휴일")
+        self.assertEqual(krx.holiday_name("2027-12-31"), "연말 휴장일")
+        # 현충일 2026-06-06(토)은 대체공휴일 없음 · 6/8 은 정상 거래일
+        self.assertIsNone(krx.holiday_name("2026-06-08"))
+        self.assertTrue(krx.is_trading_day("2026-06-08"))
+        self.assertIsNone(krx.holiday_name("2026-12-23"))
+        self.assertTrue(krx.is_trading_day("2026-12-23"))
+        self.assertFalse(krx.is_trading_day("2026-12-25"))
+        self.assertFalse(krx.is_trading_day("2026-12-26"))  # 토요일
+        self.assertEqual(krx.next_trading_day("2026-12-22"), "2026-12-23")
+        self.assertEqual(krx.next_trading_day("2026-12-24"), "2026-12-28")
+        self.assertEqual(krx.next_trading_day("2026-05-04"), "2026-05-06")
+
+
+class TestLookAheadAndResume(unittest.TestCase):
+    def test_signal_shifted_no_lookahead(self):
+        days = [
+            {"date": "2026-01-01", "price": 100000, "quant_score": 60, "vol20_pct": 2.0},
+            {"date": "2026-01-02", "price": 120000, "quant_score": -60, "vol20_pct": 2.0},
+            {"date": "2026-01-03", "price": 110000, "quant_score": 0, "vol20_pct": 2.0},
+        ]
+        bt = gc.run_backtest(days, slippage_enabled=False, pause_resume_days=0)
+        ai = bt["trades"]["ai_signal"]
+        # d0 신호(+60)는 d1에 체결 → 120,000원 매수 (d0 종가 100,000원에 사지 않음)
+        self.assertEqual(ai[0]["date"], "2026-01-02")
+        self.assertEqual(ai[0]["fill_price"], 120000)
+        # 기준선 buy_hold 는 신호 없이 첫날 매수
+        self.assertEqual(bt["trades"]["buy_hold"][0]["date"], "2026-01-01")
+
+    def test_pause_resume_option(self):
+        days = [
+            {"date": "2026-01-01", "price": 150000, "quant_score": 40, "vol20_pct": 2.0},
+            {"date": "2026-01-02", "price": 150000, "quant_score": 40, "vol20_pct": 2.0},
+            {"date": "2026-01-03", "price": 138000, "quant_score": 40, "vol20_pct": 2.0},
+            {"date": "2026-01-04", "price": 140000, "quant_score": 40, "vol20_pct": 2.0},
+            {"date": "2026-01-05", "price": 141000, "quant_score": 40, "vol20_pct": 2.0},
+        ]
+        rules = {"liquidate_on_pause": 1}
+        bt0 = gc.run_backtest(days, slippage_enabled=False, rules=rules, pause_resume_days=0)
+        ai0 = bt0["results"]["ai_signal"]
+        self.assertTrue(ai0["paused_during_test"])
+        self.assertIsNone(ai0["pause_meta"]["resumed_at"])
+        self.assertEqual([t["side"] for t in bt0["trades"]["ai_signal"]], ["buy", "sell"])
+        bt2 = gc.run_backtest(days, slippage_enabled=False, rules=rules, pause_resume_days=2)
+        ai2 = bt2["results"]["ai_signal"]
+        self.assertEqual(ai2["pause_meta"]["at"], "2026-01-03")
+        self.assertEqual(ai2["pause_meta"]["resumed_at"], "2026-01-05")
+        self.assertEqual(ai2["pause_meta"]["resume_count"], 1)
+        self.assertEqual([t["side"] for t in bt2["trades"]["ai_signal"]], ["buy", "sell", "buy"])
+        self.assertEqual(bt2["params"]["pause_resume_days"], 2)
+
+
+class TestFeeWindowAndCopy(unittest.TestCase):
+    def test_fee_window_uses_trading_days(self):
+        hist = [("2026-01-01", 100), ("2026-01-02", 200), ("2026-01-05", 300)]
+        dates = ["2026-01-01", "2026-01-02", "2026-01-05"]
+        self.assertEqual(gc.fee_window_sum(hist, dates, 2), 500)
+        self.assertEqual(gc.fee_window_sum(hist, dates, 3), 600)
+        long_dates = ["2026-01-01"] + [f"2026-02-{i:02d}" for i in range(1, 20)]
+        hist2 = [("2026-01-01", 999)]
+        self.assertEqual(gc.fee_window_sum(hist2, long_dates, 20), 999)
+        self.assertEqual(gc.fee_window_sum(hist2, long_dates, 5), 0)
+
+    def test_reason3_no_contradiction(self):
+        ind = {"mom5_pct": 1.0, "mom20_pct": 2.0, "dxy10_pct": -0.5, "us10y_bp": 3.0, "fx10_pct": 0.4, "vix": 16.0}
+        parts = {"dxy": 10.0}
+        # 0.4419 → 표시 0.44% (수수료 0.44%와 같음) → '넘지 못해'로 일관되게 표시 (모순 없음)
+        r3_eq = gc.build_reasons(12.0, 12.0, 12.0, parts, ind, "hold", 0.4419, 0.05, True, 10)[2]
+        self.assertIn("왕복 수수료 0.44%를 넘지 못해", r3_eq)
+        self.assertNotIn("는 넘지만", r3_eq)
+        # 0.45% → 수수료 0.44%는 넘지만 슬리피지 포함 0.54%에는 못 미침
+        r3 = gc.build_reasons(12.0, 12.0, 12.0, parts, ind, "hold", 0.45, 0.05, True, 10)[2]
+        self.assertIn("수수료 왕복 0.44%는 넘지만", r3)
+        self.assertIn("0.54%", r3)
+        self.assertNotIn("0.10%는 넘지만", r3)
+        r3_over = gc.build_reasons(12.0, 12.0, 12.0, parts, ind, "buy", 0.6, 0.05, True, 10)[2]
+        self.assertIn("상회", r3_over)
+        r3_low = gc.build_reasons(12.0, 12.0, 12.0, parts, ind, "hold", 0.3, 0.05, True, 10)[2]
+        self.assertIn("넘지 못해", r3_low)
+
+    def test_fee_pass_flags_rounding(self):
+        self.assertEqual(gc.fee_pass_flags(0.4419, 0.54), (0.0, 0, 0))  # "0.00%p · 수수료 초과" 모순 방지
+        self.assertEqual(gc.fee_pass_flags(0.45, 0.54), (0.01, 1, 0))
+        self.assertEqual(gc.fee_pass_flags(0.60, 0.54), (0.16, 1, 1))
+        self.assertEqual(gc.fee_pass_flags(0.30, 0.54), (-0.14, 0, 0))
+
+    def test_actual_break_even_price_155480(self):
+        be = gc.round_trip_break_even(154630, 0.05, True, 10)
+        self.assertEqual(be["buy_fill"], 154710)
+        self.assertEqual(be["cost_1g"], 155050)
+        self.assertEqual(be["break_even_ref"], 155480)
+        self.assertEqual(be["rise_pct"], 0.55)
+        # +0.54%(155,470)에서는 2원 부족 → 본전 아님
+        self.assertEqual(gc.round_tick(154630 * 1.0054), 155470)
+        fill, _ = gc.slippage_adjust(155470, "sell", True, 0.05, 10)
+        _, _, proceeds = gc.sell_proceeds(1, fill)
+        self.assertLess(proceeds, be["cost_1g"])
+
+    def test_mdd_zero_not_negative_zero(self):
+        self.assertEqual(str(gc.mdd_pct([100, 101, 102])), "0.0")
+
+
+class TestSentimentV2(unittest.TestCase):
+    def _s(self, t):
+        return gc.score_text_sentiment(t)
+
+    def test_dollar_rally_is_bearish_for_gold(self):
+        s, kw, lab = self._s("달러화 8주째 상승 랠리…'해방의 날' 이후 최고")
+        self.assertLess(s, -15)
+        self.assertEqual(lab, "악재")
+
+    def test_fed_hike_and_down_is_bearish(self):
+        s, kw, lab = self._s("Gold Price Today: $3,658 Close, Down 2% on Fed Hike Bets")
+        self.assertLess(s, -15)
+        self.assertEqual(lab, "악재")
+
+    def test_negation_not_optimistic(self):
+        s, kw, lab = self._s("Experts are Not Optimistic About Gold Price in 2027")
+        self.assertLessEqual(s, -15)
+        self.assertEqual(lab, "악재")
+
+    def test_fed_hike_outlook(self):
+        s, kw, lab = self._s("Gold Price Outlook December 2026 After the Fed Hike")
+        self.assertLess(s, -15)
+        self.assertEqual(lab, "악재")
+
+    def test_below_does_not_trigger_low(self):
+        s, kw, lab = self._s("Gold Dips Below $3600 On Rate-hike Bets")
+        self.assertNotIn("low", [k.lower() for k in kw])
+        self.assertLess(s, -15)
+        s1, _, lab1 = self._s("Gold stays below support")
+        self.assertEqual(s1, 0.0)
+        self.assertEqual(lab1, "중립")
+
+    def test_dollar_weakness_is_bullish(self):
+        s, kw, lab = self._s("Dollar weakens as Fed signals rate cut; gold rallies")
+        self.assertGreater(s, 15)
+        self.assertEqual(lab, "호재")
+        s2, kw2, lab2 = self._s("금리 인하 기대에 달러 약세…금값 사상 최고")
+        self.assertGreater(s2, 15)
+        self.assertEqual(lab2, "호재")
+
+    def test_dollar_falls_from_high_is_bullish_for_gold(self):
+        s, kw, lab = self._s("달러인덱스, 21개월래 최고치서 소폭 하락…美 물가지표 발표 주목")
+        self.assertGreater(s, 0)
+
+    def test_geopolitical_is_bullish(self):
+        s, kw, lab = self._s("Middle East tensions lift safe-haven demand for gold")
+        self.assertGreater(s, 15)
+
+    def test_wont_drop_negation(self):
+        s, kw, lab = self._s("Gold won't drop this year as central bank buying continues")
+        self.assertGreater(s, 0)
+
+    def test_keywords_have_no_sign_prefix(self):
+        s, kw, lab = self._s("Gold surges to record high as Fed signals rate cut")
+        self.assertTrue(kw)
+        for k in kw:
+            self.assertFalse(k.startswith(("+", "-")))
+
+
+class TestSentimentV21(unittest.TestCase):
+    """v2.1: 금 직접 동사 가중치 · 주어 앞 달러 수식어 · 금리 배팅 방향 · 약한 중립어(steadies) · 일반 악재 부호."""
+
+    def _s(self, t):
+        return gc.score_text_sentiment(t)
+
+    def test_direct_gold_fall_not_neutral(self):
+        # 화면에서 '중립'으로 오분류된 실제 헤드라인
+        s, kw, lab = self._s("Gold prices fall as dollar steadies ahead of U.S. inflation data")
+        self.assertLessEqual(s, -15)
+        self.assertEqual(lab, "악재")
+        self.assertIn("금값 하락", kw)
+
+    def test_direct_gold_drop_with_strong_dollar_and_rate_pressures(self):
+        s, kw, lab = self._s("Gold prices drop below $3,600 amid strong dollar and Fed rate pressures")
+        self.assertLessEqual(s, -15)
+        self.assertEqual(lab, "악재")
+        self.assertIn("달러 강세→금 약세", kw)
+
+    def test_direct_gold_dips_bearish(self):
+        s, _, lab = self._s("Gold prices dip as dollar steadies")
+        self.assertLessEqual(s, -15)
+        self.assertEqual(lab, "악재")
+
+    def test_direct_gold_surges_against_steady_dollar(self):
+        s, kw, lab = self._s("Gold prices surge as dollar steadies")
+        self.assertGreaterEqual(s, 15)
+        self.assertEqual(lab, "호재")
+        self.assertIn("금값 상승", kw)
+
+    def test_direct_gold_rallies_bullish(self):
+        s, _, lab = self._s("Gold prices rally as dollar steadies")
+        self.assertGreaterEqual(s, 15)
+        self.assertEqual(lab, "호재")
+
+    def test_gold_hits_record_high(self):
+        for t in ("Gold hits record high", "Gold prices hit record"):
+            s, _, lab = self._s(t)
+            self.assertGreaterEqual(s, 15, t)
+            self.assertEqual(lab, "호재", t)
+
+    def test_steady_is_neutral_not_offset(self):
+        for t in ("Gold prices steady ahead of inflation data",
+                  "Gold prices unchanged as dollar steadies",
+                  "Gold prices are steady ahead of inflation data"):
+            s, _, lab = self._s(t)
+            self.assertEqual(s, 0.0, t)
+            self.assertEqual(lab, "중립", t)
+
+    def test_steady_does_not_cancel_gold_fall(self):
+        s_fall, _, _ = self._s("Gold prices fall")
+        s_with_steady, _, _ = self._s("Gold prices fall as dollar steadies")
+        self.assertEqual(s_with_steady, s_fall)
+
+    def test_edge_lower_bearish(self):
+        s, _, lab = self._s("Gold edges lower as dollar steadies")
+        self.assertLessEqual(s, -15)
+        self.assertEqual(lab, "악재")
+
+    def test_stronger_dollar_premodifier(self):
+        s, kw, lab = self._s("Stronger dollar weighs on gold prices")
+        self.assertLessEqual(s, -15)
+        self.assertEqual(lab, "악재")
+        self.assertIn("달러 강세→금 약세", kw)
+
+    def test_weaker_dollar_lifts_gold(self):
+        s, _, lab = self._s("Weaker dollar lifts gold prices")
+        self.assertGreaterEqual(s, 15)
+        self.assertEqual(lab, "호재")
+
+    def test_hawkish_fed_bearish(self):
+        s, _, lab = self._s("Gold prices decline amid hawkish Fed")
+        self.assertLessEqual(s, -15)
+        self.assertEqual(lab, "악재")
+
+    def test_rate_cut_bets_rise_is_bullish(self):
+        s, kw, lab = self._s("Gold prices climb as rate cut bets rise")
+        self.assertGreaterEqual(s, 15)
+        self.assertEqual(lab, "호재")
+        self.assertIn("금리 인하·완화→금 호재", kw)
+
+    def test_rate_hike_bets_fade_is_bullish(self):
+        s, kw, lab = self._s("Gold prices jump as rate hike bets fade")
+        self.assertGreaterEqual(s, 15)
+        self.assertEqual(lab, "호재")
+        self.assertIn("금리 인하·완화→금 호재", kw)
+
+    def test_rate_hike_bets_rise_is_bearish(self):
+        s, _, lab = self._s("Gold price drops 2% as rate hike bets grow")
+        self.assertLessEqual(s, -15)
+        self.assertEqual(lab, "악재")
+
+    def test_mixed_gold_fall_weak_dollar_stays_neutral(self):
+        s, _, lab = self._s("Gold prices fall as dollar weakens")
+        self.assertLess(abs(s), 15)
+        self.assertEqual(lab, "중립")
+
+    def test_not_falling_negation_flips(self):
+        s, _, _ = self._s("Gold prices are not falling")
+        self.assertGreater(s, 0)
+        s2, _, _ = self._s("Gold prices are falling")
+        self.assertLessEqual(s2, -15)
+
+    def test_hold_steady_near_record_not_bullish(self):
+        s, _, lab = self._s("Gold prices hold steady near record high")
+        self.assertLess(s, 15)
+        self.assertEqual(lab, "중립")
+
+    def test_korean_weak_dollar_record_high_bullish(self):
+        s, _, lab = self._s("금값 상승세, 달러 약세에 힘입어 사상 최고")
+        self.assertGreaterEqual(s, 15)
+        self.assertEqual(lab, "호재")
+
+    def test_korean_gold_fall_strong_dollar_bearish(self):
+        s, kw, lab = self._s("금 가격 하락, 달러 강세에 부담")
+        self.assertLessEqual(s, -15)
+        self.assertEqual(lab, "악재")
+        self.assertIn("금값 하락", kw)
+
+    def test_generic_negative_words_are_negative(self):
+        s, kw, lab = self._s("Traders face hawkish pressures")
+        self.assertLess(s, 0)
+        self.assertEqual(lab, "악재")
+        self.assertIn("hawkish", kw)
+        self.assertIn("pressures", kw)
+
+    def test_keyword_labels_are_clean(self):
+        s, kw, lab = self._s("Gold prices drop below $3,600 amid strong dollar and Fed rate pressures")
+        for k in kw:
+            self.assertNotIn("\\", k)
+            self.assertNotIn("?", k)
+            self.assertNotIn("(", k)
+
+    def test_xau_usd_is_gold_subject(self):
+        s, kw, lab = self._s("Gold Price Forecast: XAU/USD looks vulnerable to further fall below $3,600")
+        self.assertLessEqual(s, -15)
+        self.assertEqual(lab, "악재")
+
+    def test_price_in_won_dollars_is_not_dollar_index(self):
+        # '70달러 이상 반등'의 '달러'는 달러인덱스가 아니다 → 달러 강세로 오인하면 안 된다
+        s, kw, lab = self._s("국제 금값 온스당 70달러 이상 반등 소식")
+        self.assertGreater(s, 0)
+        self.assertNotIn("달러 강세→금 약세", kw)
+
+    def test_clause_after_comma_does_not_contaminate_dollar(self):
+        # 'dollar eases, Wall Street surges' — 뒤 절의 다른 주어 상승이 달러 강세로 오인되면 안 된다
+        s, kw, lab = self._s("Gold price rises from two-week low as dollar eases, Fed outlook caps gains")
+        self.assertGreaterEqual(s, 15)
+        self.assertEqual(lab, "호재")
+
+    def test_korean_prefixed_gold_fall(self):
+        s, _, lab = self._s("급락한 국제 금값…국내 금시세는?")
+        self.assertLessEqual(s, -15)
+        self.assertEqual(lab, "악재")
+
+
+class TestTradingEdgeCases(unittest.TestCase):
+    """매매 로직 엣지 케이스: 올인 초과 방지 · 1g 미만 매수 불가 · 과매도 클램프 · AI 홀드 밴드 · 쿨다운 거래일 차감."""
+
+    def test_all_in_buy_never_overspends(self):
+        import random
+        rnd = random.Random(20261223)
+        for _ in range(20000):
+            cash = rnd.randint(1, 20_000_000)
+            fill = rnd.randint(10, 500_000)
+            g = gc.max_buy_grams(cash, fill)
+            if g <= 0:
+                continue
+            _, _, total = gc.buy_cost(g, fill)
+            self.assertLessEqual(total, cash, f"{cash=} {fill=} {g=}")
+        # 1,000만 원 전액 - 154,710원: 64g, 잔여현금 ≥ 0
+        acct = gc.new_account(10_000_000)
+        tr = gc.execute_action(acct, {"side": "buy", "budget_krw": 10_000_000, "reason": "x", "note": ""},
+                               154_630, True, 0.05, 10)
+        self.assertEqual(tr["grams"], 64)
+        self.assertEqual(tr["fill_price"], 154_710)
+        self.assertGreaterEqual(acct["cash_krw"], 0)
+        self.assertEqual(acct["cash_krw"] + tr["net_krw"], 10_000_000)
+
+    def test_buy_below_one_gram_returns_none(self):
+        acct = gc.new_account(10_000_000)
+        before = dict(acct)
+        tr = gc.execute_action(acct, {"side": "buy", "budget_krw": 100_000, "reason": "x", "note": ""},
+                               154_630, True, 0.05, 10)
+        self.assertIsNone(tr)
+        self.assertEqual(acct["grams"], before["grams"])
+        self.assertEqual(acct["cash_krw"], before["cash_krw"])
+        self.assertEqual(acct["trade_count"], 0)
+        # 0g 매도도 None
+        self.assertIsNone(gc.execute_action(acct, {"side": "sell", "grams": 5, "reason": "x", "note": ""}, 154_630))
+
+    def test_sell_grams_clamped_to_holdings(self):
+        acct = gc.new_account(10_000_000)
+        gc.execute_action(acct, {"side": "buy", "budget_krw": 1_000_000, "reason": "x", "note": ""},
+                          154_630, True, 0.05, 10)
+        held = acct["grams"]
+        self.assertGreaterEqual(held, 1)
+        tr = gc.execute_action(acct, {"side": "sell", "grams": 999, "reason": "x", "note": ""}, 154_630)
+        self.assertEqual(tr["grams"], held)
+        self.assertEqual(acct["grams"], 0)
+        self.assertEqual(acct["avg_cost"], 0.0)
+        self.assertIsNone(acct["last_buy_price"])
+        self.assertEqual(acct["tranche_count"], 0)
+
+    def test_ai_signal_trades_only_outside_hold_band(self):
+        rules = gc.merge_risk_rules()
+        risk = {"paused": False, "blocked_buy": False, "defensive": False, "fee_brake": False, "liquidate": False}
+        acct = gc.new_account(10_000_000)
+        # 관망 구간(±15 안)에서는 매수·매도 모두 안 함
+        self.assertIsNone(gc.decide_action("ai_signal", acct, {"score": 10, "expected_move_pct": 1.0, "price": 150000}, {}, rules, risk))
+        self.assertIsNone(gc.decide_action("ai_signal", acct, {"score": 14.9, "expected_move_pct": 1.0, "price": 150000}, {}, rules, risk))
+        act = gc.decide_action("ai_signal", acct, {"score": 15.1, "expected_move_pct": 1.0, "price": 150000}, {}, rules, risk)
+        self.assertEqual(act["side"], "buy")
+        acct["grams"] = 10
+        self.assertIsNone(gc.decide_action("ai_signal", acct, {"score": -10, "expected_move_pct": 1.0, "price": 150000}, {}, rules, risk))
+        act2 = gc.decide_action("ai_signal", acct, {"score": -15.1, "expected_move_pct": 1.0, "price": 150000}, {}, rules, risk)
+        self.assertEqual(act2["side"], "sell")
+        # 보수 모드(수수료 브레이크)면 진입 임계 +10 → 25 초과 필요
+        risk_fb = {**risk, "fee_brake": True}
+        acct0 = gc.new_account(10_000_000)
+        self.assertIsNone(gc.decide_action("ai_signal", acct0, {"score": 20, "expected_move_pct": 1.0, "price": 150000}, {}, rules, risk_fb))
+        self.assertEqual(gc.decide_action("ai_signal", acct0, {"score": 26, "expected_move_pct": 1.0, "price": 150000}, {}, rules, risk_fb)["side"], "buy")
+
+    def test_cooldown_counts_down_by_trading_days_in_backtest(self):
+        # D+0 손절(쿨다운 3거래일) → 이후 3거래일 신규 매수 차단, 4번째 거래일에 해제
+        days = []
+        # 1) 첫날: score 30 → 다음날 매수. 2) 다음날 급락으로 손절 유도.
+        prices = [150000, 150000, 145000, 145000, 145000, 145000, 145000]
+        scores = [30, 30, 30, 30, 30, 30, 30]
+        for i, (p, q) in enumerate(zip(prices, scores)):
+            days.append({"date": f"2026-01-0{i + 1}", "price": p, "quant_score": q, "vol20_pct": 1.0})
+        bt = gc.run_backtest(days, slippage_enabled=False, pause_resume_days=0, stop_loss_pct=1.0, take_profit_pct=50.0)
+        dca = bt["trades"]["momentum_dca"]
+        sells = [t for t in dca if t["side"] == "sell"]
+        self.assertTrue(sells, "손절 매도가 있어야 테스트가 성립")
+        self.assertTrue(sells[0]["is_stop_loss"])
+        first_sell_date = sells[0]["date"]
+        sell_idx = [d["date"] for d in days].index(first_sell_date)
+        # 쿨다운 3거래일 동안은 매수 체결이 없어야 한다
+        for j in range(sell_idx + 1, min(sell_idx + 4, len(days))):
+            self.assertFalse([t for t in dca if t["side"] == "buy" and t["date"] == days[j]["date"]],
+                             f"{days[j]['date']} 쿨다운 중 매수 발생")
+
+    def test_open_gap_overheat_backtest_flag_blocks_buy_ai(self):
+        rules = gc.merge_risk_rules()
+        risk = {"paused": False, "blocked_buy": False, "defensive": False, "fee_brake": False, "liquidate": False}
+        acct = gc.new_account(10_000_000)
+        self.assertIsNone(gc.decide_action("ai_signal", acct,
+                                           {"score": 40, "expected_move_pct": 2.0, "price": 150000, "open_overheat": True}, {}, rules, risk))
+
+
+class TestManualOrderAtomicity(unittest.TestCase):
+    """portfolio.js 낙관적 락과 같은 SQL 조건(version + last_trade_date + last_op_id)으로 동시 주문 검증."""
+
+    def setUp(self):
+        import sqlite3
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.executescript("""
+          CREATE TABLE manual_account (id INTEGER PRIMARY KEY, seed_krw INTEGER, cash_krw INTEGER, grams INTEGER, avg_cost REAL,
+            realized_pnl_krw INTEGER, total_fees_krw INTEGER, trade_count INTEGER, last_trade_date TEXT, free_fill INTEGER,
+            updated_at TEXT, version INTEGER NOT NULL DEFAULT 0, last_op_id TEXT);
+          CREATE TABLE manual_trades (id INTEGER PRIMARY KEY AUTOINCREMENT, trade_date TEXT, executed_at TEXT, side TEXT, grams INTEGER,
+            ref_price INTEGER, fill_price INTEGER, slippage_krw INTEGER, gross_krw INTEGER, fee_krw INTEGER, net_krw INTEGER,
+            realized_pnl_krw INTEGER, cash_after INTEGER, grams_after INTEGER, mode TEXT, note TEXT);
+          INSERT INTO manual_account (id, seed_krw, cash_krw, grams, avg_cost, realized_pnl_krw, total_fees_krw, trade_count, free_fill, updated_at)
+            VALUES (1, 10000000, 9000000, 5, 150000, 0, 0, 0, 1, '2026-12-22T00:00:00+09:00');
+        """)
+
+    def _order(self, op_id, version, cash, held, new_cash, new_grams, side="sell"):
+        cur = self.conn.cursor()
+        cur.execute("""UPDATE manual_account SET cash_krw=?, grams=?, avg_cost=?, realized_pnl_krw=?, total_fees_krw=?,
+             trade_count=?, last_trade_date=?, updated_at=?, version=COALESCE(version,0)+1, last_op_id=?
+           WHERE id=1 AND version=? AND (last_trade_date IS NULL OR last_trade_date<>?) AND cash_krw=? AND grams=?""",
+                    (new_cash, new_grams, 0.0, 0, 0, 1, "2026-12-23", "2026-12-23T10:00:00+09:00", op_id, version, "2026-12-23", cash, held))
+        up = cur.rowcount
+        cur.execute("""INSERT INTO manual_trades (trade_date, executed_at, side, grams, ref_price, fill_price, slippage_krw,
+             gross_krw, fee_krw, net_krw, realized_pnl_krw, cash_after, grams_after, mode, note)
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM manual_account WHERE id=1 AND last_op_id=? AND version=?)""",
+                    ("2026-12-23", "2026-12-23T10:00:00+09:00", side, 5, 154630, 154540, 80, 772700, 1700, 771000, 21000,
+                     new_cash, new_grams, "자유", "x", op_id, version + 1))
+        ins = cur.rowcount
+        self.conn.commit()
+        return up, ins
+
+    def test_concurrent_sell_all_only_one_succeeds(self):
+        # 두 요청이 같은 스냅샷(version=0 · cash 9,000,000 · grams 5)에서 동시에 sell_all 을 계산한 상황
+        self.assertEqual(self._order("op-A", 0, 9_000_000, 5, 9_771_000, 0), (1, 1))
+        self.assertEqual(self._order("op-B", 0, 9_000_000, 5, 9_771_000, 0), (0, 0))
+        cash, grams, ver = self.conn.execute("SELECT cash_krw, grams, version FROM manual_account WHERE id=1").fetchone()
+        self.assertEqual(cash, 9_771_000)   # 실수령이 두 번 더해지지 않음
+        self.assertEqual(grams, 0)
+        self.assertEqual(ver, 1)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM manual_trades").fetchone()[0], 1)
+
+    def test_same_day_second_order_blocked(self):
+        self.assertEqual(self._order("op-A", 0, 9_000_000, 5, 9_771_000, 0), (1, 1))
+        # 같은 날 두 번째 주문(version 이 같더라도)은 last_trade_date 조건으로 차단
+        self.assertEqual(self._order("op-C", 0, 9_771_000, 0, 9_771_000, 0), (0, 0))
+
+
+class TestCooldownOffByOneAndResume(unittest.TestCase):
+    """R3: 이미 쿨다운 중 재손절 시 새 쿨다운이 1거래일 짧아지던 off-by-one + pause→resume 상호작용."""
+
+    def _risk(self, acct, rules, equity=10_000_000, peak=10_000_000):
+        return gc.evaluate_risk(acct, rules, equity=equity, peak_equity=peak,
+                                fees_last_window_krw=0, was_fee_brake=False, was_defensive=False)
+
+    def test_cooldown_refresh_while_active_keeps_full_days(self):
+        # 재현: 쿨다운 1일 남은 날(이미 쿨다운 중) 손절이 또 나면 새 쿨다운 3거래일이 시작돼야 한다.
+        # 수정 전에는 오늘 하루가 차감돼 잔여 2일만 남았다(off-by-one).
+        rules = gc.merge_risk_rules()
+        acct = gc.new_account(10_000_000)
+        acct["grams"] = 10
+        acct["cooldown_days_left"] = 1
+        r = self._risk(acct, rules)
+        self.assertTrue(r["cooldown_active"])
+        self.assertTrue(r["blocked_buy"])          # 오늘은 쿨다운 중(매수 금지)
+
+        evs = gc.register_sell_outcome(acct, rules, realized_pnl_krw=-10_000, is_stop_loss=True)
+        started = gc.cooldown_started_today(evs)
+        self.assertTrue(started, "손절 쿨다운 시작 이벤트가 있어야 한다")
+        self.assertIn("COOLDOWN_START", [e["code"] for e in evs])
+        self.assertEqual(acct["cooldown_days_left"], 3)
+
+        gc.end_of_day_cooldown(acct, r["cooldown_active"], started)
+        self.assertEqual(acct["cooldown_days_left"], 3, "오늘 새로 시작한 쿨다운은 오늘 차감되지 않아야 한다")
+
+        # 이후 정확히 3거래일이 막히고 4번째 거래일에 해제된다.
+        for day in range(3):
+            rr = self._risk(acct, rules)
+            self.assertTrue(rr["blocked_buy"], f"쿨다운 {day + 1}일차 매수 차단")
+            self.assertIsNone(gc.decide_action("ai_signal", acct,
+                                               {"score": 40, "expected_move_pct": 2.0, "price": 150000},
+                                               {}, rules, rr))
+            gc.end_of_day_cooldown(acct, rr["cooldown_active"], False)
+        self.assertEqual(acct["cooldown_days_left"], 0)
+        acct["grams"] = 0
+        free = self._risk(acct, rules)
+        self.assertFalse(free["blocked_buy"])
+        act = gc.decide_action("ai_signal", acct, {"score": 40, "expected_move_pct": 2.0, "price": 150000},
+                               {}, rules, free)
+        self.assertEqual(act["side"], "buy")
+
+    def test_consecutive_stops_triggered_while_active_cooldown_keeps_full_days(self):
+        rules = gc.merge_risk_rules()
+        acct = gc.new_account(10_000_000)
+        acct["grams"] = 5
+        acct["cooldown_days_left"] = 2
+        acct["consecutive_stops"] = 1
+        r = self._risk(acct, rules)
+        self.assertTrue(r["cooldown_active"])
+        # 손절 플래그가 아닌 일반 손실 매도 → 연속 손절 2회로 쿨다운 발동
+        evs = gc.register_sell_outcome(acct, rules, realized_pnl_krw=-1_000, is_stop_loss=False)
+        self.assertEqual([e["code"] for e in evs], ["CONSECUTIVE_STOPS"])
+        self.assertTrue(gc.cooldown_started_today(evs))
+        self.assertEqual(acct["cooldown_days_left"], 3)
+        gc.end_of_day_cooldown(acct, r["cooldown_active"], True)
+        self.assertEqual(acct["cooldown_days_left"], 3)
+
+    def test_fresh_cooldown_counts_three_full_trading_days(self):
+        rules = gc.merge_risk_rules()
+        acct = gc.new_account(10_000_000)
+        # 쿨다운 밖에서 손절 → 오늘은 차감 대상 아님(기존과 동일하게 3거래일 차단)
+        r = self._risk(acct, rules)
+        self.assertFalse(r["cooldown_active"])
+        evs = gc.register_sell_outcome(acct, rules, realized_pnl_krw=-5_000, is_stop_loss=True)
+        started = gc.cooldown_started_today(evs)
+        gc.end_of_day_cooldown(acct, r["cooldown_active"], started)
+        self.assertEqual(acct["cooldown_days_left"], 3)
+        blocked = 0
+        for _ in range(5):
+            rr = self._risk(acct, rules)
+            if rr["blocked_buy"]:
+                blocked += 1
+            gc.end_of_day_cooldown(acct, rr["cooldown_active"], False)
+        self.assertEqual(blocked, 3)
+
+    def test_fee_window_20_trading_days_across_holiday(self):
+        # 2026-12-25(크리스마스) 휴장을 건너뛰고 거래일만 세어야 최근 20거래일 경계가 정확하다.
+        import krx_calendar as krx
+        import datetime as dt
+        # 2026-12-28(재개 거래일) 직전 21거래일을 모은다 — 12-25(크리스마스)는 빠진다.
+        d = dt.date(2026, 12, 28)
+        back = []
+        while len(back) < 21:
+            if krx.is_trading_day(d.isoformat()):
+                back.append(d.isoformat())
+            d -= dt.timedelta(days=1)
+        back = list(reversed(back))
+        self.assertNotIn("2026-12-25", back)   # 휴장일은 목록에 없음
+        self.assertEqual(back[-1], "2026-12-28")
+        hist = [(x, 1000) for x in back]
+        self.assertEqual(gc.fee_window_sum(hist, back, 20), 20_000)
+        # 휴장일을 잘못 끼워 넣으면 창이 19거래일로 줄어드는 것을 보여준다(회귀 방지 근거)
+        wrong = sorted(back + ["2026-12-25"])[-20:]
+        self.assertEqual(gc.fee_window_sum(hist, wrong, 20), 19_000)
+        # 20거래일보다 오래된 체결 수수료는 창 밖으로 빠져야 한다
+        hist2 = [(back[0], 5000)] + [(x, 1000) for x in back[1:]]
+        self.assertEqual(gc.fee_window_sum(hist2, back, 20), 20_000)
+
+    def test_pause_resume_resets_defensive_and_buys_full_size(self):
+        # d0: 신호 +40 → d1 매수(150,000) / d2 급락(-7.3%) → 서킷 정지·전량 현금화 / d3 정지 / d4 자동 재개
+        # 재개 시 방어모드·쿨다운·연속손절을 초기화하고 현재 자산을 새 기준선으로 삼아야 한다.
+        days = [
+            {"date": "2026-01-01", "price": 150000, "quant_score": 40, "vol20_pct": 2.0},
+            {"date": "2026-01-02", "price": 150000, "quant_score": 40, "vol20_pct": 2.0},
+            {"date": "2026-01-03", "price": 139000, "quant_score": 40, "vol20_pct": 2.0},
+            {"date": "2026-01-04", "price": 139000, "quant_score": 40, "vol20_pct": 2.0},
+            {"date": "2026-01-05", "price": 139000, "quant_score": 40, "vol20_pct": 2.0},
+        ]
+        bt = gc.run_backtest(days, slippage_enabled=False, pause_resume_days=2,
+                             rules={"liquidate_on_pause": 1})
+        ai = bt["results"]["ai_signal"]
+        self.assertTrue(ai["paused_during_test"])
+        self.assertEqual(ai["pause_meta"]["at"], "2026-01-03")
+        self.assertEqual(ai["pause_meta"]["resumed_at"], "2026-01-05")
+        trades = bt["trades"]["ai_signal"]
+        self.assertEqual([t["date"] for t in trades], ["2026-01-02", "2026-01-03", "2026-01-05"])
+        self.assertEqual([t["side"] for t in trades], ["buy", "sell", "buy"])
+        # 매도 후 현금으로 재개일 전량 매수(방어 모드 50% 축소가 초기화돼야 66g, 방어모드가 남으면 33g)
+        cash_after_sell = trades[1]["cash_after"]
+        expected_g = gc.max_buy_grams(cash_after_sell, 139000)
+        self.assertEqual(expected_g, 66)
+        self.assertEqual(trades[2]["grams"], expected_g)
+        self.assertGreater(trades[2]["grams"], expected_g // 2)
+
+    def test_evaluate_risk_after_resume_baseline_has_no_old_loss(self):
+        # 재개 직후: 현재 자산을 새 기준선·고점으로 삼으면 누적 0%·방어/서킷 미발동이어야 한다.
+        rules = gc.merge_risk_rules()
+        acct = gc.new_account(10_000_000)
+        eq = 9_300_000
+        acct["risk_baseline_equity"] = float(eq)
+        acct["peak_equity"] = float(eq)
+        acct["cooldown_days_left"] = 0
+        acct["consecutive_stops"] = 0
+        acct["defensive"] = 0
+        r = gc.evaluate_risk(acct, rules, equity=eq, peak_equity=eq, fees_last_window_krw=0,
+                             was_fee_brake=False, was_defensive=False)
+        self.assertFalse(r["paused"])
+        self.assertFalse(r["defensive"])
+        self.assertFalse(r["cooldown_active"])
+        self.assertEqual(r["cum_return_pct"], 0.0)
+        self.assertEqual(r["drawdown_pct"], 0.0)
+        # 같은 날 조금만 더 하락해도 새 기준선 기준 -3%/−5%에 이미 닿지 않는다
+        r2 = gc.evaluate_risk(acct, rules, equity=int(eq * 0.975), peak_equity=eq, fees_last_window_krw=0,
+                              was_fee_brake=False, was_defensive=False)
+        self.assertFalse(r2["paused"])
+        self.assertFalse(r2["defensive"])
 
 
 if __name__ == "__main__":

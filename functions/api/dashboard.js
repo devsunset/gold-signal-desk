@@ -1,8 +1,11 @@
-// 데스크(대시보드) API — 현재 금 1g 추정가 · 오늘의 신호 · 거시 지표 5종 · 수수료 · 포워드 현황
+// 데스크(대시보드) API — 현재 금 1g 추정가 · 오늘의 신호 · 거시 지표 5종 · 수수료 · 자동매매(포워드) 현황
 import {
   VERSION, FEE_PCT, ROUNDTRIP_PCT, TAX_PCT, TICK, SCHEDULE, MANAGED_IDS, STATUS_LABELS,
-  frictionPct, kstDateStr, kstIso, marketStatus, jsonResponse, errorResponse, readSettings, normalizeRules,
+  STRATEGY_IDS, STRATEGY_META,
+  frictionPct, kstDateStr, kstIso, marketStatus, jsonResponse, errorResponse, serverError, readSettings, normalizeRules,
+  KRX_HOLIDAYS, nextPredictionDate, roundTripBreakEven, breakEvenText,
 } from '../_lib/domain.js';
+import { loadReferencePrice } from '../_lib/price.js';
 
 function pctChange(v, prev) {
   if (v === null || v === undefined || !prev) return null;
@@ -18,9 +21,9 @@ export async function onRequestGet(context) {
     const ms = marketStatus();
     const settings = await readSettings(env);
     const stmts = [
-      env.DB.prepare('SELECT * FROM daily_prices ORDER BY trade_date DESC LIMIT 1'),
-      env.DB.prepare('SELECT * FROM daily_prices ORDER BY trade_date DESC LIMIT 1 OFFSET 1'),
-      env.DB.prepare('SELECT trade_date, gold_usd, usdkrw, dxy, us10y, vix, gold_krw, quant_score FROM daily_prices ORDER BY trade_date DESC LIMIT 30'),
+      env.DB.prepare('SELECT * FROM daily_prices WHERE is_trading_day = 1 ORDER BY trade_date DESC LIMIT 1'),
+      env.DB.prepare('SELECT * FROM daily_prices WHERE is_trading_day = 1 ORDER BY trade_date DESC LIMIT 1 OFFSET 1'),
+      env.DB.prepare('SELECT trade_date, gold_usd, usdkrw, dxy, us10y, vix, gold_krw, quant_score FROM daily_prices WHERE is_trading_day = 1 ORDER BY trade_date DESC LIMIT 30'),
       env.DB.prepare('SELECT * FROM market_signal WHERE id = 1'),
       env.DB.prepare('SELECT * FROM forward_predictions WHERE predict_date = ?').bind(today),
       env.DB.prepare('SELECT * FROM forward_predictions ORDER BY predict_date DESC LIMIT 6'),
@@ -32,13 +35,20 @@ export async function onRequestGet(context) {
       env.DB.prepare(`SELECT s.strategy_id, s.equity_krw, s.trade_date FROM forward_daily_snapshots s
                       JOIN (SELECT strategy_id, MAX(trade_date) AS md FROM forward_daily_snapshots GROUP BY strategy_id) m
                         ON s.strategy_id = m.strategy_id AND s.trade_date = m.md`),
-      env.DB.prepare('SELECT COUNT(*) AS c, MAX(collected_at) AS last FROM news'),
-      env.DB.prepare('SELECT url_hash, title, link, source, published_at, sentiment_score, sentiment_label FROM news ORDER BY published_at DESC LIMIT 4'),
+      env.DB.prepare(`SELECT COUNT(*) AS c, MAX(collected_at) AS last,
+                        SUM(CASE WHEN sentiment_score >= 15 THEN 1 ELSE 0 END) AS pos,
+                        SUM(CASE WHEN sentiment_score <= -15 THEN 1 ELSE 0 END) AS neg,
+                        SUM(CASE WHEN sentiment_score > -15 AND sentiment_score < 15 THEN 1 ELSE 0 END) AS neu
+                      FROM news`),
+      env.DB.prepare('SELECT * FROM news ORDER BY published_at DESC LIMIT 4'),
       env.DB.prepare('SELECT COUNT(DISTINCT trade_date) AS n FROM forward_daily_snapshots'),
       env.DB.prepare('SELECT * FROM risk_events ORDER BY id DESC LIMIT 6'),
       env.DB.prepare('SELECT 1 AS x FROM forward_daily_snapshots WHERE trade_date = ? LIMIT 1').bind(today),
+      env.DB.prepare("SELECT status, summary FROM pipeline_runs WHERE job = 'trade' AND trade_date = ? ORDER BY id DESC LIMIT 1").bind(today),
+      env.DB.prepare('SELECT * FROM forward_trades ORDER BY id DESC LIMIT 6'),
     ];
     const res = await env.DB.batch(stmts);
+    const ref = await loadReferencePrice(env);
     const r = (i) => res[i].results || [];
     const latest = r(0)[0] || null;
     const prev = r(1)[0] || null;
@@ -52,13 +62,22 @@ export async function onRequestGet(context) {
     const ruleRows = r(9);
     const tradesToday = Number((r(10)[0] || {}).n || 0);
     const latestSnaps = r(11);
-    const newsAgg = r(12)[0] || { c: 0, last: null };
+    const newsAgg = r(12)[0] || { c: 0, last: null, pos: 0, neg: 0, neu: 0 };
     const newsPreview = r(13);
     const distinctSnaps = Number((r(14)[0] || {}).n || 0);
     const riskEvents = r(15);
     const snapshotToday = r(16).length > 0;
+    const tradeRun = r(17)[0] || null;
+    const recentTrades = (r(18) || []).map((t) => ({
+      id: t.id, strategy_id: t.strategy_id, trade_date: t.trade_date, executed_at: t.executed_at,
+      timing: t.timing, side: t.side, grams: Number(t.grams), ref_price: Number(t.ref_price),
+      fill_price: Number(t.fill_price), slippage_krw: Number(t.slippage_krw || 0),
+      gross_krw: Number(t.gross_krw), fee_krw: Number(t.fee_krw), net_krw: Number(t.net_krw),
+      realized_pnl_krw: t.realized_pnl_krw === null ? null : Number(t.realized_pnl_krw),
+      reason: t.reason, note: t.note, signal: t.signal,
+    }));
 
-    if (!latest) {
+    if (!latest && !ref) {
       return errorResponse('NO_MARKET_DATA', '시세 데이터가 아직 적재되지 않았습니다. 파이프라인을 먼저 실행하세요.', 503);
     }
 
@@ -78,10 +97,42 @@ export async function onRequestGet(context) {
       { id: 'vix', symbol: '^VIX', name: 'VIX 공포지수', value: latest.vix, prev: prev?.vix, change_pct: pctChange(latest.vix, prev?.vix), unit: 'pt', date: latest.trade_date, spark: spark('vix') },
     ];
 
-    const goldKrw = Number(latest.gold_krw);
-    const prevKrw = prev ? Number(prev.gold_krw) : null;
-    const krxActual = latest.gold_krw_krx !== null && latest.gold_krw_krx !== undefined ? Number(latest.gold_krw_krx) : null;
+    const goldKrw = ref ? Number(ref.price) : Number(latest.gold_krw);
+    // 실시간/장중 기준가(latest_quote)가 최신 일봉(전일 종가)보다 뒤 날짜의 "장중·장후" 시세면 직전 종가는 최신 일봉이다.
+    // (장전 스냅샷 source_kind='premarket' 은 최신 일봉 종가 자체가 기준가이므로 그 전일 일봉이 전일 종가다.)
+    const refQuoteDate = ref && ref.quote_date ? String(ref.quote_date) : null;
+    const refKind = ref ? String(ref.source_kind || '') : '';
+    const liveSession = refKind && refKind !== 'premarket' && refKind !== 'daily_close';
+    const liveAfterLatest = !!(liveSession && refQuoteDate && latest && refQuoteDate > String(latest.trade_date));
+    const prevKrw = liveAfterLatest ? Number(latest.gold_krw) : (prev ? Number(prev.gold_krw) : null);
+    const krxActual = ref ? (ref.krx_price !== undefined ? ref.krx_price : ref.krx_actual) : null;
+    const theoryPrice = ref ? (ref.theoretical_price !== undefined ? ref.theoretical_price : null) : Number(latest.gold_krw_theory !== undefined && latest.gold_krw_theory !== null ? latest.gold_krw_theory : latest.gold_krw);
+    const premiumPct = ref ? (ref.premium_pct !== undefined && ref.premium_pct !== null ? ref.premium_pct : null) : null;
+    const premiumKrw = (krxActual && theoryPrice) ? Math.round(Number(krxActual) - Number(theoryPrice)) : null;
+    const isFallback = krxActual === null || krxActual === undefined;
     const friction = frictionPct(settings.slippage_pct, settings.slippage_enabled);
+    const be = roundTripBreakEven(goldKrw, settings);
+
+    // 데스크 '전략 봇 보드' 요약 — 4대 봇 현재 자산·수익률·상태 (계좌 + 실시간 기준가 평가)
+    const deskBots = STRATEGY_IDS.map((sid) => {
+      const a = acctBySid[sid];
+      if (!a) return null;
+      const initial = Number(a.initial_capital) || 1;
+      const equity = Number(a.cash_krw) + Number(a.grams) * goldKrw;
+      let st = 'NORMAL';
+      if (Number(a.paused)) st = 'PAUSED';
+      else if (Number(a.cooldown_days_left) > 0) st = 'COOLDOWN';
+      else if (Number(a.defensive)) st = 'DEFENSIVE';
+      const meta = STRATEGY_META[sid] || {};
+      return {
+        strategy_id: sid, name: a.name || meta.name || sid, badge: meta.badge || '',
+        risk_managed: !!meta.riskManaged,
+        equity, cum_return_pct: round2((equity / initial - 1) * 100),
+        grams: Number(a.grams || 0), trade_count: Number(a.trade_count || 0),
+        paused: Number(a.paused || 0), status: st, status_label: STATUS_LABELS[st] || st,
+        cooldown_days_left: Number(a.cooldown_days_left || 0), fee_brake: Number(a.fee_brake || 0),
+      };
+    }).filter(Boolean);
 
     // 오늘의 신호: 오늘 장전 확정 예측이 있으면 그것, 없으면 참고(draft) 신호
     let signal;
@@ -121,11 +172,12 @@ export async function onRequestGet(context) {
       signal = null;
     }
 
-    // 오늘 4단계 진행 상태
+    // 오늘 4단계 진행 상태 (trade 단계는 성공한 trade 실행이 있을 때만 'no_trade')
+    const tradeRunOk = !!tradeRun && tradeRun.status === 'ok';
     const phases = {
       premarket: todayPred ? 'done' : 'pending',
       open_check: todayCheck ? (todayCheck.status === 'overheated' ? 'overheated' : 'done') : 'pending',
-      trade: tradesToday > 0 ? 'done' : (snapshotToday && todayPred ? 'no_trade' : 'pending'),
+      trade: tradesToday > 0 ? 'done' : (tradeRunOk && todayPred ? 'no_trade' : 'pending'),
       settle: snapshotToday ? 'done' : 'pending',
     };
 
@@ -154,36 +206,75 @@ export async function onRequestGet(context) {
       };
     }).filter(Boolean);
 
+    const slipRound = settings.slippage_enabled ? round2(settings.slippage_pct * 2) : 0;
+    const nextPred = nextPredictionDate();
+
     const payload = {
       ok: true, version: VERSION, kstNow: ms.kstNow, market_status: ms,
       price: {
         gold_krw: goldKrw, prev_gold_krw: prevKrw,
+        last_close_krw: latest ? Number(latest.gold_krw) : null,
+        last_close_date: latest ? latest.trade_date : null,
         change_krw: prevKrw ? goldKrw - prevKrw : null,
         change_pct: prevKrw ? round2((goldKrw / prevKrw - 1) * 100) : null,
-        as_of_date: latest.trade_date,
-        source: latest.price_source || 'theoretical',
-        source_label: krxActual !== null ? 'KRX 공식 종가 기준' : '이론 환산가 기준',
-        source_note: krxActual !== null
-          ? '한국거래소 금시장 1g 공식 종가와 비교한 괴리율을 함께 표시합니다.'
-          : 'KRX 공개 시세 조회가 불가해 Yahoo Finance(GC=F × USD/KRW ÷ 31.1034768) 이론 환산가를 10원 호가로 반올림해 표시합니다. 실제 KRX 체결가와 차이(괴리율)가 있을 수 있습니다.',
-        usd_oz: Number(latest.gold_usd), usdkrw: Number(latest.usdkrw),
-        tick: TICK, formula: '(GC=F × USD/KRW) ÷ 31.1034768 → 10원 단위 반올림',
-        krx_actual: krxActual, krx_premium_pct: latest.premium_pct === null || latest.premium_pct === undefined ? null : Number(latest.premium_pct),
+        as_of_date: ref ? ref.trade_date : latest.trade_date,
+        price_as_of: ref ? ref.price_as_of : latest.trade_date,
+        price_as_of_is_date: ref ? ref.source_kind === 'daily_close' : true,
+        quote_time: ref ? ref.quote_time || null : null,
+        source: ref ? ref.source_kind : (latest.price_source === 'krx' ? 'daily_close' : 'theoretical'),
+        source_kind: ref ? ref.source_kind : 'daily_close',
+        source_label: ref ? ref.source_label : 'KRX 종가 기준',
+        price_kind: isFallback ? 'theoretical' : 'krx',
+        is_fallback: isFallback,
+        krx_price: krxActual === undefined ? null : krxActual,
+        theoretical_price: theoryPrice,
+        premium_pct: premiumPct,
+        premium_krw: premiumKrw,
+        krx_source: '네이버 증권 KRX 금시장 금 99.99% 1g (M04020000)',
+        source_note: isFallback
+          ? 'KRX 금현물 시세를 불러오지 못해 Yahoo Finance 이론 환산가(GC=F × USD/KRW ÷ 31.1034768)로 대체 표시하고 있습니다. 실제 KRX 체결가와 차이(괴리율)가 있을 수 있습니다.'
+          : '한국거래소(KRX) 금시장 금 99.99% 1g 실제 체결가입니다. 국제 이론가(GC=F × USD/KRW ÷ 31.1034768)와의 괴리율을 함께 표시합니다.',
+        usd_oz: ref ? ref.gold_usd : Number(latest.gold_usd),
+        usdkrw: ref ? ref.usdkrw : Number(latest.usdkrw),
+        tick: TICK, formula: '국제 이론가 = (GC=F × USD/KRW) ÷ 31.1034768 → 10원 호가 반올림',
+        krx_actual: krxActual, krx_premium_pct: premiumPct,
+        spark: hist.map((h) => (h.gold_krw === null || h.gold_krw === undefined ? null : Number(h.gold_krw))),
+        spark_dates: hist.map((h) => h.trade_date),
         mom5_pct: latest.mom5_pct === null ? null : Number(latest.mom5_pct),
         mom20_pct: latest.mom20_pct === null ? null : Number(latest.mom20_pct),
         vol20_pct: latest.vol20_pct === null ? null : Number(latest.vol20_pct),
         quant_score: latest.quant_score === null ? null : Number(latest.quant_score),
       },
+      bots: deskBots,
+      risk_rules: commonRules,
       indicators,
       signal,
+      settings: {
+        slippage_enabled: settings.slippage_enabled, slippage_pct: settings.slippage_pct,
+        slippage_min_krw: settings.slippage_min_krw, open_check_gap_pct: settings.open_check_gap_pct,
+      },
+      calendar: {
+        holidays: KRX_HOLIDAYS,
+        today,
+        next_trading_day: ms.next_trading_day,
+        next_prediction_date: nextPred,
+        guard_pct: settings.open_check_gap_pct,
+      },
       fee: {
         buy_pct: FEE_PCT, sell_pct: FEE_PCT, roundtrip_pct: ROUNDTRIP_PCT, tax_pct: TAX_PCT,
         slippage_enabled: settings.slippage_enabled, slippage_pct: settings.slippage_pct,
         slippage_min_krw: settings.slippage_min_krw,
-        slip_roundtrip_pct: settings.slippage_enabled ? round2(settings.slippage_pct * 2) : 0,
+        slip_roundtrip_pct: slipRound,
         friction_pct: round2(friction),
-        break_even_fee_text: '최소 +0.44% 이상 상승해야 본전 (수수료만)',
-        break_even_text: `최소 +${round2(friction).toFixed(2)}% 이상 상승해야 본전 (수수료 0.44% + 슬리피지 약 ${round2(friction - 0.44).toFixed(2)}%)`,
+        actual_break_even_price: be ? be.break_even_ref : null,
+        actual_break_even_rise_pct: be ? be.rise_pct : null,
+        actual_break_even_buy_fill: be ? be.buy_fill : null,
+        // 손익분기 통일 필드(portfolio.js 와 동일 이름·동일 계산)
+        break_even_price: be ? be.break_even_ref : null,
+        break_even_rise_pct: be ? be.rise_pct : null,
+        break_even_cost_1g: be ? be.cost_1g : null,
+        break_even_fee_text: '수수료만 계산 시 +0.44% 이상 상승해야 본전',
+        break_even_text: breakEvenText(be, settings),
         tax_note: '매매차익 비과세(0%) · 실물 인출 시 부가세 10% 별도 안내',
         unit_note: '거래 단위 1g 정수 · 호가 단위 10원 · 장 운영 평일 09:00~15:30 KST',
       },
@@ -194,6 +285,7 @@ export async function onRequestGet(context) {
         status: tradingDays === 0 ? 'waiting' : 'running',
         snapshot_today: snapshotToday,
         first_prediction_pending: Number(predCount.total || 0) === 0,
+        next_prediction_date: nextPred,
         prediction_stats: {
           total: Number(predCount.total || 0), evaluated: Number(predCount.evaluated || 0),
           hits: Number(predCount.hits || 0),
@@ -203,13 +295,17 @@ export async function onRequestGet(context) {
         today: {
           date: today, prediction: todayPred ? { signal: todayPred.signal, signal_label: todayPred.signal_label, composite_score: Number(todayPred.composite_score), generated_at: todayPred.generated_at } : null,
           open_check: todayCheck, trades_today: tradesToday,
+          trade_run_status: tradeRun ? tradeRun.status : null,
           phases,
         },
         recent_predictions: recentPreds.slice(-4).reverse().map((p) => ({
           predict_date: p.predict_date, generated_at: p.generated_at, signal: p.signal, signal_label: p.signal_label,
-          composite_score: Number(p.composite_score), actual_return_pct: p.actual_return_pct === null ? null : Number(p.actual_return_pct),
+          composite_score: Number(p.composite_score), expected_move_pct: p.expected_move_pct === null ? null : Number(p.expected_move_pct),
+          reason3: p.reason3 || null,
+          actual_return_pct: p.actual_return_pct === null ? null : Number(p.actual_return_pct),
           hit: p.hit === null ? null : Number(p.hit), evaluated_at: p.evaluated_at,
         })),
+        recent_trades: recentTrades,
         schedule: SCHEDULE,
       },
       risk_summary: {
@@ -219,15 +315,17 @@ export async function onRequestGet(context) {
       },
       news_preview: {
         count: Number(newsAgg.c || 0), collected_at: newsAgg.last || null,
+        counts: { total: Number(newsAgg.c || 0), pos: Number(newsAgg.pos || 0), neg: Number(newsAgg.neg || 0), neu: Number(newsAgg.neu || 0) },
         news_score: draft ? Number(draft.news_score) : null,
         items: newsPreview.map((n) => ({
-          url_hash: n.url_hash, title: n.title, link: n.link, source: n.source, published_at: n.published_at,
+          url_hash: n.url_hash, title: n.title, title_ko: (n.title_ko && String(n.title_ko).trim()) || null,
+          link: n.link, source: n.source, lang: n.lang || null, published_at: n.published_at,
           sentiment_score: n.sentiment_score === null ? null : Number(n.sentiment_score), sentiment_label: n.sentiment_label,
         })),
       },
     };
     return jsonResponse(payload);
   } catch (e) {
-    return errorResponse('DASHBOARD_FAILED', String(e && e.message || e), 500);
+    return serverError('DASHBOARD_FAILED', e);
   }
 }

@@ -46,14 +46,34 @@ def run(initial_capital=gc.DEFAULT_INITIAL_CAPITAL,
         stop_loss_pct=gc.DEFAULT_STOP_LOSS_PCT,
         slippage_enabled=gc.DEFAULT_SLIPPAGE_ENABLED,
         slippage_pct=gc.DEFAULT_SLIPPAGE_PCT,
-        slippage_min_krw=gc.DEFAULT_SLIPPAGE_MIN_KRW):
-    rep = load_history()
-    days = [{"date": h["trade_date"], "price": int(h["gold_krw"]),
-             "quant_score": h["quant_score"], "vol20_pct": h["vol20_pct"]} for h in rep["history"]]
+        slippage_min_krw=gc.DEFAULT_SLIPPAGE_MIN_KRW,
+        pause_resume_days=10,
+        from_db: bool = False,
+        local_db: str | None = None):
+    if from_db:
+        store = Store(local_path=local_db)
+        try:
+            rows = store.query("SELECT trade_date, gold_krw, quant_score, vol20_pct FROM daily_prices WHERE is_trading_day = 1 ORDER BY trade_date ASC")
+        finally:
+            store.close()
+        days = [{"date": r["trade_date"], "price": int(r["gold_krw"]),
+                 "quant_score": r["quant_score"], "vol20_pct": r["vol20_pct"]} for r in rows]
+        # 최근 1년만 (collect_and_predict.build_daily_rows 와 동일)
+        if days:
+            cutoff = (dt.date.fromisoformat(days[-1]["date"]) - dt.timedelta(days=365)).isoformat()
+            days = [d for d in days if d["date"] > cutoff]
+    else:
+        rep = load_history()
+        days = [{"date": h["trade_date"], "price": int(h["gold_krw"]),
+                 "quant_score": h["quant_score"], "vol20_pct": h["vol20_pct"]} for h in rep["history"]]
+        # 과거 데이터에 KRX 휴장일이 섞여 있으면 제외
+        import krx_calendar as krx
+        days = [d for d in days if krx.is_trading_day(d["date"])]
     bt = gc.run_backtest(days, initial_capital, fee_guard_margin_pct, take_profit_pct, stop_loss_pct,
-                         slippage_enabled, slippage_pct, slippage_min_krw)
+                         slippage_enabled, slippage_pct, slippage_min_krw,
+                         pause_resume_days=pause_resume_days)
     bt["created_at"] = now_iso()
-    bt["data_source"] = "Yahoo Finance (GC=F, KRW=X, DX-Y.NYB, ^TNX, ^VIX) 1년 일봉 · 이론 환산가 10원 호가"
+    bt["data_source"] = "Yahoo Finance (GC=F, KRW=X, DX-Y.NYB, ^TNX, ^VIX) 1년 일봉 · 이론 환산가 10원 호가 · KRX 거래일 기준 · t-1 신호 → t 체결"
     return bt
 
 
@@ -130,10 +150,15 @@ def main(argv=None) -> int:
     ap.add_argument("--take-profit", type=float, default=gc.DEFAULT_TAKE_PROFIT_PCT)
     ap.add_argument("--stop-loss", type=float, default=gc.DEFAULT_STOP_LOSS_PCT)
     ap.add_argument("--no-slippage", action="store_true")
+    ap.add_argument("--pause-resume-days", type=int, default=10,
+                    help="서킷 발동 후 자동 재개까지 냉각 거래일 수 (기본 10, 0=기간 끝까지 정지)")
+    ap.add_argument("--from-db", action="store_true",
+                    help="collect_report.json 대신 D1/daily_prices(is_trading_day=1) 에서 거래일을 읽음")
     args = ap.parse_args(argv)
 
     bt = run(args.initial_capital, args.margin, args.take_profit, args.stop_loss,
-             slippage_enabled=not args.no_slippage)
+             slippage_enabled=not args.no_slippage, pause_resume_days=args.pause_resume_days,
+             from_db=args.from_db, local_db=args.local_db)
     p = save_report(bt)
     out = {"report": str(p), "start_date": bt["start_date"], "end_date": bt["end_date"],
            "trading_days": bt["trading_days"], "results": {}}

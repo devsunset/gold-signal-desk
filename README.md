@@ -1,7 +1,7 @@
 # GOLD SIGNAL DESK
 
 케이뱅크(NH투자증권 제휴) **KRX 금시장 1g 현물 투자**를 위한 가상 모의투자 · **실전 포워드 테스트** · 거시/뉴스 리서치 데스크.
-Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v1.0.0**
+Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v1.2.0** (KRX 금현물 실거래가 연동 · 오리지널 데스크 전면 개편)
 
 > ⚠️ 실제 케이뱅크·NH투자증권 계좌 자동 주문 기능은 없습니다. 가상 모의투자·전략 검증용이며 투자 조언이 아닙니다.
 
@@ -14,9 +14,9 @@ Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 
 
 | 구분 | 내용 |
 | --- | --- |
-| **메인 리더보드** | 2026-12-22 개시 · **실전 포워드 테스트(Forward Test)** — 오늘부터 앞으로 매일 쌓이는 4대 봇(단순 보유 / 단순 AI 신호 / 수수료 방어 / 분할·모멘텀)의 실제 가상 체결 기록 |
-| **데스크** | 현재 금 1g 추정가 · 등락률 · 오늘의 예측 신호(복합 스코어 −100~+100) · 근거 3줄 · 핵심 거시 지표 5종 · 왕복 마찰비용/손익분기 |
-| **모의투자** | 내 수동 모의계좌 — 1g 정수 매수/매도/전량 매도, 슬리피지·수수료 실시간 미리보기, 하루 최대 1회 제한, 계좌 초기화/시드 변경 |
+| **자동매매 현황** | 2026-12-22 개시 · **실전 포워드 테스트(Forward Test)** — GitHub Actions가 매일 자동으로 예측·체크·체결·정산하는 4대 봇(단순 보유 / 단순 AI 신호 / 수수료 방어 / 분할·모멘텀)의 가상 체결 기록 + **자동매매 이력 카드**(봇·구분 필터, 관망·보류·정지·쿨다운 포함) |
+| **데스크** | 시세 히어로 카드(KRX 금 99.99% 1g 실제 체결가 + 국제 이론가·국내 괴리율·본전 기준가 3수치 + 30거래일 추이 스파크라인) · 자동매매 판단(복합 스코어 -100~+100 수평 게이지) · 4단계 하루 타임라인 스텝퍼 · 전략 봇 4대·안전장치 보드 · 최근 자동매매·금 뉴스 2단 · 핵심 지표/판단 근거/수수료 아코디언 |
+| **수동 체험(보조)** | 내 수동 모의계좌 — 1g 정수 매수/매도/전량 매도, 슬리피지·수수료 실시간 미리보기, 하루 최대 1회 제한, 계좌 초기화/시드 변경 |
 | **백테스트(과거 참고)** | 과거 1년 일봉으로 같은 규칙을 검증하는 **참고용** 화면 (파라미터 슬라이더로 브라우저 즉시 재계산). 실전 리더보드와 분리 표기 |
 | **뉴스·리서치** | Google News RSS(한/영)로 수집한 금·거시 뉴스, 감성 태그·점수·원문 링크 |
 | **리스크 안전장치** | 자동매매 봇 3종(기준선 제외)에 쿨다운 · 방어 모드 · 서킷브레이커 · 수수료 브레이크 + 화면에서 기준 변경·일시정지·재개 |
@@ -30,10 +30,12 @@ Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 
   - 매수 체결가 = 기준가 + max(기준가×0.05%, 10원) → 10원 **올림**
   - 매도 체결가 = 기준가 − max(기준가×0.05%, 10원) → 10원 **내림**
   - 실질 왕복 마찰비용 ≈ 수수료 0.44% + 슬리피지 0.10% = **약 0.54%**
-  - 손익분기 표시: `최소 +0.54% 이상 상승해야 본전 (수수료만 계산 시 +0.44%)`
+  - 손익분기 표시(통일): 데스크 `본전 기준가` · 수동 체험 주문 미리보기 · 계좌 설정이 모두 **실제 KRX 기준가에서 10원 호가·수수료 반올림을 반영한 본전 매도 기준가·상승률**(예: KRX 155,900원 → **156,750원 / +0.55%**)을 같은 값으로 표시하고, 근사 마찰비용(수수료 0.44% + 슬리피지 0.10% = 0.54%)은 참고 문구로 병기
 - 장 운영 시간: 평일 **09:00 ~ 15:30 KST** (종가 동시호가 15:20~15:30). 수동 모의투자는 **시뮬레이션 자유 체결** 토글(기본 ON)로 장외에도 현재 기준가로 체험이 가능하며, 끄면 장중에만 체결됩니다.
 - **하루 최대 1회 매매** (수동 계좌·자동매매 봇 동일 · **애매하면 관망·매매 없음**). 같은 날짜 2회째는 사유와 함께 차단되며, 수동 계좌에는 '오늘 매매 한도 리셋(시뮬레이션)'이 있습니다.
-- 1g 원화 이론가: `(GC=F USD/oz × USD/KRW) ÷ 31.1034768 → 10원 단위 반올림`. KRX 공식 종가 조회가 안 되면 화면에 **"이론 환산가 기준"** 배지로 투명하게 표시합니다(추정값을 실제 KRX 체결가로 속이지 않음).
+- **메인 기준가 = KRX 금시장 실제 체결가(원/g)** — 네이버 증권 공개 JSON `marketindex/metals/M04020000`(국내 금, KRX 금 99.99% 1kg 상품의 g당 가격). 장전에는 직전 거래일 종가, 장중에는 실시간 체결가, 장후에는 당일 종가를 씁니다.
+- **국제 이론가** = `(GC=F USD/oz × USD/KRW) ÷ 31.1034768 → 10원 호가 반올림`. 화면에는 KRX 실제 체결가와 이론가의 **괴리율 `(KRX − 이론) / 이론 × 100`(원·%)** 을 보조 지표로 함께 표시합니다.
+- KRX 시세를 불러오지 못하면 Yahoo 이론가로 **안전 폴백**하고 화면에 **"이론가 대체 표시"** 배지로 명확히 구분합니다(추정값을 실제 KRX 체결가로 속이지 않음).
 
 ---
 
@@ -56,7 +58,7 @@ Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 
 ### 4대 봇 규칙
 
 1. `buy_hold` **단순 보유 · 기준선** — 첫 포워드 거래일(예측이 있는 첫 날)에 전량 매수 후 보유. 리스크 규칙 제외.
-2. `ai_signal` **단순 AI 신호 봇** — 복합 스코어 > 0 이면 매수, < 0 이면 매도 (방어 모드·수수료 브레이크 시 임계 상향).
+2. `ai_signal` **단순 AI 신호 봇** — 복합 스코어가 **+15 초과면 매수, −15 미만이면 매도**(관망 구간 ±15 안의 미세 신호로는 거래하지 않아 횡보장 수수료 촐사를 막습니다; 방어 모드·수수료 브레이크 시 매수 임계 추가 상향).
 3. `fee_guard` **수수료 방어형 봇 (핵심 추천)** — 기대 변동폭이 `왕복 수수료 0.44% + 안전마진(기본 1.0%)` 이상이고 스코어 ≥ 25 일 때만 진입, 반대 확신(≤ −25)일 때만 청산. 애매하면 무조건 관망.
 4. `momentum_dca` **분할·모멘텀 봇** — 하락 구간 4분할 매수(20일선 -0.5% 이하 또는 -1% 급락), 익절 +5% / 손절 -3% / 손절 후 3거래일 쿨다운.
 
@@ -68,7 +70,7 @@ Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 
 
 기준은 D1 `risk_rules` 에 저장되고 리더보드의 **리스크 패널**에서 수정·일시정지·재개할 수 있습니다. 발동 이력은 `risk_events` 와 API(`/api/risk`, `/api/forward`, `/api/dashboard`)에 반영됩니다.
 
-1. **연속 손절 쿨다운** — 손실 실현 매도 **2회 연속** 시 **3거래일 신규 매수 금지** (`COOLDOWN`). 매도는 허용.
+1. **연속 손절 쿨다운** — 손실 실현 매도 **2회 연속** 시 **3거래일 신규 매수 금지** (`COOLDOWN`). 매도는 허용. 쿨다운 시작일(손절일)은 1일차로 세지 않고 다음 거래일부터 정확히 `cooldown_days` 거래일을 막습니다(이미 쿨다운 중 재손절로 새 쿨다운이 시작·갱신돼도 오늘을 차감하지 않아 1거래일 짧아지지 않음). 같은 날 `trade` 단계가 중복 실행돼도 쿨다운 일수를 두 번 차감하지 않습니다.
 2. **방어 모드 (Caution)** — 손익 기준선 대비 누적 **−3.0%** 도달 시 1회 매수 비중 **50% 축소** (`DEFENSIVE`).
 3. **서킷 브레이커 (킬 스위치)** — 누적 **−5.0%** 또는 고점 대비 낙폭(MDD) **−7.0%** 도달 시 자동매매 즉시 **일시 정지(`PAUSED`)**. 기본은 *신규 매매 중단 + 보유 유지 + 사용자 확인 대기*, 옵션(`liquidate_on_pause`)을 켜면 정지 시 전량 현금화. 화면에 발동 사유·시각·**재개하기** 버튼이 표시되며, 재개 시 현재 자산을 새 손익·고점 기준선으로 다시 설정합니다.
 4. **수수료 과매매 브레이크** — 최근 **20거래일** 누적 수수료가 시드의 **1.5%(150,000원)** 초과 시 보수 모드: 진입 확신도 임계 **+10점** 자동 상향.
@@ -80,12 +82,14 @@ Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 
 
 ## 4. 데이터 수집·신호 파이프라인
 
-### 시세 (Yahoo Finance 공개 chart API, 더미 데이터 없음)
+### 시세 (KRX 금현물 실거래가 + Yahoo Finance 공개 chart API, 더미 데이터 없음)
 
-- `GC=F` 국제 금 선물(USD/oz) · `KRW=X` USD/KRW · `DX-Y.NYB` 달러인덱스 · `^TNX` 미 10년물 · `^VIX` VIX
-- 최근 2년 일봉을 받아 지표 계산 후 **최근 1년(약 251거래일)** 을 `daily_prices` 에 적재
+- **KRX 금현물 실거래가(메인)**: 네이버 증권 marketindex — 현재가 `https://api.stock.naver.com/marketindex/metals/M04020000`, 일별 종가 `https://api.stock.naver.com/marketindex/metals/M04020000/prices?page=N&pageSize=60` (KRX 금 99.99% 1g, 원/g · 무료·인증키 없음)
+- **Yahoo Finance(지표·이론가)**: `GC=F` 국제 금 선물(USD/oz) · `KRW=X` USD/KRW · `DX-Y.NYB` 달러인덱스 · `^TNX` 미 10년물 · `^VIX` VIX
+- 최근 2년 일봉을 받아 지표 계산 후 **최근 1년(약 251거래일)** 을 `daily_prices` 에 적재. `gold_krw` = KRX 실제 종가(실패일은 이론가), `gold_krw_theory` = 이론 환산가, `premium_pct` = 괴리율
 - 거래소 시간대(`exchangeTimezoneName`)로 날짜를 정규화하고 주말 바는 제외, 결측은 직전 값으로 전진 채움
-- 장중 체결·정산 기준가는 5분봉 최신 체결가(`GC=F`, `KRW=X`)로 계산한 이론 환산가(10원 호가)
+- 장중 체결·정산 기준가는 KRX 실시간 체결가(`api.stock.naver.com`)를 우선 사용하고, 실패 시 5분봉 최신 체결가(`GC=F`, `KRW=X`)로 계산한 이론 환산가로 폴백
+- 프런트엔드는 `/api/quote`(GET, D1 쓰기 없음)로 장중 30초마다 KRX 실제 체결가·이론가·괴리율을 히어로 카드에 덧씌웁니다
 
 ### 뉴스 (Google News RSS)
 
@@ -122,7 +126,23 @@ Cloudflare Pages (public/)  +  Pages Functions (functions/api/*)  +  D1 (gold-si
   GET  /api/backtest    과거 참고 백테스트(기본 run + 일봉 + 체결)
   GET  /api/news        뉴스·리서치
   GET  /api/health
+  GET  /api/auth        관리자 인증 상태(configured/authenticated/can_write/mode)
+  POST /api/auth        login | logout (GSD_ADMIN_PASSWORD 설정 시에만 보호 활성)
 ```
+
+### 접근 보호 · 쓰기 API 규칙 (QA 보강)
+
+- **읽기(GET)는 공개**, **쓰기(POST)는 동일 오리진(Origin/Referer) + `Content-Type: application/json` 필수** — JSON `null`·배열·빈 본문은 `400`, 교차 출처 `403`, 잘못된 Content-Type `415`, `Access-Control-Allow-Origin: *` 제거.
+- **`GSD_ADMIN_PASSWORD` Pages Secret 을 설정하면** 쓰기 API가 자동으로 관리자 인증을 요구합니다: PBKDF2-SHA256(10만 회, 상수시간 비교) + HMAC-SHA256 서명 세션 쿠키(`HttpOnly; Secure; SameSite=Strict`, 12시간). 설정하지 않으면 별도 로그인 없이 위 검증만으로 동작하며, 화면 헤더에 `자동매매 전용 · 설정 보호(비밀번호 미설정)` 이 표시됩니다. 설정 시 헤더에 `관리자 로그인` 버튼과 로그인 모달이 나타납니다.
+- 모의투자 주문은 `DB.batch()` + 낙관적 락(`manual_account.version`·`last_op_id`·조건부 UPDATE/INSERT…WHERE EXISTS)으로 동시 매수/동시 `sell_all` 경합 시 한 건만 성공하고 나머지는 `409 CONCURRENT_ORDER` 를 돌려줍니다(현금 복제·잔고 유실 차단).
+- `resume` 은 **정지(`paused=1`)된 봇에만** 적용됩니다(그 외에는 `409 NOT_PAUSED`, 정상·방어·쿨다운 봇의 기준선·쿨다운·연속손절을 건드리지 않음). 화면의 `전체 재개` 는 정지된 봇이 있을 때만 활성화됩니다.
+- 기준가는 `latest_quote` 테이블을 단일 소스로 데스크·자동매매 현황·수동 체험·리스크가 함께 사용하며, 화면에 `price_as_of`(기준 시각/날짜)와 소스(`장전 이론가` / `장중 실시간` / `장마감 스냅샷`)를 표시합니다.
+- **KRX 거래일 캘린더**(`shared/krx_holidays.json` · `scripts/krx_calendar.py` · `functions/_lib/krx-calendar.js`): 2025~2027 휴장일(설·추석·대체공휴일·근로자의날·연말휴장일 등). 휴장일에는 파이프라인이 예측·체결·정산을 건너뛰고 `holiday` 로그만 남긴 뒤 정상 종료(exit 0)합니다. 치명 오류는 exit 1 로 워크플로를 실패 표시합니다. `daily_prices` 는 삭제 대신 `is_trading_day` 플래그로 구분합니다.
+- **15:10 체결 가드**: 09:40 결과만 믿지 않고 15:10 현재가와 08:30 기준가의 괴리를 재평가해(`±1.5%`) 오전 과열이 진정됐으면 허용, 오후 급변 시 보류합니다.
+- **뉴스 감성 v2.1**: 달러 강세·금리 인상은 금 악재, 달러 약세·금리 인하·지정학 위기는 금 호재로 역상관 채점 · 단어 경계 정규식 · 부정어 반전(`not optimistic`, `won't drop`, `…지 않는다`) · `#-fall` 같은 깨진 해시태그 제거.
+  - v2.1: 금 가격 직접 동사(`gold prices fall/drop/dip/slide/surge/rally/hit record` 등)에 라벨(±15)을 넘는 가중치, `strong/weak(er) dollar` 처럼 주어 **앞**에 오는 달러 수식어 반영, `rate cut bets rise`·`rate hike bets fade` 같은 '금리 배팅 방향' 문형 처리, `steadies/steady` 같은 약한 중립어는 방향으로 읽지 않아 금 하락·상승을 상쇄하지 않음, 일반 악재 단어(`hawkish`, `pressures`, `profit-taking` 등)가 양수로 더해지던 부호 버그 수정, 키워드 라벨 정리(`pressures?` → `pressures`).
+- **백테스트 look-ahead 제거**: t일 판단은 t−1일 마감까지의 신호(quant_score·변동성·20일선·전일 수익률)로 체결합니다(기준선 `buy_hold` 만 첫날 매수). 서킷 발동 후 **N거래일 냉각 자동 재개**(기본 10거래일, 0=재개 안 함) 옵션을 제공합니다.
+- 뉴스 보존: 최근 90일 초과 기사 자동 정리(`prune_news`).
 
 - 프런트엔드는 의존성 없는 정적 `public/` (HTML/CSS/ES 모듈). 백테스트 슬라이더 재계산은 `public/engine.js` 가 브라우저에서 즉시 수행하며, `scripts/gold_core.py` 와 동일 규칙입니다(`tests/test_engine_parity.mjs` 로 일치 검증).
 - 차트는 외부 라이브러리 없이 경량 SVG 로 그립니다.
@@ -145,8 +165,21 @@ Cloudflare Pages (public/)  +  Pages Functions (functions/api/*)  +  D1 (gold-si
 ```bash
 pip install -r requirements.txt
 
-# 1) 도메인 단위 테스트 (수수료 0.22% · 10원 호가 · 1g 정수 · 슬리피지 · KRX 환산 공식 · 백테스트 · 리스크 4종)
+# 1) 도메인 단위 테스트 (수수료 0.22% · 10원 호가 · 1g 정수 · 슬리피지 · KRX 환산 공식 · 백테스트 · 리스크 4종
+#    · KRX 휴장일 · look-ahead 제거 · 자동 재개 · 수수료 창 · 뉴스 감성 v2.1 · 모순 문구 · 동시 주문 원자성 · 엣지 케이스
+#    · 쿨다운 off-by-one 재손절 refresh · pause→resume 상호작용 · 손익분기 통일 · 보안 감사 · 스트레스) — 113개
 python3 -m unittest discover -s tests -v
+
+# 1-a) 파이프라인 4단계 E2E 시뮬레이션 (인메모리 SQLite · 12거래일 + 12/25 휴장일 + 과열 보류/진정 허용
+#      + 서킷 정지→재개 + 연속 손절 쿨다운 + 중복 실행/순서 역전/시세·뉴스 소스 실패)
+python3 -m unittest tests.test_pipeline_e2e -v
+
+# 1-b) Pages Functions 통합 테스트 (node 22+: node:sqlite 로 D1 모의, 인증/Origin/CSRF·resume 가드·동시 주문 409·
+#      title_ko 패스스루 · 수수료 창 휴장일 경계 · 재개 직후 초기화 · 손익분기 통일 · API 퍼징 — 112 assertions)
+node tests/test_functions.mjs
+
+# 1-c) R4 스트레스 테스트 (극단 시나리오 4종 × 4전략 + 리스크 기제 발동/해제)
+python3 scripts/strategy_review.py --stress
 
 # 2) 로컬 SQLite 로 파이프라인 전체 연습 (D1 대신)
 python3 - <<'EOF'
@@ -159,8 +192,11 @@ python3 scripts/collect_and_predict.py --job open_check --local-db local.sqlite 
 python3 scripts/collect_and_predict.py --job trade      --local-db local.sqlite --date 2026-12-23
 python3 scripts/collect_and_predict.py --job settle     --local-db local.sqlite --date 2026-12-23
 
-# 3) Python ↔ JS 백테스트 엔진 일치 검증 (node 22+)
+# 3) Python ↔ JS 백테스트 엔진 일치 검증 (node 22+, 픽스처 기반 — data/ 불필요)
 node tests/test_engine_parity.mjs
+
+# 4) D1 뉴스 감성 재점수화 (v2.1 휴리스틱, --dry-run 으로 변경 내역만 확인)
+python3 scripts/rescore_news.py --dry-run
 ```
 
 ### 운영(D1) 최초 적재
@@ -173,10 +209,20 @@ CLOUDFLARE_API_TOKEN=... python3 scripts/backtest.py --push
 ### Cloudflare 배포
 
 ```bash
-wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0001_init.sql
-wrangler pages deploy public --project-name gold-signal-desk --branch main
+# 원클릭(토큰 복구 후 1회): 토큰 확인 → 테스트 → GitHub main 푸시 → 0002 마이그레이션 → 뉴스 재점수화 → 백테스트 적재 → Pages 배포
+bash scripts/deploy_pending.sh
 ```
 
+토큰이 비어 있으면 아무 것도 바꾸지 않고 안내 후 종료(exit 1)합니다. 단계별 수동 실행:
+
+```bash
+wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0001_init.sql
+wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0002_qa_hardening.sql   # 기존 DB 업그레이드
+wrangler pages deploy public --project-name gold-signal-desk --branch main
+wrangler pages secret put GSD_ADMIN_PASSWORD --project-name gold-signal-desk   # 선택: 관리자 쓰기 보호 활성화
+```
+
+`0002_qa_hardening.sql` 은 `manual_account.version/last_op_id`, `daily_prices.is_trading_day`(+휴장일 0 표시), `latest_quote`, `admin_audit` 테이블·인덱스를 추가하며 기존 포워드·수동 계좌 데이터는 보존합니다.
 `wrangler.toml` 에 `DB` → `gold-signal-desk-db` 바인딩이 들어 있습니다.
 
 ---
@@ -197,22 +243,26 @@ wrangler pages deploy public --project-name gold-signal-desk --branch main
 
 ---
 
-## 8. 화면 구성 (v1.0.0)
+## 8. 화면 구성 (v1.2.0 · GOLD SIGNAL DESK 오리지널 데스크 전면 개편)
 
-- 퓨어 화이트 캔버스(`#FFFFFF`) + 쿨그레이 섹션(`#F5F6F8`), 1px 헤어라인(`#E5E8EB`), 플랫 에디토리얼(그림자·중첩 카드 없음)
-- 텍스트: 차콜/블랙(`#191F28`) · 보조 `#4E5968` / `#8B95A1` · 브랜드 모던 블랙/네이비(`#191F28`) · 절제된 골드 포인트(`#C99A2E`)
-- 한국 증시 표준 시세 컬러: 상승 레드(`#E12343`) · 하락 블루(`#1261C4`) · 보합 `#6B7684`
-- 다크 모드: 딥 차콜/네이비(`#0D1117` 배경 · `#161B22` 표면 · `#262C36` 보더)
-- 타이포: Pretendard(CDN, 시스템 고딕 폴백) + 숫자 전체 `tabular-nums`, 56px 슬림 헤더(좌 워드마크 · 중앙 밑줄 탭 · 우 장 상태 점 + 다크 토글)
-- 데스크: 히어로 시세 바 → 거시 지표 5종 스트립 → 2단 본문(65/35, 좌: 오늘의 신호·일정 스텝 라인·사전 예측·뉴스 / 우: 스티키 요약 패널)
-- 5개 탭: `데스크` · `포워드 리더보드` · `모의투자` · `백테스트` · `뉴스`
-- 모바일 360×800 / 390×844 · 데스크톱 1280×800 반응형, 탭 1줄 가로 스크롤, `word-break: keep-all`, 버튼·탭 `white-space: nowrap`, 가로 오버플로 0
-- 정적 자산 캐시 버스팅: `styles.css?v=1.0.0-redesign`, `app.js?v=1.0.0-redesign`
+- **톤**: 밝고 큰 글씨 — 배경 `#F6F7F9`(다크 `#0C1016`) · 순백 카드(`#FFFFFF` / `#141A22`, radius 14~16px) · 차콜 텍스트 `#191F28` · 한국 증시 레드 `#E13B3E` / 블루 `#2563EB` · 골드 액센트 `#B98A2E` · 컨테이너 최대 **1140px**
+- **케이뱅크 카피 요소 제거**: 1줄 행 카드+솔리드 라운드 필 버튼 ✕ · 2×2 파스텔 칩/아이콘 카드 ✕ · `D+N일째 자동매매 중` 골드바 원형 배지 바 ✕ · 파스텔 칩/필 스타일 ✕
+- **데스크(데스크톱 2단 · 모바일 1단)**:
+  1. **히어로 시세 카드** — `KRX 금 99.99% 1g` 대형 현재가(34~46px) + 전일 대비 등락(원·%) + `실제 체결가 · KRX` 배지(폴백 시 `이론가 대체 표시`) / 우측 세로 구분선 지표 스트립 3수치(국제 이론가 · 국내 괴리율 · 본전 기준가) / 하단 30거래일 추이 스파크라인
+  2. **자동매매 판단 & 오늘 일정 패널** — 복합 스코어 수평 게이지 바(−100~+100, 악재↔관망↔호재 존 + 마커) · 판단 한 줄 요약 · 4단계 타임라인 스텝퍼(08:30 예측 → 09:40 개장 체크 → 15:10 마감전 체결 → 15:45 종가 정산, 완료·다음 실행·대기 강조) · 다음 실행 카운트다운
+  3. **전략 봇 & 안전장치 보드** — 4대 봇 요약 행(현재 자산·수익률·상태) · 3중 안전장치 상태(서킷브레이커·방어 모드·손절 쿨다운·수수료 브레이크) 여유/발동 한눈 표
+  4. **최근 자동매매 · 금 뉴스 2단**(모바일 1단) — 최근 체결/관망 로그 · 최신 뉴스 4건(한글 제목/원제 + 호재·중립·악재 텍스트 태그)
+  5. 하단 아코디언 — 핵심 지표 5종 · 판단 근거 3줄 · 수수료/본전 안내 · 시세 안내
+- 나머지 탭도 같은 오리지널 톤(파스텔 칩 없이 큰 글씨·선명한 위계·고대비 라인): `자동매매 현황`(타임라인·봇 카드·리스크 패널·자산 곡선·예측 적중·자동매매 이력), `백테스트`, `뉴스`, `수동 체험`
+- 탭 5개(`데스크` · `자동매매` · `백테스트` · `뉴스` · `체험`) 한 줄 · 모바일 좌우 스와이프 탭 이동 유지
+- 반응형: 모바일 390×844 / 360×800 · 데스크톱 1280×800 · 다크 모드 — 가로 오버플로 0, 콘솔/CSP 에러 0
+- 정적 자산 캐시 버스팅: `styles.css?v=1.2.0`, `app.js?v=1.2.0`
+- **오류·빈상태·접근성**: API 500·빈 JSON·잘못된 JSON·오프라인·15초 시간 초과 시 흰 화면 없이 `role="alert"` 오류 카드 + `다시 시도` 버튼을 표시합니다. 모달(일시정지/재개 확인 · 관리자 로그인 · 수동 체험 주문 확인)은 Escape 닫기, Tab 포커스 트랩, 닫을 때 원래 버튼으로 포커스 복귀, `aria-modal`/`aria-labelledby`/`aria-describedby` 를 갖추고, 폼 입력은 모두 `<label for>` 로 연결됩니다. 라이트/다크 본문 텍스트 명암비 ≥ 4.5:1(큰 글씨 ≥ 3:1)을 QA 로 전수 측정합니다.
 
 ---
 
 ## 9. 면책
 
 - 본 서비스는 실제 케이뱅크·NH투자증권 계좌 자동 주문 기능이 없는 **가상 모의투자·전략 검증용** 데스크입니다. **투자 조언이 아닙니다.**
-- 시세는 Yahoo Finance 공개 API 기반 이론 환산가(10원 호가 반올림)로, 실제 KRX 체결가와 차이(괴리율)가 있을 수 있습니다.
+- 메인 시세는 네이버 증권 공개 API의 KRX 금시장 실거래가(원/g)이며, 국제 이론 환산가(Yahoo Finance)와의 차이를 괴리율로 함께 표시합니다. KRX 시세 조회가 불가하면 이론가 대체 표시로 폴백합니다.
 - 과거 참고 백테스트는 미래 성과를 보장하지 않습니다. 투자 판단과 손익의 책임은 투자자 본인에게 있습니다.

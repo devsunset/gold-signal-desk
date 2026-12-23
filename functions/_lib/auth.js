@@ -1,30 +1,26 @@
-// gold-signal-desk — 쓰기(POST) 보호: 동일 오리진 · JSON 강제 · 관리자 세션(설정 시에만)
+// gold-signal-desk v2.0.0 — 자체 회원가입·로그인(세션) + 쓰기(POST) 공통 가드
 //
-// 동작 모드
-//  - GSD_ADMIN_PASSWORD 가 설정되지 않은 경우("open" 모드): 비밀번호 없이 동작한다.
-//    대신 동일 오리진(Origin/Referer) + Content-Type: application/json + JSON 객체 본문 검증으로
-//    교차출처 폼 CSRF·단순 요청을 차단한다. (CORS 와일드카드 없음)
-//  - GSD_ADMIN_PASSWORD 가 설정된 경우("protected" 모드): 위 검사에 더해 서명 세션 쿠키 필수를 요구한다(401).
-//    세션 키는 GSD_SESSION_SECRET 이 있으면 그것을, 없으면 비밀번호에서 PBKDF2 로 파생한다.
-//  - 비밀번호 비교는 PBKDF2-SHA256(100,000회) 후 상수시간 비교로 타이밍 공격을 피한다.
+//  - 비밀번호: PBKDF2-SHA256 100,000회 · 사용자별 랜덤 솔트(별도 컬럼) · 상수시간 비교
+//  - 세션: 256비트 랜덤 토큰(쿠키 gsd_session) → DB 에는 SHA-256 해시(token_hash)만 저장 · 30일 만료
+//  - 쿠키: HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000
+//  - 쓰기 공통 가드: 동일 오리진(Origin/Referer) → Content-Type: application/json → JSON 객체 본문 → 로그인 세션 필수(401)
 import { errorResponse, kstIso } from './domain.js';
 
 export const SESSION_COOKIE = 'gsd_session';
+export const SESSION_TTL_SEC = 30 * 24 * 3600; // 30일 = 2,592,000초
 const PBKDF2_ITER = 100000;
-const SESSION_TTL_SEC = 12 * 3600;
+const USERNAME_RE = /^[a-z0-9_-]{3,24}$/;
+const PASSWORD_MIN = 6;
+const PASSWORD_MAX = 128;
+const DISPLAY_NAME_MAX = 30;
 const enc = new TextEncoder();
 
-export function isPasswordConfigured(env) {
-  return !!(env && typeof env.GSD_ADMIN_PASSWORD === 'string' && env.GSD_ADMIN_PASSWORD.length > 0);
-}
-
-export function sessionTtlSeconds() { return SESSION_TTL_SEC; }
-
-function b64url(bytes) {
+export function b64url(bytes) {
   let s = '';
   for (let i = 0; i < bytes.length; i += 1) s += String.fromCharCode(bytes[i]);
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
+
 function fromB64url(str) {
   const pad = str.length % 4 ? '='.repeat(4 - (str.length % 4)) : '';
   const s = atob(str.replace(/-/g, '+').replace(/_/g, '/') + pad);
@@ -42,63 +38,68 @@ export function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
-async function pbkdf2Bits(password, salt, iterations = PBKDF2_ITER) {
-  const key = await crypto.subtle.importKey('raw', enc.encode(String(password)), 'PBKDF2', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(String(salt)), iterations }, key, 256);
-  return new Uint8Array(bits);
+export function normalizeUsername(u) {
+  return String(u === null || u === undefined ? '' : u).trim().toLowerCase();
 }
 
-/** 비밀번호 검증 — 평문 Secret 또는 `pbkdf2$<iter>$<salt>$<hashB64url>` 형식 모두 지원 */
-export async function verifyPassword(env, input) {
-  const stored = env && env.GSD_ADMIN_PASSWORD;
-  if (typeof stored !== 'string' || !stored) return false;
-  if (typeof input !== 'string' || !input) return false;
-  if (stored.startsWith('pbkdf2$')) {
-    const parts = stored.split('$');
-    if (parts.length !== 4) return false;
-    const iter = Math.min(100000, Math.max(1000, Number(parts[1]) || PBKDF2_ITER));
-    let expected;
-    try { expected = fromB64url(parts[3]); } catch (e) { return false; }
-    const got = await pbkdf2Bits(input, parts[2], iter);
-    return timingSafeEqual(got, expected);
+export function validateUsername(username) {
+  const u = normalizeUsername(username);
+  if (!USERNAME_RE.test(u)) {
+    return { ok: false, message: '아이디는 영문 소문자·숫자·_·- 만 사용해 3~24자로 입력해 주세요.' };
   }
-  const salt = 'gsd-admin-password-v1';
-  const [a, b] = await Promise.all([pbkdf2Bits(input, salt), pbkdf2Bits(stored, salt)]);
+  return { ok: true, username: u };
+}
+
+export function validatePassword(password) {
+  if (typeof password !== 'string' || password.length < PASSWORD_MIN || password.length > PASSWORD_MAX) {
+    return { ok: false, message: `비밀번호는 ${PASSWORD_MIN}자 이상 ${PASSWORD_MAX}자 이하로 입력해 주세요.` };
+  }
+  return { ok: true };
+}
+
+export function normalizeDisplayName(input, fallbackUsername) {
+  const raw = typeof input === 'string' ? input.trim() : '';
+  const name = raw || fallbackUsername;
+  if (name.length > DISPLAY_NAME_MAX) {
+    return { ok: false, message: `표시 이름은 ${DISPLAY_NAME_MAX}자 이하로 입력해 주세요.` };
+  }
+  return { ok: true, displayName: name };
+}
+
+export function randomSalt() {
+  return b64url(crypto.getRandomValues(new Uint8Array(16)));
+}
+
+export function randomToken() {
+  return b64url(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+/** PBKDF2-SHA256 100,000회 → base64url(32바이트) 해시 */
+export async function hashPassword(password, salt) {
+  const key = await crypto.subtle.importKey('raw', enc.encode(String(password)), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(String(salt)), iterations: PBKDF2_ITER },
+    key, 256,
+  );
+  return b64url(new Uint8Array(bits));
+}
+
+export async function verifyUserPassword(password, salt, storedHash) {
+  if (typeof password !== 'string' || typeof salt !== 'string' || typeof storedHash !== 'string') return false;
+  const got = await hashPassword(password, salt);
+  const a = enc.encode(got);
+  const b = enc.encode(storedHash);
+  if (a.length !== b.length) return false;
   return timingSafeEqual(a, b);
 }
 
-async function hmacKey(env) {
-  let material;
-  if (env && typeof env.GSD_SESSION_SECRET === 'string' && env.GSD_SESSION_SECRET) {
-    material = env.GSD_SESSION_SECRET;
-  } else {
-    const bits = await pbkdf2Bits(env.GSD_ADMIN_PASSWORD, 'gsd-session-key-v1');
-    material = 'gsd-session:' + b64url(bits);
-  }
-  return crypto.subtle.importKey('raw', enc.encode(material), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-}
-
-export async function createSessionToken(env, ttlSec = SESSION_TTL_SEC) {
-  const exp = Math.floor(Date.now() / 1000) + ttlSec;
-  const nonce = b64url(crypto.getRandomValues(new Uint8Array(12)));
-  const payload = `v1.${exp}.${nonce}`;
-  const key = await hmacKey(env);
-  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(payload)));
-  return `${payload}.${b64url(sig)}`;
-}
-
-export async function verifySessionToken(env, token) {
-  if (!token || typeof token !== 'string') return false;
-  const parts = token.split('.');
-  if (parts.length !== 4 || parts[0] !== 'v1') return false;
-  const exp = Number(parts[1]);
-  if (!Number.isFinite(exp) || exp <= Math.floor(Date.now() / 1000)) return false;
-  const payload = parts.slice(0, 3).join('.');
-  let sig;
-  try { sig = fromB64url(parts[3]); } catch (e) { return false; }
-  const key = await hmacKey(env);
-  const expected = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(payload)));
-  return timingSafeEqual(sig, expected);
+/** SHA-256 hex (세션 토큰 해시 저장용) */
+export async function sha256Hex(input) {
+  const digest = await crypto.subtle.digest('SHA-256', enc.encode(String(input)));
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i += 1) hex += bytes[i].toString(16).padStart(2, '0');
+  return hex;
 }
 
 export function parseCookies(request) {
@@ -118,25 +119,51 @@ export function getSessionCookie(request) {
   return parseCookies(request)[SESSION_COOKIE] || '';
 }
 
-export function sessionCookieHeader(token, maxAgeSec) {
-  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAgeSec}`;
+export function sessionCookieHeader(token, maxAgeSec = SESSION_TTL_SEC) {
+  return `${SESSION_COOKIE}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}`;
 }
 
 export function clearSessionCookieHeader() {
-  return `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`;
+  return `${SESSION_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
 }
 
-/** 현재 인증 상태 */
-export async function getAuthState(env, request) {
-  const configured = isPasswordConfigured(env);
-  let authenticated = false;
-  if (configured) authenticated = await verifySessionToken(env, getSessionCookie(request));
-  return {
-    configured,
-    authenticated,
-    can_write: !configured || authenticated,
-    mode: configured ? 'protected' : 'open',
-  };
+export function publicUser(row) {
+  if (!row) return null;
+  return { id: row.id, username: row.username, display_name: row.display_name };
+}
+
+/** 새 로그인 세션 생성 — 원문 토큰은 응답 쿠키로만 나가고 DB 에는 SHA-256 해시만 저장한다. */
+export async function createSession(env, userId, ttlSec = SESSION_TTL_SEC) {
+  const token = randomToken();
+  const tokenHash = await sha256Hex(token);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresIso = new Date(nowMs + ttlSec * 1000).toISOString();
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(nowIso),
+    env.DB.prepare('INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)').bind(tokenHash, userId, expiresIso, nowIso),
+  ]);
+  return { token, maxAgeSec: ttlSec, expiresAt: expiresIso };
+}
+
+export async function destroySession(env, request) {
+  const token = getSessionCookie(request);
+  if (!token || token.length > 200) return;
+  const tokenHash = await sha256Hex(token);
+  await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
+}
+
+/** 요청 쿠키의 세션 토큰 → 유효한 사용자({id, username, display_name}) 또는 null */
+export async function getSessionUser(env, request) {
+  const token = getSessionCookie(request);
+  if (!token || token.length > 200) return null;
+  const tokenHash = await sha256Hex(token);
+  const row = await env.DB.prepare(
+    `SELECT u.id, u.username, u.display_name
+       FROM sessions s JOIN users u ON u.id = s.user_id
+      WHERE s.token_hash = ? AND s.expires_at > ?`
+  ).bind(tokenHash, new Date().toISOString()).first();
+  return publicUser(row);
 }
 
 export function allowedOrigins(request, env) {
@@ -181,7 +208,7 @@ export async function readJsonObject(request) {
   return { body };
 }
 
-/** 쓰기(POST) 공통 가드: 오리진 → Content-Type → (설정 시) 세션 → JSON 객체 본문 */
+/** 쓰기(POST) 공통 가드: 오리진 → Content-Type → JSON 객체 본문 (로그인 확인은 guardUserWrite 에서) */
 export async function guardWrite(context) {
   const { env, request } = context;
   if (!isAllowedOrigin(request, env)) {
@@ -190,16 +217,21 @@ export async function guardWrite(context) {
   if (!isJsonContentType(request)) {
     return { error: errorResponse('UNSUPPORTED_MEDIA_TYPE', 'Content-Type: application/json 이 필요합니다.', 415) };
   }
-  if (isPasswordConfigured(env)) {
-    const ok = await verifySessionToken(env, getSessionCookie(request));
-    if (!ok) return { error: errorResponse('UNAUTHENTICATED', '관리자 로그인이 필요합니다.', 401) };
-  }
   const parsed = await readJsonObject(request);
   if (parsed.error) return { error: parsed.error };
   return { body: parsed.body };
 }
 
-/** 관리자 쓰기 감사 로그 (실패해도 요청을 막지 않음) */
+/** 쓰기 공통 가드 + 로그인 세션 필수(미로그인 시 401 UNAUTHENTICATED) */
+export async function guardUserWrite(context) {
+  const gate = await guardWrite(context);
+  if (gate.error) return { error: gate.error };
+  const user = await getSessionUser(context.env, context.request);
+  if (!user) return { error: errorResponse('UNAUTHENTICATED', '로그인이 필요합니다.', 401) };
+  return { body: gate.body, user };
+}
+
+/** 쓰기 감사 로그 (실패해도 요청을 막지 않음) */
 export async function logAdminAudit(env, request, action, detail) {
   try {
     const ua = (request.headers.get('User-Agent') || '').slice(0, 180);

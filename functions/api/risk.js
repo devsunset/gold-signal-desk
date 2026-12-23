@@ -1,16 +1,15 @@
-// 리스크 안전장치 API — 기준 조회·변경, 일시정지·재개, 체결 현실성(슬리피지) 설정
-// 쓰기(POST)는 guardWrite(동일 오리진 · application/json · 비밀번호 설정 시 세션)로 보호된다.
-// 재개(resume)는 실제로 paused=1 인 봇에만 적용된다(정상·방어·쿨다운 봇의 기준선·쿨다운을 초기화하지 않음).
+// 리스크 안전장치 API — 기준 조회·변경, 일시정지·재개(내 상태), 체결 현실성(슬리피지) 설정
+// 쓰기(POST)는 guardUserWrite(동일 오리진 · application/json · 로그인 세션 필수 → 미로그인 401)로 보호된다.
+// 일시정지·재개는 user_bot_states 의 본인 행만 변경한다(공용 forward_accounts 는 읽기 전용 벤치마크).
 import {
   VERSION, MANAGED_IDS, DEFAULT_RISK_RULES, SCHEDULE, normalizeRules, kstIso,
   jsonResponse, errorResponse, serverError, readSettings,
 } from '../_lib/domain.js';
 import { loadCore } from '../_lib/forward.js';
-import { loadReferencePrice } from '../_lib/price.js';
-import { guardWrite, logAdminAudit } from '../_lib/auth.js';
+import { guardUserWrite, getSessionUser, logAdminAudit } from '../_lib/auth.js';
 
-async function buildPayload(env) {
-  const core = await loadCore(env);
+async function buildPayload(env, user = null) {
+  const core = await loadCore(env, user);
   return {
     ok: true, version: VERSION, kstNow: kstIso(),
     rules: core.rules,
@@ -20,12 +19,15 @@ async function buildPayload(env) {
     states: core.risk_states,
     events: core.risk_events,
     schedule: SCHEDULE,
+    user: user ? { id: user.id, username: user.username, display_name: user.display_name } : null,
+    my_bot_states: core.my_bot_states,
   };
 }
 
 export async function onRequestGet(context) {
   try {
-    return jsonResponse(await buildPayload(context.env));
+    const user = await getSessionUser(context.env, context.request);
+    return jsonResponse(await buildPayload(context.env, user));
   } catch (e) {
     return serverError('RISK_LOAD_FAILED', e);
   }
@@ -40,9 +42,10 @@ function clampNum(v, lo, hi) {
 
 export async function onRequestPost(context) {
   const { env, request } = context;
-  const gate = await guardWrite(context);
+  const gate = await guardUserWrite(context);
   if (gate.error) return gate.error;
   const body = gate.body;
+  const user = gate.user;
   const action = body.action;
   const now = kstIso();
 
@@ -95,8 +98,8 @@ export async function onRequestPost(context) {
          VALUES ('ALL', ?, NULL, 'RULE', 'RULE_UPDATE', ?, ?)`
       ).bind(now, `리스크 기준 변경: 총손실 -${next.circuit_loss_pct}% / MDD -${next.circuit_mdd_pct}% 정지, 방어 -${next.defensive_loss_pct}% (매수 ${next.defensive_size_cut_pct}% 축소), 연속손절 ${next.max_consecutive_stops}회→쿨다운 ${next.cooldown_days}일, 수수료 ${next.fee_window_days}거래일 ${next.fee_brake_pct}% 초과 시 보수 모드(+${next.fee_brake_score_boost}점)${next.liquidate_on_pause ? ' · 정지 시 전량 현금화' : ''}`, JSON.stringify(next)));
       await env.DB.batch(stmts);
-      await logAdminAudit(env, request, 'RISK_RULES_UPDATE', JSON.stringify(next));
-      return jsonResponse({ ok: true, message: '리스크 기준을 저장했습니다.', data: await buildPayload(env) });
+      await logAdminAudit(env, request, 'RISK_RULES_UPDATE', `user=${user.username} ${JSON.stringify(next)}`);
+      return jsonResponse({ ok: true, message: '리스크 기준을 저장했습니다.', data: await buildPayload(env, user) });
     }
 
     if (action === 'reset_rules') {
@@ -113,8 +116,8 @@ export async function onRequestPost(context) {
          VALUES ('ALL', ?, NULL, 'RULE', 'RULE_RESET', '리스크 기준을 기본값으로 되돌림', ?)`
       ).bind(now, JSON.stringify(d)));
       await env.DB.batch(stmts);
-      await logAdminAudit(env, request, 'RISK_RULES_RESET', '기본값 복원');
-      return jsonResponse({ ok: true, message: '리스크 기준을 기본값으로 되돌렸습니다.', data: await buildPayload(env) });
+      await logAdminAudit(env, request, 'RISK_RULES_RESET', `user=${user.username} 기본값 복원`);
+      return jsonResponse({ ok: true, message: '리스크 기준을 기본값으로 되돌렸습니다.', data: await buildPayload(env, user) });
     }
 
     if (action === 'update_settings') {
@@ -159,19 +162,20 @@ export async function onRequestPost(context) {
          VALUES ('ALL', ?, NULL, 'SETTING', 'SETTING_UPDATE', ?, ?)`
       ).bind(now, `체결 현실성 설정 변경: 슬리피지 ${next.slippage_enabled ? 'ON' : 'OFF'} ${next.slippage_pct}% (최소 ${next.slippage_min_krw}원), 개장 급변 가드 ±${next.open_check_gap_pct}%`, JSON.stringify(vals)));
       await env.DB.batch(stmts);
-      await logAdminAudit(env, request, 'RISK_SETTINGS_UPDATE', JSON.stringify(vals));
-      return jsonResponse({ ok: true, message: '체결 현실성 설정을 저장했습니다.', data: await buildPayload(env) });
+      await logAdminAudit(env, request, 'RISK_SETTINGS_UPDATE', `user=${user.username} ${JSON.stringify(vals)}`);
+      return jsonResponse({ ok: true, message: '체결 현실성 설정을 저장했습니다.', data: await buildPayload(env, user) });
     }
 
     if (action === 'pause' || action === 'resume') {
+      // 일시정지·재개는 공용 forward_accounts 를 건드리지 않고, 로그인한 사용자 본인의 user_bot_states 행만 변경한다.
       let targets;
       if (body.strategy_id === 'all') targets = MANAGED_IDS.slice();
       else if (typeof body.strategy_id === 'string' && MANAGED_IDS.includes(body.strategy_id)) targets = [body.strategy_id];
       else return errorResponse('INVALID_STRATEGY', '대상은 all, ai_signal, fee_guard, momentum_dca 중 하나여야 합니다.', 400);
 
-      const rowsRes = await env.DB.prepare('SELECT * FROM forward_accounts').all();
+      const rowsRes = await env.DB.prepare('SELECT bot_id, paused FROM user_bot_states WHERE user_id = ?').bind(user.id).all();
       const bySid = {};
-      (rowsRes.results || []).forEach((r) => { bySid[r.strategy_id] = r; });
+      (rowsRes.results || []).forEach((r) => { bySid[r.bot_id] = r; });
 
       if (action === 'pause') {
         const reason = (typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : '사용자 수동 일시정지 (자동매매 중단)').slice(0, 200);
@@ -179,68 +183,52 @@ export async function onRequestPost(context) {
         const updated = [], skipped = [];
         for (const sid of targets) {
           const row = bySid[sid];
-          if (!row) { skipped.push({ strategy_id: sid, reason: 'not_found' }); continue; }
-          if (Number(row.paused) === 1) { skipped.push({ strategy_id: sid, reason: 'already_paused', status: row.status }); continue; }
+          if (row && Number(row.paused) === 1) { skipped.push({ strategy_id: sid, reason: 'already_paused' }); continue; }
           stmts.push(env.DB.prepare(
-            `UPDATE forward_accounts SET paused=1, pause_code='MANUAL', pause_reason=?, paused_at=?, status='PAUSED', updated_at=? WHERE strategy_id=?`
-          ).bind(reason, now, now, sid));
-          stmts.push(env.DB.prepare(
-            `INSERT INTO risk_events (strategy_id, event_at, trade_date, event_type, code, message, details_json)
-             VALUES (?, ?, NULL, 'PAUSE', 'PAUSE_MANUAL', ?, '{}')`
-          ).bind(sid, now, reason));
+            `INSERT INTO user_bot_states (user_id, bot_id, paused, custom_note, updated_at) VALUES (?, ?, 1, ?, ?)
+             ON CONFLICT(user_id, bot_id) DO UPDATE SET paused=1, custom_note=excluded.custom_note, updated_at=excluded.updated_at`
+          ).bind(user.id, sid, reason, now));
           updated.push(sid);
         }
         if (updated.length) {
           await env.DB.batch(stmts);
-          await logAdminAudit(env, request, 'RISK_PAUSE', `${updated.join(',')} : ${reason}`);
+          await logAdminAudit(env, request, 'USER_BOT_PAUSE', `user=${user.username} ${updated.join(',')} : ${reason}`);
         }
         const msg = updated.length
-          ? (updated.length > 1 ? '자동매매 봇 3종을 일시정지했습니다.' : '자동매매를 일시정지했습니다.')
-          : '이미 정지 상태여서 새로 기록하지 않았습니다.';
-        return jsonResponse({ ok: true, message: msg, updated, skipped, data: await buildPayload(env) });
+          ? (updated.length > 1 ? '내 계정의 자동매매 봇 3종을 일시정지했습니다.' : '내 계정의 자동매매를 일시정지했습니다.')
+          : '이미 일시정지 상태여서 새로 기록하지 않았습니다.';
+        return jsonResponse({ ok: true, message: msg, updated, skipped, data: await buildPayload(env, user) });
       }
 
-      // resume — paused=1 인 봇에만 적용
-      const ref = await loadReferencePrice(env);
-      const price = ref ? Number(ref.price) : null;
+      // resume — 내 상태가 paused=1 인 봇에만 적용된다.
       const stmts = [];
       const updated = [], skipped = [];
       for (const sid of targets) {
         const row = bySid[sid];
-        if (!row) { skipped.push({ strategy_id: sid, reason: 'not_found' }); continue; }
-        if (Number(row.paused) !== 1) {
-          skipped.push({ strategy_id: sid, reason: 'not_paused', status: row.status });
+        if (!row || Number(row.paused) !== 1) {
+          skipped.push({ strategy_id: sid, reason: 'not_paused' });
           continue;
         }
-        const equity = price ? Number(row.cash_krw) + Number(row.grams) * price : Number(row.peak_equity || row.initial_capital);
         stmts.push(env.DB.prepare(
-          `UPDATE forward_accounts SET paused=0, pause_code=NULL, pause_reason=NULL, paused_at=NULL,
-             cooldown_days_left=0, consecutive_stops=0, defensive=0, status='NORMAL',
-             risk_baseline_equity=?, peak_equity=?, resumed_at=?, updated_at=?
-           WHERE strategy_id=? AND paused=1`
-        ).bind(equity, equity, now, now, sid));
-        stmts.push(env.DB.prepare(
-          `INSERT INTO risk_events (strategy_id, event_at, trade_date, event_type, code, message, details_json)
-           VALUES (?, ?, NULL, 'RESUME', 'RESUME', ?, ?)`
-        ).bind(sid, now, `자동매매 재개 — 현재 자산 ${Math.round(equity).toLocaleString('ko-KR')}원을 새 손익·고점 기준선으로 설정`,
-          JSON.stringify({ baseline_equity: equity, price, ref_source: ref ? ref.source_kind : null })));
+          `UPDATE user_bot_states SET paused=0, custom_note=NULL, updated_at=? WHERE user_id=? AND bot_id=? AND paused=1`
+        ).bind(now, user.id, sid));
         updated.push(sid);
       }
       if (!updated.length) {
         return errorResponse('NOT_PAUSED',
           targets.length > 1
-            ? '정지 상태(PAUSED)인 봇이 없어 재개할 봇이 없습니다. 재개는 서킷브레이커·수동 일시정지로 멈춘 봇에만 적용됩니다.'
-            : '이 봇은 정지 상태(PAUSED)가 아니어서 재개할 수 없습니다. 재개는 서킷브레이커·수동 일시정지로 멈춘 봇에만 적용됩니다(기준선·쿨다운을 초기화하지 않습니다).',
+            ? '일시정지한 봇이 없어 재개할 봇이 없습니다.'
+            : '이 봇은 일시정지 상태가 아니어서 재개할 수 없습니다.',
           409, { skipped });
       }
       await env.DB.batch(stmts);
-      await logAdminAudit(env, request, 'RISK_RESUME', updated.join(','));
-      const skipNote = skipped.length ? ` (정지 상태가 아닌 봇 ${skipped.length}개는 건너뜀)` : '';
+      await logAdminAudit(env, request, 'USER_BOT_RESUME', `user=${user.username} ${updated.join(',')}`);
+      const skipNote = skipped.length ? ` (일시정지 상태가 아닌 봇 ${skipped.length}개는 건너뜀)` : '';
       return jsonResponse({
         ok: true,
-        message: `자동매매를 재개했습니다. 현재 자산을 새 기준선으로 설정해 안전장치를 다시 감시합니다.${skipNote}`,
+        message: `내 계정의 자동매매를 재개했습니다.${skipNote}`,
         updated, skipped,
-        data: await buildPayload(env),
+        data: await buildPayload(env, user),
       });
     }
 

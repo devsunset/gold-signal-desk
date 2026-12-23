@@ -31,7 +31,7 @@ const state = {
   btParams: null, btResult: null, btBaseResult: null, btDefaults: null, btDaysRef: null,
   pf: { side: 'buy', grams: 1 },
   newsLimit: 30,
-  auth: { configured: false, authenticated: false, can_write: true, mode: 'open', loaded: false },
+  auth: { user: null, loaded: false },
   holidays: {}, guardPct: 1.5,
 };
 
@@ -180,7 +180,7 @@ async function api(path, opts = {}) {
   if (!res.ok || (data && data.ok === false)) {
     const err = new Error((data && data.message) || `요청 실패 (${res.status})`);
     err.code = data && data.code; err.status = res.status; err.data = data;
-    if (res.status === 401) setAuth({ configured: true, authenticated: false, can_write: false, mode: 'protected' });
+    if (res.status === 401) setAuth(null);
     throw err;
   }
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
@@ -192,8 +192,8 @@ async function api(path, opts = {}) {
 
 async function onWriteError(e) {
   if (e && e.status === 401) {
-    setAuth({ configured: true, authenticated: false, can_write: false, mode: 'protected' });
-    toast('관리자 세션이 필요합니다. 다시 로그인해 주세요.', 'err');
+    setAuth(null);
+    toast('로그인이 필요합니다. 다시 로그인해 주세요.', 'err');
     if (await openLoginModal()) await refreshCurrent(true);
     return;
   }
@@ -259,87 +259,131 @@ function confirmModal({ title, body, confirmLabel = '확인', cancelLabel = '취
 }
 
 // ---------------------------------------------------------------------------
-// 관리자 인증 UI (GSD_ADMIN_PASSWORD 미설정 시에는 아무것도 가로막지 않음)
+// 자체 로그인 UI (회원가입·로그인 모달 · 헤더 계정 표시)
 // ---------------------------------------------------------------------------
-function setAuth(a) {
-  state.auth = { ...state.auth, ...a, loaded: true };
+function setAuth(user) {
+  state.auth = { user: user || null, loaded: true };
   renderAuthArea();
 }
 async function loadAuth() {
   try {
-    const a = await api('/api/auth');
-    setAuth(a);
+    const res = await api('/api/auth/me');
+    setAuth(res.user || null);
   } catch (e) { /* 인증 상태 조회 실패해도 읽기는 가능 */ }
 }
 function renderAuthArea() {
   const el = $('#auth-area');
   if (!el) return;
-  const a = state.auth;
-  if (a.configured) {
-    el.innerHTML = `<button class="auth-btn" id="auth-btn" type="button">${a.authenticated ? '관리자 로그아웃' : '관리자 로그인'}</button>`;
+  const u = state.auth.user;
+  if (u) {
+    const name = u.display_name || u.username;
+    el.innerHTML = `<button class="auth-btn auth-user-btn" id="auth-btn" type="button" title="로그아웃 (${esc(u.username)})">${esc(name)} · 로그아웃</button>`;
     const btn = $('#auth-btn', el);
-    if (btn) btn.onclick = () => (a.authenticated ? doLogout() : openLoginModal().then((ok) => { if (ok) refreshCurrent(true); }));
+    if (btn) btn.onclick = doLogout;
   } else {
-    el.innerHTML = '<span class="auth-note" title="관리자 비밀번호가 설정되면 주문·설정 변경이 잠깁니다.">관리자 보호 미설정</span>';
+    el.innerHTML = '<button class="auth-btn" id="auth-btn" type="button">로그인</button>';
+    const btn = $('#auth-btn', el);
+    if (btn) btn.onclick = async () => { if (await openAuthModal('login')) await refreshCurrent(true); };
   }
 }
 async function doLogout() {
   try {
-    const res = await api('/api/auth', { method: 'POST', body: JSON.stringify({ action: 'logout' }) });
-    setAuth(res);
-    toast('관리자 로그아웃했습니다.');
+    await api('/api/auth/logout', { method: 'POST', body: '{}' });
+    setAuth(null);
+    toast('로그아웃했습니다.');
     refreshCurrent(true);
   } catch (e) { await onWriteError(e); }
 }
-function openLoginModal() {
+function openAuthModal(mode = 'login', notice = '') {
   return new Promise((resolve) => {
     const root = $('#modal-root');
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    root.innerHTML = `<div class="modal-overlay"><div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-body">
-      <h3 id="modal-title">관리자 로그인</h3>
-      <p id="modal-body">설정 변경·주문은 관리자 로그인 후 가능합니다.</p>
-      <form id="login-form" class="mt">
-        <div class="field"><label for="login-pw">비밀번호</label><input id="login-pw" type="password" autocomplete="current-password" required></div>
-        <div id="login-err" class="inline-note up" role="alert" aria-live="assertive"></div>
+    const intro = notice || '로그인하면 내 전용 모의 계좌(1,000만 원)와 자동매매 일시정지 상태가 다른 사람과 섞이지 않고 따로 관리됩니다.';
+    root.innerHTML = `<div class="modal-overlay"><div class="modal auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-title" aria-describedby="auth-desc">
+      <div class="auth-tabs" role="tablist" aria-label="로그인 또는 회원가입">
+        <button type="button" class="auth-tab" role="tab" id="auth-tab-login" data-auth-mode="login" aria-selected="true">로그인</button>
+        <button type="button" class="auth-tab" role="tab" id="auth-tab-register" data-auth-mode="register" aria-selected="false">회원가입</button>
+      </div>
+      <h3 id="auth-title">로그인</h3>
+      <p id="auth-desc">${esc(intro)}</p>
+      <form id="auth-form" class="mt" novalidate>
+        <div class="field"><label for="auth-username">아이디</label><input id="auth-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="24" required placeholder="영문 소문자·숫자·_·- 3~24자"></div>
+        <div class="field"><label for="auth-password">비밀번호</label><input id="auth-password" name="password" type="password" autocomplete="current-password" maxlength="128" required placeholder="6자 이상"></div>
+        <div class="field" id="auth-display-field" hidden><label for="auth-display">표시 이름 <span class="faint">(선택)</span></label><input id="auth-display" name="display_name" type="text" autocomplete="nickname" maxlength="30" placeholder="비워 두면 아이디로 표시"></div>
+        <div id="auth-err" class="inline-note notice-up" role="alert" aria-live="assertive" hidden></div>
         <div class="actions">
-          <button class="btn btn-sm" type="button" id="login-cancel">취소</button>
-          <button class="btn btn-sm btn-primary" type="submit">로그인</button>
+          <button class="btn btn-sm" type="button" data-auth-cancel>취소</button>
+          <button class="btn btn-sm btn-primary" type="submit" id="auth-submit">로그인</button>
         </div>
       </form></div></div>`;
     const modal = $('.modal', root);
+    let curMode = mode === 'register' ? 'register' : 'login';
     const finish = (v) => { document.removeEventListener('keydown', onKey); root.innerHTML = ''; resolve(v); restoreFocusTo(opener); };
     const onKey = modalKeyHandler(modal, () => finish(false));
     document.addEventListener('keydown', onKey);
-    $('#login-cancel').onclick = () => finish(false);
+    const showErr = (msg) => {
+      const err = $('#auth-err');
+      if (!err) return;
+      if (msg) { err.textContent = msg; err.hidden = false; } else { err.textContent = ''; err.hidden = true; }
+    };
+    const applyMode = (m) => {
+      curMode = m === 'register' ? 'register' : 'login';
+      $$('[data-auth-mode]', root).forEach((t) => t.setAttribute('aria-selected', String(t.dataset.authMode === curMode)));
+      const title = $('#auth-title');
+      if (title) title.textContent = curMode === 'register' ? '회원가입' : '로그인';
+      const submit = $('#auth-submit');
+      if (submit) submit.textContent = curMode === 'register' ? '가입하고 시작하기' : '로그인';
+      const disp = $('#auth-display-field');
+      if (disp) disp.hidden = curMode !== 'register';
+      const pw = $('#auth-password');
+      if (pw) pw.setAttribute('autocomplete', curMode === 'register' ? 'new-password' : 'current-password');
+      showErr('');
+    };
+    $$('[data-auth-mode]', root).forEach((t) => { t.onclick = () => applyMode(t.dataset.authMode); });
+    $('[data-auth-cancel]', root).onclick = () => finish(false);
     $('.modal-overlay', root).onclick = (e) => { if (e.target.classList.contains('modal-overlay')) finish(false); };
-    $('#login-pw').focus();
-    $('#login-form').onsubmit = async (ev) => {
+    applyMode(curMode);
+    const userInput = $('#auth-username');
+    if (userInput) userInput.focus();
+    $('#auth-form').onsubmit = async (ev) => {
       ev.preventDefault();
-      const pw = $('#login-pw').value;
-      const btn = $('#login-form button[type=submit]');
-      btn.disabled = true;
+      const username = ($('#auth-username')?.value || '').trim();
+      const password = $('#auth-password')?.value || '';
+      const displayName = ($('#auth-display')?.value || '').trim();
+      if (!username || !password) { showErr('아이디와 비밀번호를 입력해 주세요.'); return; }
+      if (curMode === 'register' && password.length < 6) { showErr('비밀번호는 6자 이상 입력해 주세요.'); return; }
+      const btn = $('#auth-submit');
+      if (btn) btn.disabled = true;
+      showErr('');
       try {
-        const res = await api('/api/auth', { method: 'POST', body: JSON.stringify({ action: 'login', password: pw }) });
-        setAuth(res);
-        toast(res.message || '관리자 로그인되었습니다.');
+        const payload = curMode === 'register' ? { username, password, display_name: displayName } : { username, password };
+        const path = curMode === 'register' ? '/api/auth/register' : '/api/auth/login';
+        const res = await api(path, { method: 'POST', body: JSON.stringify(payload) });
+        setAuth(res.user || null);
+        toast(res.message || (curMode === 'register' ? '회원가입했습니다.' : '로그인했습니다.'));
         finish(true);
         await refreshCurrent(true);
       } catch (e) {
-        const err = $('#login-err');
-        if (err) err.textContent = e.message || '로그인에 실패했습니다.';
-        btn.disabled = false;
-        const pwEl = $('#login-pw');
-        if (pwEl) pwEl.select();
+        showErr((e && e.message) || '요청에 실패했습니다.');
+        if (btn) btn.disabled = false;
+        const pwEl = $('#auth-password');
+        if (pwEl) pwEl.focus();
       }
     };
   });
 }
-async function ensureAdmin() {
+function openLoginModal(notice = '') { return openAuthModal('login', notice); }
+async function ensureLogin(notice = '') {
   if (!state.auth.loaded) await loadAuth();
-  if (!state.auth.configured || state.auth.authenticated) return true;
-  const ok = await openLoginModal();
+  if (state.auth.user) return true;
+  const ok = await openAuthModal('login', notice);
   if (ok) await refreshCurrent(true);
   return ok;
+}
+function wireAuthButtons(root = document) {
+  $$('[data-open-auth]', root).forEach((b) => {
+    b.onclick = async () => { if (await openAuthModal(b.dataset.openAuth === 'register' ? 'register' : 'login')) await refreshCurrent(true); };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1238,6 +1282,7 @@ function startLiveQuote() {
 // ---------------------------------------------------------------------------
 function forwardBotCardHTML(a, rank) {
   const managed = a.risk_managed;
+  const myPaused = Number(a.my_paused) === 1;
   const rc = retCls(a.cum_return_pct);
   const stKey = a.paused ? 'PAUSED' : a.cooldown_days_left > 0 ? 'COOLDOWN' : a.defensive ? 'DEFENSIVE' : 'NORMAL';
   const statusBadge = managed
@@ -1265,6 +1310,7 @@ function forwardBotCardHTML(a, rank) {
       <span class="bot-name">${esc(a.name)}</span>
       ${a.badge ? `<span class="bot-tag ${a.badge === '핵심 추천' ? 'is-gold' : ''}">${esc(a.badge)}</span>` : ''}
       ${statusBadge}
+      ${myPaused ? statusHTML('st-paused', '내 일시정지') : ''}
     </div>
     <div class="bot-row-mid">
       <div class="bot-equity num">${fmtNum(a.equity)}<span class="won">원</span></div>
@@ -1272,7 +1318,8 @@ function forwardBotCardHTML(a, rank) {
     </div>
     <div class="bot-meta num">${botMeta}</div>
     <div class="bot-status-line">${managed ? `${a.paused ? '' : `<span class="${a.fee_brake ? 'gold-txt' : 'muted'}">${a.fee_brake ? '보수 모드' : '수수료 브레이크 미발동'}</span><span class="muted">·</span>`}<span>${esc(statusDetail)}</span>` : '<span class="muted">가만히 보유만 하는 기준선</span>'}</div>
-    ${a.paused ? `<div class="bot-pause"><span>${esc(a.pause_code === 'MANUAL' ? '사용자 수동 일시정지' : '서킷브레이커 발동')} · ${esc(fmtDateTime(a.paused_at))}</span><span>${esc(a.pause_reason || '')}</span><button class="btn btn-sm btn-primary" data-risk-resume="${esc(a.strategy_id)}" type="button">재개하기</button></div>` : ''}
+    ${a.paused ? `<div class="bot-pause"><span>${esc(a.pause_code === 'MANUAL' ? '공식 일시정지' : '서킷브레이커 발동')} · ${esc(fmtDateTime(a.paused_at))}</span><span>${esc(a.pause_reason || '')}</span></div>` : ''}
+    ${myPaused ? `<div class="bot-pause bot-pause-mine"><span>내 일시정지 · ${esc(fmtDateTime(a.my_paused_at))}</span><span>${esc(a.my_custom_note || '내 계정 상태')}</span><button class="btn btn-sm btn-primary" data-risk-resume="${esc(a.strategy_id)}" type="button">재개하기</button></div>` : ''}
   </article>`;
 }
 
@@ -1301,14 +1348,14 @@ function headroomCardRow(label, pp, limit, hint) {
 function riskPanelHTML(risk) {
   const r = risk.rules;
   const states = risk.states || [];
-  const pausedCount = states.filter((s) => s.status === 'PAUSED' || s.paused).length;
+  const pausedCount = states.filter((s) => Number(s.my_paused) === 1).length;
   const rows = states.map((s) => {
     const st = s.status;
     const stHtml = statusHTML(STATUS_BADGE[st] || 'st-muted', `${s.statusLabel}${st === 'COOLDOWN' ? ` ${s.cooldown_days_left}일` : ''}`);
     const feePct = Math.min(100, s.fee_brake_ratio_pct || 0);
     const feeCls = s.fee_brake ? 'danger' : feePct > 70 ? 'warn' : '';
     return `<tr>
-      <td><b>${esc(s.name)}</b>${s.fee_brake ? ' <span class="gold-txt xsmall">· 보수</span>' : ''}<div class="sub">${esc(s.statusDetail || '')}</div></td>
+      <td><b>${esc(s.name)}</b>${s.fee_brake ? ' <span class="gold-txt xsmall">· 보수</span>' : ''}<div class="sub">${esc(s.statusDetail || '')}</div>${Number(s.my_paused) === 1 ? `<div class="sub my-paused-note">내 일시정지 · ${esc(fmtDateTime(s.my_paused_at))}</div>` : ''}</td>
       <td>${stHtml}</td>
       <td class="r num ${retCls(s.cum_return_pct)}">${fmtPct(s.cum_return_pct, 2)}<div class="sub">${fmtNum(s.equity)}원</div></td>
       <td>${headroomHTML('총 손실 정지선', s.to_circuit_loss_pp, r.circuit_loss_pct)}</td>
@@ -1320,7 +1367,7 @@ function riskPanelHTML(risk) {
         <span class="xsmall faint">최근 ${r.fee_window_days}거래일 · 시드의 ${r.fee_brake_pct}%</span>
       </div></td>
       <td class="nowrap">
-        ${s.paused
+        ${Number(s.my_paused) === 1
           ? `<button class="btn btn-sm btn-primary" data-risk-resume="${esc(s.strategy_id)}" type="button">재개하기</button>`
           : `<button class="btn btn-sm btn-danger-ghost" data-risk-pause="${esc(s.strategy_id)}" type="button">일시정지</button>`}
       </td>
@@ -1339,11 +1386,11 @@ function riskPanelHTML(risk) {
     const stHtml = statusHTML(STATUS_BADGE[st] || 'st-muted', `${s.statusLabel}${st === 'COOLDOWN' ? ` ${s.cooldown_days_left}일` : ''}`);
     const feePct = Math.min(100, s.fee_brake_ratio_pct || 0);
     const feeCls = s.fee_brake ? 'danger' : feePct > 70 ? 'warn' : '';
-    const btn = s.paused
+    const btn = Number(s.my_paused) === 1
       ? `<button class="btn btn-sm btn-primary" data-risk-resume="${esc(s.strategy_id)}" type="button">재개하기</button>`
       : `<button class="btn btn-sm btn-danger-ghost" data-risk-pause="${esc(s.strategy_id)}" type="button">일시정지</button>`;
     return `<article class="risk-card">
-      <div class="rc-top"><span class="rc-name">${esc(s.name)}${s.fee_brake ? ' <span class="gold-txt xsmall">· 보수</span>' : ''}</span>${stHtml}</div>
+      <div class="rc-top"><span class="rc-name">${esc(s.name)}${s.fee_brake ? ' <span class="gold-txt xsmall">· 보수</span>' : ''}${Number(s.my_paused) === 1 ? ' <span class="gold-txt xsmall">· 내 일시정지</span>' : ''}</span>${stHtml}</div>
       <div class="rc-pnl-row"><span class="ret-pill ${retCls(s.cum_return_pct)} num">${arrow(s.cum_return_pct)} ${fmtPct(s.cum_return_pct, 2)}</span><span class="rc-equity num">${fmtNum(s.equity)}원</span></div>
       ${s.statusDetail ? `<div class="rc-detail">${esc(s.statusDetail)}</div>` : ''}
       <div class="rc-bars">
@@ -1365,7 +1412,7 @@ function riskPanelHTML(risk) {
       <h2 class="card-title">리스크 안전장치</h2><span class="card-meta">자동매매 봇 3종</span>
       <div class="btn-row" style="margin-left:auto">
         <button class="btn btn-sm btn-danger-ghost" data-risk-pause="all" type="button">전체 일시정지</button>
-        <button class="btn btn-sm" data-risk-resume="all" type="button" ${pausedCount > 0 ? '' : 'disabled'} title="${pausedCount > 0 ? '정지된 봇을 재개합니다' : '정지(PAUSED)된 봇이 없습니다'}">전체 재개${pausedCount ? ` (${pausedCount})` : ''}</button>
+        <button class="btn btn-sm" data-risk-resume="all" type="button" ${pausedCount > 0 ? '' : 'disabled'} title="${pausedCount > 0 ? '내가 일시정지한 봇을 재개합니다' : '일시정지한 봇이 없습니다'}">전체 재개${pausedCount ? ` (${pausedCount})` : ''}</button>
       </div>
     </div>
     <div class="rule-grid">
@@ -1382,7 +1429,7 @@ function riskPanelHTML(risk) {
         <tbody>${rows || '<tr><td colspan="8"><div class="tbl-empty">자동매매 봇 계좌 정보가 없습니다.</div></td></tr>'}</tbody>
       </table>
     </div>
-    <div class="inline-note">재개는 <b>정지(PAUSED)</b>된 봇에만 적용되며 현재 자산을 새 기준선으로 설정합니다. 정상·방어·쿨다운 봇은 건너뜁니다.</div>
+    <div class="inline-note">일시정지·재개는 <b>내 계정 상태</b>에만 적용됩니다(로그인 후 저장 · 새로고침해도 유지). 공식 자동매매 기록과 다른 사용자의 상태는 바뀌지 않습니다.</div>
     <details class="fold">
       <summary>리스크 기준 · 슬리피지 설정 변경</summary>
       <div class="fold-body">
@@ -1495,11 +1542,11 @@ function renderForward(d) {
 function wireRiskControls(root) {
   $$('[data-risk-resume]', root).forEach((btn) => {
     btn.onclick = async () => {
-      if (!(await ensureAdmin())) return;
+      if (!(await ensureLogin('자동매매 일시정지·재개는 로그인 후 내 계정에만 저장됩니다. 다른 사람의 상태나 공식 기록은 바뀌지 않습니다.'))) return;
       const sid = btn.dataset.riskResume;
       const ok = await confirmModal({
-        title: sid === 'all' ? '정지된 봇 전체 재개' : '자동매매 재개',
-        body: '재개하면 <b>현재 자산을 새 손익·고점 기준선</b>으로 설정합니다(기존 손실 기록 리셋). 정지(PAUSED) 상태인 봇에만 적용됩니다.',
+        title: sid === 'all' ? '내 일시정지 봇 전체 재개' : '내 자동매매 재개',
+        body: '내 계정의 일시정지를 해제합니다. <b>내 상태에만 적용</b>되며 공용 공식 기록과 다른 사용자에게는 영향이 없습니다.',
         confirmLabel: '재개',
       });
       if (!ok) return;
@@ -1513,11 +1560,11 @@ function wireRiskControls(root) {
   });
   $$('[data-risk-pause]', root).forEach((btn) => {
     btn.onclick = async () => {
-      if (!(await ensureAdmin())) return;
+      if (!(await ensureLogin('자동매매 일시정지·재개는 로그인 후 내 계정에만 저장됩니다. 다른 사람의 상태나 공식 기록은 바뀌지 않습니다.'))) return;
       const sid = btn.dataset.riskPause;
       const ok = await confirmModal({
-        title: sid === 'all' ? '자동매매 봇 3종 전체 일시정지' : '자동매매 일시정지',
-        body: '신규 매매가 중단되고 보유분은 유지됩니다. 언제든 <b>재개하기</b>로 다시 켤 수 있습니다.',
+        title: sid === 'all' ? '내 자동매매 봇 3종 전체 일시정지' : '내 자동매매 일시정지',
+        body: '내 계정의 신규 매매가 중단됩니다. <b>내 상태에만 저장</b>되며 공용 공식 기록과 다른 사용자에게는 영향이 없습니다. 언제든 <b>재개하기</b>로 다시 켤 수 있습니다.',
         confirmLabel: '일시정지', danger: true,
       });
       if (!ok) return;
@@ -1533,7 +1580,7 @@ function wireRiskControls(root) {
   if (rulesForm) {
     rulesForm.onsubmit = async (ev) => {
       ev.preventDefault();
-      if (!(await ensureAdmin())) return;
+      if (!(await ensureLogin('리스크 기준 변경은 로그인 후 가능합니다.'))) return;
       const fd = new FormData(rulesForm);
       const rules = {
         circuit_loss_pct: Number(fd.get('circuit_loss_pct')),
@@ -1555,7 +1602,7 @@ function wireRiskControls(root) {
     };
     const resetBtn = $('#risk-rules-reset', root);
     if (resetBtn) resetBtn.onclick = async () => {
-      if (!(await ensureAdmin())) return;
+      if (!(await ensureLogin('리스크 기준 변경은 로그인 후 가능합니다.'))) return;
       try {
         const res = await api('/api/risk', { method: 'POST', body: JSON.stringify({ action: 'reset_rules' }) });
         toast(res.message || '기본값으로 되돌렸습니다.', 'ok');
@@ -1567,7 +1614,7 @@ function wireRiskControls(root) {
   if (execForm) {
     execForm.onsubmit = async (ev) => {
       ev.preventDefault();
-      if (!(await ensureAdmin())) return;
+      if (!(await ensureLogin('슬리피지 설정 변경은 로그인 후 가능합니다.'))) return;
       const fd = new FormData(execForm);
       const settings = {
         slippage_enabled: !!fd.get('slippage_enabled'),
@@ -1618,7 +1665,60 @@ function previewHTML(pv, data) {
     + `<div class="prow"><span class="k">손익분기 매도 기준가</span><span class="v">${roundBe ? `${fmtNum(roundBe.price)}원` : '—'}</span></div>`
     + `<div class="prow"><span class="k">손익분기 상승률</span><span class="v">${roundBe ? `약 ${roundBe.risePct >= 0 ? '+' : ''}${Number(roundBe.risePct).toFixed(2)}%` : '—'}</span></div>`;
 }
+function renderPortfolioGate(data) {
+  const ms = localMarketStatus();
+  const be = roundBreakEvenFor(data);
+  const slipTxt = data.settings.slippage_enabled ? `슬리피지 ${Number(data.settings.slippage_pct).toFixed(2)}%` : '슬리피지 미적용';
+  const asOfRaw = data.price.price_as_of || data.price.as_of_date;
+  const asOfIsDate = data.price.price_as_of === undefined ? true : !!data.price.price_as_of_is_date;
+  const asOf = asOfIsDate ? `${esc(fmtDateFull(asOfRaw))} 기준` : `기준 ${esc(fmtTimeHM(asOfRaw))} KST`;
+  return `<section class="page">
+    <header class="page-head">
+      <div>
+        <h1>수동매매</h1>
+        <p class="page-desc">KRX 금 1g 모의 주문 · 수수료 0.22% · ${esc(slipTxt)}</p>
+      </div>
+      <div class="btn-row">${statusHTML(ms.open ? 'st-normal' : 'st-muted', `${ms.short} · ${ms.detail}`)}</div>
+    </header>
+
+    <div class="summary-bar">
+      <div class="summary-text">
+        <b>로그인하면 내 전용 모의 계좌(1,000만 원)가 생성됩니다</b>
+        <span>다른 사람과 섞이지 않고 내 계좌·거래 내역만 따로 관리됩니다.</span>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-sm btn-primary" data-open-auth="login" type="button">로그인</button>
+        <button class="btn btn-sm" data-open-auth="register" type="button">회원가입</button>
+      </div>
+    </div>
+
+    <div class="order-grid">
+      <section class="card">
+        <div class="price-strip">
+          <div><div class="k">주문 기준가 · ${esc(data.price.source_label || '')} (${asOf})</div><div class="big num">${fmtNum(data.price.ref)}<span class="unit">원/g</span></div></div>
+        </div>
+        <div class="card-head" style="margin-bottom:10px"><h2 class="card-title">참고 시세 · 수수료</h2></div>
+        <div class="kv-list acct-kv">
+          <div class="kv-row"><span class="k">수수료 (매수/매도)</span><span class="v num">각 0.22% · 왕복 0.44%</span></div>
+          <div class="kv-row"><span class="k">슬리피지</span><span class="v num">${data.settings.slippage_enabled ? `${data.settings.slippage_pct}% · 최소 ${data.settings.slippage_min_krw}원` : 'OFF'}</span></div>
+          <div class="kv-row"><span class="k">손익분기 매도 기준가</span><span class="v num"><span class="nowrap">${be ? `${fmtNum(be.price)}원` : '—'}</span><small>현재 기준가 1g 매수 → 매도 기준</small></span></div>
+          <div class="kv-row"><span class="k">손익분기 상승률</span><span class="v num">${be ? `약 ${Number(be.risePct) >= 0 ? '+' : ''}${Number(be.risePct).toFixed(2)}%` : '—'}</span></div>
+        </div>
+      </section>
+
+      <section class="card login-gate-card">
+        <div class="card-head"><h2 class="card-title">내 전용 모의 계좌</h2></div>
+        <p class="login-gate-text">로그인하면 <b>1,000만 원</b> 시드의 내 전용 계좌가 만들어져 다른 사람과 섞이지 않고 주문·거래 내역이 따로 관리됩니다.</p>
+        <div class="btn-row mt">
+          <button class="btn btn-primary" data-open-auth="login" type="button">로그인</button>
+          <button class="btn btn-primary" data-open-auth="register" type="button">회원가입</button>
+        </div>
+      </section>
+    </div>
+  </section>`;
+}
 function renderPortfolio(data) {
+  if (data.auth_required || !data.account) return renderPortfolioGate(data);
   const a = data.account;
   const pv = portfolioPreview(data, state.pf.side, state.pf.grams);
   const rc = retCls(a.total_pnl);
@@ -1627,15 +1727,15 @@ function renderPortfolio(data) {
   const canTradeMarket = ms.open || freeFill;
   const todayTraded = a.today_traded;
   const side = state.pf.side;
-  const guard = state.auth.configured && !state.auth.authenticated;
+  const guard = false;
+  void guard;
   const maxG = Math.max(0, E.maxBuyGrams(a.cash_krw, E.slippageAdjust(data.price.ref, 'buy', data.settings.slippage_enabled, data.settings.slippage_pct, data.settings.slippage_min_krw).fill));
   let blockMsg = null;
-  if (guard) blockMsg = { cls: 'notice-warn', text: '관리자 로그인이 필요합니다 — 주문·설정 변경은 로그인 후 가능합니다.' };
-  else if (todayTraded) blockMsg = { cls: 'notice-up', text: '오늘은 이미 1회 매매했습니다. 하루 최대 1회 제한 — 내일 다시 가능합니다.' };
+  if (todayTraded) blockMsg = { cls: 'notice-up', text: '오늘은 이미 1회 매매했습니다. 하루 최대 1회 제한 — 내일 다시 가능합니다.' };
   else if (!canTradeMarket) blockMsg = { cls: 'notice-warn', text: `장외 시간입니다(${ms.label}). '자유 체결'을 켜면 언제든 체결됩니다.` };
   else if (pv.over) blockMsg = { cls: 'notice-muted', text: side === 'buy' ? '수량을 1g 이상 정수로 입력하세요.' : '매도 수량을 1g 이상 정수로 입력하세요.' };
   else if (pv.insufficient) blockMsg = side === 'buy' ? { cls: 'notice-up', text: `현금 부족: 총 결제액 ${fmtWon(pv.total)} > 보유 현금 ${fmtWon(a.cash_krw)}.` } : { cls: 'notice-up', text: `보유 수량 부족: ${fmtNum(pv.grams)}g 요청 > 보유 ${fmtNum(a.grams)}g.` };
-  const submitDisabled = guard || todayTraded || !canTradeMarket || pv.over || pv.insufficient;
+  const submitDisabled = todayTraded || !canTradeMarket || pv.over || pv.insufficient;
   const trades = data.trades || [];
   const tradeRows = trades.map((t) => {
     const isBuy = t.side === 'buy';
@@ -1681,8 +1781,6 @@ function renderPortfolio(data) {
       </div>
     </header>
 
-    ${guard ? '<div class="summary-bar"><div class="summary-text"><b>관리자 로그인 필요</b><span>읽기는 자유롭게 가능하며, 주문·설정 변경은 로그인 후 가능합니다.</span></div><button class="btn btn-sm btn-primary" data-open-login type="button">관리자 로그인</button></div>' : ''}
-
     <div class="stat-grid">
       <div class="stat-card"><div class="k">총자산</div><div class="v num">${fmtNum(a.equity)}<span class="unit">원</span></div><div class="s ${rc}">수익률 ${fmtPct(a.return_pct, 2)} · ${fmtSigned(a.total_pnl)}원</div></div>
       <div class="stat-card"><div class="k">평가손익</div><div class="v num ${retCls(a.unrealized_pnl)}">${fmtSigned(a.unrealized_pnl)}<span class="unit">원</span></div><div class="s">${a.grams > 0 ? `${fmtPct(a.unrealized_pnl_pct, 2)} · 평단 ${fmtNum(a.avg_cost)}원` : '보유 없음'}</div></div>
@@ -1719,7 +1817,7 @@ function renderPortfolio(data) {
         <div id="pf-block">${blockMsg ? `<div class="notice-inline ${blockMsg.cls}">${esc(blockMsg.text)}</div>` : ''}</div>
         <div class="btn-row" style="margin-top:12px">
           <button class="btn ${side === 'buy' ? 'btn-buy' : 'btn-sell'} btn-block" id="pf-submit" type="button" ${submitDisabled ? 'disabled' : ''}>${side === 'buy' ? '매수 주문' : '매도 주문'} · ${fmtNum(pv.total)}원</button>
-          ${side === 'sell' && a.grams > 0 ? `<button class="btn" id="pf-sell-all" type="button" ${guard || todayTraded || !canTradeMarket ? 'disabled' : ''}>전량 매도</button>` : ''}
+          ${side === 'sell' && a.grams > 0 ? `<button class="btn" id="pf-sell-all" type="button" ${todayTraded || !canTradeMarket ? 'disabled' : ''}>전량 매도</button>` : ''}
         </div>
       </section>
 
@@ -1755,6 +1853,7 @@ function renderPortfolio(data) {
 }
 
 function wirePortfolio(data) {
+  if (data.auth_required || !data.account) { wireAuthButtons(document); return; }
   const side = state.pf.side;
   const updatePreview = () => {
     const pv = portfolioPreview(data, state.pf.side, state.pf.grams);
@@ -1765,10 +1864,10 @@ function wirePortfolio(data) {
     const freeFill = Number(a.free_fill) === 1;
     const canTradeMarket = ms.open || freeFill;
     const todayTraded = a.today_traded;
-    const guard = state.auth.configured && !state.auth.authenticated;
+    const guard = false;
+    void guard;
     let blockMsg = null;
-    if (guard) blockMsg = { cls: 'notice-warn', text: '관리자 로그인이 필요합니다 — 주문·설정 변경은 로그인 후 가능합니다.' };
-    else if (todayTraded) blockMsg = { cls: 'notice-up', text: '오늘은 이미 1회 매매했습니다. 하루 최대 1회 제한 — 내일 다시 가능합니다.' };
+    if (todayTraded) blockMsg = { cls: 'notice-up', text: '오늘은 이미 1회 매매했습니다. 하루 최대 1회 제한 — 내일 다시 가능합니다.' };
     else if (!canTradeMarket) blockMsg = { cls: 'notice-warn', text: `장외 시간입니다(${ms.label}). '자유 체결'을 켜면 언제든 체결됩니다.` };
     else if (pv.over) blockMsg = { cls: 'notice-muted', text: side === 'buy' ? '수량을 1g 이상 정수로 입력하세요.' : '매도 수량을 1g 이상 정수로 입력하세요.' };
     else if (pv.insufficient) blockMsg = side === 'buy' ? { cls: 'notice-up', text: `현금 부족: 총 결제액 ${fmtWon(pv.total)} > 보유 현금 ${fmtWon(a.cash_krw)}.` } : { cls: 'notice-up', text: `보유 수량 부족: ${fmtNum(pv.grams)}g > 보유 ${fmtNum(a.grams)}g.` };
@@ -1776,11 +1875,12 @@ function wirePortfolio(data) {
     if (blk) blk.innerHTML = blockMsg ? `<div class="notice-inline ${blockMsg.cls}">${esc(blockMsg.text)}</div>` : '';
     const submit = $('#pf-submit');
     if (submit) {
-      submit.disabled = guard || todayTraded || !canTradeMarket || pv.over || pv.insufficient;
+      submit.disabled = todayTraded || !canTradeMarket || pv.over || pv.insufficient;
       submit.textContent = `${side === 'buy' ? '매수 주문' : '매도 주문'} · ${fmtNum(pv.total)}원`;
     }
   };
   $$('[data-open-login]').forEach((b) => { b.onclick = async () => { if (await openLoginModal()) await refreshCurrent(true); }; });
+  wireAuthButtons(document);
   $$('[data-pf-side]').forEach((b) => {
     b.onclick = () => {
       state.pf.side = b.dataset.pfSide;
@@ -1809,7 +1909,7 @@ function wirePortfolio(data) {
   if (inp) inp.oninput = () => { state.pf.grams = Math.max(0, Math.trunc(Number(inp.value) || 0)); updatePreview(); };
   const submit = $('#pf-submit');
   if (submit) submit.onclick = async () => {
-    if (!(await ensureAdmin())) return;
+    if (!(await ensureLogin('주문·계좌 설정은 로그인 후 가능합니다.'))) return;
     const pv = portfolioPreview(data, state.pf.side, state.pf.grams);
     const isBuy = state.pf.side === 'buy';
     const ok = await confirmModal({
@@ -1832,7 +1932,7 @@ function wirePortfolio(data) {
   };
   const sellAll = $('#pf-sell-all');
   if (sellAll) sellAll.onclick = async () => {
-    if (!(await ensureAdmin())) return;
+    if (!(await ensureLogin('주문·계좌 설정은 로그인 후 가능합니다.'))) return;
     const ok = await confirmModal({
       title: '보유 전량 매도 확인',
       body: `<b>보유 ${fmtNum(data.account.grams)}g 전량</b>을 현재 기준가로 매도합니다. 계속할까요?`,
@@ -1849,7 +1949,7 @@ function wirePortfolio(data) {
   };
   const freeToggle = $('#pf-free-fill');
   if (freeToggle) freeToggle.onchange = async () => {
-    if (!(await ensureAdmin())) { freeToggle.checked = !freeToggle.checked; return; }
+    if (!(await ensureLogin('주문·계좌 설정은 로그인 후 가능합니다.'))) { freeToggle.checked = !freeToggle.checked; return; }
     try {
       const res = await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'set_free_fill', value: freeToggle.checked }) });
       state.portfolio = res;
@@ -1858,7 +1958,7 @@ function wirePortfolio(data) {
     } catch (e) { freeToggle.checked = !freeToggle.checked; await onWriteError(e); }
   };
   const resetDaily = async () => {
-    if (!(await ensureAdmin())) return;
+    if (!(await ensureLogin('주문·계좌 설정은 로그인 후 가능합니다.'))) return;
     try {
       const res = await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'reset_daily' }) });
       state.portfolio = res; toast(res.message, 'ok'); renderTab('portfolio', res);
@@ -1867,7 +1967,7 @@ function wirePortfolio(data) {
   ['#pf-reset-daily', '#pf-reset-daily2'].forEach((sel) => { const el = $(sel); if (el) el.onclick = resetDaily; });
   const resetBtn = $('#pf-reset');
   if (resetBtn) resetBtn.onclick = async () => {
-    if (!(await ensureAdmin())) return;
+    if (!(await ensureLogin('주문·계좌 설정은 로그인 후 가능합니다.'))) return;
     const ok = await confirmModal({ title: '계좌 초기화', body: `보유 금과 거래 내역을 모두 지우고 <b>${fmtWon(data.account.seed_krw)}</b> 시드로 되돌립니다. 계속할까요?`, confirmLabel: '초기화', danger: true });
     if (!ok) return;
     try {
@@ -1877,7 +1977,7 @@ function wirePortfolio(data) {
   };
   const seedApply = $('#pf-seed-apply');
   if (seedApply) seedApply.onclick = async () => {
-    if (!(await ensureAdmin())) return;
+    if (!(await ensureLogin('주문·계좌 설정은 로그인 후 가능합니다.'))) return;
     const seed = Math.trunc(Number($('#pf-seed').value));
     if (!Number.isFinite(seed) || seed < 1000000 || seed > 1000000000) { toast('초기 시드는 1,000,000원 ~ 1,000,000,000원 범위여야 합니다.', 'err'); return; }
     const ok = await confirmModal({ title: '초기 시드 변경', body: `시드를 <b>${fmtWon(seed)}</b>으로 바꾸고 계좌를 초기화합니다(거래 내역 삭제). 계속할까요?`, confirmLabel: '적용', danger: true });
@@ -2250,6 +2350,7 @@ function renderTab(tab, data) {
     view.innerHTML = renderNews(data);
     wireNews();
   }
+  wireAuthButtons(view);
   $$('[data-goto]', view).forEach((b) => { b.onclick = () => switchTab(b.dataset.goto); });
   $$('[data-goto-history]', view).forEach((b) => {
     b.onclick = async () => {
@@ -2454,7 +2555,7 @@ function init() {
   const hash = (location.hash || '').replace('#', '');
   const startTab = FETCHERS[hash] ? hash : 'desk';
   renderAuthArea();
-  loadAuth().then(() => { if (state.auth.configured && !state.auth.authenticated) refreshCurrent(); });
+  loadAuth();
   startLiveQuote();
   switchTab(startTab, { force: true });
   if (startTab !== 'desk') {

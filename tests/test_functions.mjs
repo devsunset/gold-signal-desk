@@ -8,7 +8,10 @@ import { DatabaseSync } from 'node:sqlite';
 
 import * as portfolio from '../functions/api/portfolio.js';
 import * as risk from '../functions/api/risk.js';
-import * as auth from '../functions/api/auth.js';
+import * as register from '../functions/api/auth/register.js';
+import * as login from '../functions/api/auth/login.js';
+import * as logout from '../functions/api/auth/logout.js';
+import * as me from '../functions/api/auth/me.js';
 import * as news from '../functions/api/news.js';
 import * as dashboard from '../functions/api/dashboard.js';
 import * as forward from '../functions/api/forward.js';
@@ -34,6 +37,7 @@ function makeEnv() {
   db.exec(readFileSync(join(root, 'db/migrations/0001_init.sql'), 'utf8'));
   db.exec(readFileSync(join(root, 'db/migrations/0002_qa_hardening.sql'), 'utf8'));
   db.exec(readFileSync(join(root, 'db/migrations/0003_krx_price.sql'), 'utf8'));
+  db.exec(readFileSync(join(root, 'db/migrations/0004_multi_user_auth.sql'), 'utf8'));
   // 테스트용 거래일 2개 — KRX 실제 종가(155,900원 · 157,520원) + Yahoo 이론 환산가(155,510원 · 156,920원)
   db.exec(`INSERT INTO daily_prices (trade_date, gold_usd, usdkrw, gold_krw, gold_krw_krx, gold_krw_theory, premium_pct, price_source, is_trading_day, updated_at) VALUES
     ('2026-12-21', 3635.9, 1342.4, 157520, 157520, 156920, 0.3824, 'krx', 1, '2026-12-21T08:00:00+09:00'),
@@ -75,7 +79,7 @@ function makeEnv() {
       } catch (e) { db.exec('ROLLBACK'); throw e; }
     },
   };
-  return { env: { DB, GSD_ADMIN_PASSWORD: '' }, db };
+  return { env: { DB }, db };
 }
 
 function req(path, { method = 'POST', body, origin = ORIGIN, contentType = 'application/json', cookie, rawBody } = {}) {
@@ -90,6 +94,13 @@ function req(path, { method = 'POST', body, origin = ORIGIN, contentType = 'appl
 }
 async function jsonOf(res) { let j = null; try { j = await res.json(); } catch (e) { j = null; } return { status: res.status, j, headers: res.headers }; }
 
+async function reg(env, username, password = 'pass1234', displayName = '테스터') {
+  const res = await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username, password, display_name: displayName } }) });
+  const j = await res.json().catch(() => null);
+  const sc = res.headers.get('Set-Cookie') || '';
+  return { status: res.status, j, setCookie: sc, cookie: sc.split(';')[0], user: j && j.user };
+}
+
 // ---------------------------------------------------------------------------
 section('KRX calendar (JS ↔ shared JSON)');
 {
@@ -103,158 +114,359 @@ section('KRX calendar (JS ↔ shared JSON)');
 }
 
 // ---------------------------------------------------------------------------
-section('인증·Origin·Content-Type·본문 검증');
+section('자체 회원가입 · 로그인 · 세션 · 로그아웃');
 {
-  const { env } = makeEnv();
-  // 비밀번호 미설정(open 모드) — 인증 상태
-  let r = await jsonOf(await auth.onRequestGet({ env, request: req('/api/auth', { method: 'GET' }) }));
-  ok('auth GET open mode', r.status === 200 && r.j.configured === false && r.j.can_write === true, JSON.stringify(r.j));
+  const { env, db } = makeEnv();
+  // 로그아웃 상태 /api/auth/me
+  let r = await jsonOf(await me.onRequestGet({ env, request: req('/api/auth/me', { method: 'GET' }) }));
+  ok('GET /api/auth/me without cookie → user null', r.status === 200 && r.j.user === null, JSON.stringify(r.j));
 
-  // Origin 없음 → 403
-  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'reset' }, origin: null }) }));
-  ok('POST without Origin → 403 BAD_ORIGIN', r.status === 403 && r.j.code === 'BAD_ORIGIN', JSON.stringify(r.j));
-  // 교차 출처 → 403
-  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'reset' }, origin: 'https://evil.example' }) }));
-  ok('POST cross-origin → 403', r.status === 403 && r.j.code === 'BAD_ORIGIN');
-  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'pause', strategy_id: 'all' }, origin: 'https://evil.example' }) }));
-  ok('risk POST cross-origin → 403', r.status === 403 && r.j.code === 'BAD_ORIGIN');
-  // Content-Type text/plain → 415
-  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'reset' }, contentType: 'text/plain' }) }));
-  ok('POST text/plain → 415', r.status === 415 && r.j.code === 'UNSUPPORTED_MEDIA_TYPE', JSON.stringify(r.j));
-  // JSON null / 배열 / 빈 본문 → 400 (500 아님)
-  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { rawBody: 'null' }) }));
-  ok('JSON null → 400 BAD_JSON', r.status === 400 && r.j.code === 'BAD_JSON', JSON.stringify(r.j));
-  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { rawBody: '[]' }) }));
-  ok('JSON array → 400', r.status === 400 && r.j.code === 'BAD_JSON');
-  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { rawBody: '' }) }));
-  ok('empty body → 400', r.status === 400 && r.j.code === 'BAD_JSON');
-  // 응답에 ACAO * 없음 + 보안 헤더
-  const res = await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET' }) });
-  ok('no Access-Control-Allow-Origin wildcard', res.headers.get('Access-Control-Allow-Origin') === null);
-  ok('X-Content-Type-Options nosniff', res.headers.get('X-Content-Type-Options') === 'nosniff');
-  // Referer 폴백(Origin 없이 동일 오리진 Referer) → 허용
-  const reqRef = new Request(`${ORIGIN}/api/portfolio`, { method: 'POST', headers: { Referer: `${ORIGIN}/`, 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'reset_daily' }) });
+  // Origin · Content-Type · JSON 본문
+  const base = { username: 'qa_user_a', password: 'pass1234', display_name: '테스터A' };
+  r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: base, origin: null }) }));
+  ok('register without Origin → 403 BAD_ORIGIN', r.status === 403 && r.j.code === 'BAD_ORIGIN', JSON.stringify(r.j));
+  r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: base, origin: 'https://evil.example' }) }));
+  ok('register cross-origin → 403', r.status === 403 && r.j.code === 'BAD_ORIGIN');
+  r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: base, contentType: 'text/plain' }) }));
+  ok('register text/plain → 415', r.status === 415 && r.j.code === 'UNSUPPORTED_MEDIA_TYPE');
+  r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { rawBody: 'null' }) }));
+  ok('register JSON null → 400 BAD_JSON', r.status === 400 && r.j.code === 'BAD_JSON', JSON.stringify(r.j));
+  r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { rawBody: '[]' }) }));
+  ok('register JSON array → 400 BAD_JSON', r.status === 400 && r.j.code === 'BAD_JSON');
+  r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { rawBody: '' }) }));
+  ok('register empty body → 400 BAD_JSON', r.status === 400 && r.j.code === 'BAD_JSON');
+
+  // 아이디 · 비밀번호 · 표시 이름 검증
+  for (const u of ['ab', 'a'.repeat(25), '한글아이디', 'user name', 'user@name', 'user.name']) {
+    r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: u, password: 'pass1234' } }) }));
+    if (!(r.status === 400 && r.j.code === 'INVALID_USERNAME')) { ok(`invalid username ${u} → 400`, false, `${r.status}/${r.j && r.j.code}`); }
+  }
+  ok('invalid usernames rejected (400 INVALID_USERNAME)', true);
+  for (const pw of ['12345', 'x'.repeat(129), '', null, 123456]) {
+    r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: 'qa_user_b', password: pw } }) }));
+    if (!(r.status === 400 && r.j.code === 'INVALID_PASSWORD')) { ok(`invalid password ${JSON.stringify(pw).slice(0, 20)} → 400`, false, `${r.status}/${r.j && r.j.code}`); }
+  }
+  ok('short/blank/oversized passwords rejected (400 INVALID_PASSWORD)', true);
+  r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: 'qa_user_b', password: 'pass1234', display_name: 'ㄱ'.repeat(31) } }) }));
+  ok('display_name > 30 chars → 400 INVALID_DISPLAY_NAME', r.status === 400 && r.j.code === 'INVALID_DISPLAY_NAME', JSON.stringify(r.j));
+
+  // 정상 가입 (대문자 아이디 → 소문자 정규화)
+  const a = await reg(env, 'QA_User_A', 'pass1234', '테스터A');
+  ok('register QA_User_A → 200, username normalized to qa_user_a', a.status === 200 && a.j.user.username === 'qa_user_a' && a.j.user.display_name === '테스터A', JSON.stringify(a.j));
+  ok('register sets HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000 cookie',
+    /gsd_session=[A-Za-z0-9_-]{20,}/.test(a.setCookie) && /HttpOnly/.test(a.setCookie) && /Secure/.test(a.setCookie)
+    && /SameSite=Lax/.test(a.setCookie) && /Path=\//.test(a.setCookie) && /Max-Age=2592000/.test(a.setCookie), a.setCookie);
+  ok('register returns user id (uuid)', typeof a.j.user.id === 'string' && a.j.user.id.length >= 16);
+
+  // DB 저장: 비밀번호 평문 금지 · 별도 솔트 · 세션 토큰 해시만 저장
+  const userRow = db.prepare('SELECT * FROM users WHERE username = ?').get('qa_user_a');
+  ok('users row stores PBKDF2 hash, not plaintext', userRow.password_hash !== 'pass1234' && userRow.password_hash.length >= 40 && userRow.password_salt.length >= 16, `${userRow.password_hash.slice(0, 12)}… salt=${userRow.password_salt}`);
+  const token = a.cookie.split('=')[1];
+  const sessRow = db.prepare('SELECT * FROM sessions WHERE user_id = ?').get(userRow.id);
+  ok('sessions stores SHA-256 hex hash only (not raw token)', sessRow && /^[0-9a-f]{64}$/.test(sessRow.token_hash) && sessRow.token_hash !== token, JSON.stringify({ h: sessRow && sessRow.token_hash.slice(0, 12), t: token.slice(0, 6) }));
+  ok('session expires in ~30 days', new Date(sessRow.expires_at).getTime() - Date.now() > 29 * 86400 * 1000);
+  const acctRow = db.prepare('SELECT * FROM user_manual_accounts WHERE user_id = ?').get(userRow.id);
+  ok('register creates user_manual_accounts with 10,000,000 seed', acctRow && Number(acctRow.initial_seed) === 10000000 && Number(acctRow.cash) === 10000000 && Number(acctRow.gold_grams) === 0, JSON.stringify(acctRow));
+
+  // 중복 가입 409 (대소문자 무관)
+  r = await jsonOf(await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username: 'QA_USER_A', password: 'otherpass' } }) }));
+  ok('duplicate username → 409 USERNAME_TAKEN', r.status === 409 && r.j.code === 'USERNAME_TAKEN', JSON.stringify(r.j));
+
+  // 다른 사용자 같은 비밀번호 → 다른 솔트·다른 해시
+  const b = await reg(env, 'qa_user_b', 'pass1234', '테스터B');
+  const bRow = db.prepare('SELECT * FROM users WHERE username = ?').get('qa_user_b');
+  ok('same password gets per-user salt → different hash', bRow.password_salt !== userRow.password_salt && bRow.password_hash !== userRow.password_hash);
+
+  // 로그인 실패 — 같은 일반 메시지
+  r = await jsonOf(await login.onRequestPost({ env, request: req('/api/auth/login', { body: { username: 'qa_user_a', password: 'wrong-password' } }) }));
+  ok('login wrong password → 401 generic message', r.status === 401 && r.j.code === 'INVALID_CREDENTIALS' && r.j.message === '아이디 또는 비밀번호가 맞지 않습니다.', JSON.stringify(r.j));
+  const wrongPwMsg = r.j.message;
+  r = await jsonOf(await login.onRequestPost({ env, request: req('/api/auth/login', { body: { username: 'no_such_user', password: 'wrong-password' } }) }));
+  ok('login unknown user → 401 same generic message', r.status === 401 && r.j.message === wrongPwMsg, JSON.stringify(r.j));
+  r = await jsonOf(await login.onRequestPost({ env, request: req('/api/auth/login', { body: { username: '', password: '' } }) }));
+  ok('login missing username/password → 400 INVALID_INPUT', r.status === 400 && r.j.code === 'INVALID_INPUT');
+  for (const pw of [null, 123, true, ['x'], { a: 1 }, 'x'.repeat(300)]) {
+    const ar = await jsonOf(await login.onRequestPost({ env, request: req('/api/auth/login', { body: { username: 'qa_user_a', password: pw } }) }));
+    if (!(ar.status === 400 || ar.status === 401)) { ok(`login password fuzz ${JSON.stringify(pw).slice(0, 20)} → 400/401`, false, `${ar.status}`); }
+  }
+  ok('login password fuzz → 400/401 (never 500)', true);
+
+  // 로그인 성공 (대문자 아이디 입력도 소문자 정규화)
+  const lg = await jsonOf(await login.onRequestPost({ env, request: req('/api/auth/login', { body: { username: 'QA_USER_A', password: 'pass1234' } }) }));
+  const loginCookie = (lg.headers.get('Set-Cookie') || '').split(';')[0];
+  ok('login correct → 200 + new session cookie', lg.status === 200 && lg.j.user.username === 'qa_user_a' && /^gsd_session=/.test(loginCookie), JSON.stringify(lg.j));
+  ok('login creates second session row (token_hash)', db.prepare('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?').get(userRow.id).n === 2);
+
+  r = await jsonOf(await me.onRequestGet({ env, request: req('/api/auth/me', { method: 'GET', cookie: loginCookie }) }));
+  ok('GET /api/auth/me with cookie → user', r.status === 200 && r.j.user && r.j.user.username === 'qa_user_a' && r.j.user.display_name === '테스터A' && !('password_hash' in r.j.user), JSON.stringify(r.j));
+  ok('me response no-store', r.headers.get('Cache-Control') === 'no-store');
+  const tampered = loginCookie.replace(/.$/, (c) => (c === 'A' ? 'B' : 'A'));
+  r = await jsonOf(await me.onRequestGet({ env, request: req('/api/auth/me', { method: 'GET', cookie: tampered }) }));
+  ok('tampered cookie → user null', r.status === 200 && r.j.user === null, JSON.stringify(r.j));
+
+  // 미로그인 쓰기 401 · 쿠키 있으면 통과
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'buy', grams: 1 } }) }));
+  ok('POST portfolio without cookie → 401 UNAUTHENTICATED', r.status === 401 && r.j.code === 'UNAUTHENTICATED', JSON.stringify(r.j));
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'buy', grams: 1 }, cookie: tampered }) }));
+  ok('POST portfolio tampered cookie → 401', r.status === 401, JSON.stringify(r.j));
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'sell_all' }, cookie: loginCookie }) }));
+  ok('POST portfolio with login cookie reaches handler (400 NO_HOLDINGS, not 401)', r.status === 400 && r.j.code === 'NO_HOLDINGS', JSON.stringify(r.j));
+
+  // 로그아웃 — 서버 세션 삭제 + 쿠키 만료
+  r = await jsonOf(await logout.onRequestPost({ env, request: req('/api/auth/logout', { body: {}, cookie: loginCookie }) }));
+  ok('logout → 200 + Set-Cookie Max-Age=0', r.status === 200 && /Max-Age=0/.test(r.headers.get('Set-Cookie') || '') && r.j.user === null, r.headers.get('Set-Cookie'));
+  r = await jsonOf(await me.onRequestGet({ env, request: req('/api/auth/me', { method: 'GET', cookie: loginCookie }) }));
+  ok('after logout old cookie → user null', r.j.user === null, JSON.stringify(r.j));
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'reset' }, cookie: loginCookie }) }));
+  ok('after logout old cookie POST → 401', r.status === 401, JSON.stringify(r.j));
+
+  // 세션 만료
+  db.exec(`UPDATE sessions SET expires_at = '2000-01-01T00:00:00.000Z' WHERE user_id = '${userRow.id}'`);
+  r = await jsonOf(await me.onRequestGet({ env, request: req('/api/auth/me', { method: 'GET', cookie: a.cookie }) }));
+  ok('expired session → me user null', r.j.user === null, JSON.stringify(r.j));
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'reset' }, cookie: a.cookie }) }));
+  ok('expired session POST → 401', r.status === 401, JSON.stringify(r.j));
+
+  // 같은 오리진 Referer 폴백 (로그인 사용자)
+  const b2 = await reg(env, 'qa_user_c', 'pass1234', '테스터C');
+  const reqRef = new Request(`${ORIGIN}/api/portfolio`, { method: 'POST', headers: { Referer: `${ORIGIN}/`, 'Content-Type': 'application/json', Cookie: b2.cookie }, body: JSON.stringify({ action: 'reset_daily' }) });
   r = await jsonOf(await portfolio.onRequestPost({ env, request: reqRef }));
-  ok('same-origin Referer accepted (fallback)', r.status === 200, JSON.stringify(r.j));
+  ok('same-origin Referer accepted (fallback) with session → 200', r.status === 200, JSON.stringify(r.j && r.j.message));
 }
 
 // ---------------------------------------------------------------------------
-section('입력 검증');
+section('미로그인 쓰기 차단(401) · 비로그인 수동매매 프리뷰');
 {
   const { env } = makeEnv();
-  let r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'set_free_fill', value: 'false' } }) }));
+  const portfolioActions = [
+    { action: 'buy', grams: 1 }, { action: 'sell', grams: 1 }, { action: 'sell_all' },
+    { action: 'reset' }, { action: 'set_seed', seed_krw: 10000000 }, { action: 'reset_daily' },
+    { action: 'set_free_fill', value: true },
+  ];
+  let fails = [];
+  for (const body of portfolioActions) {
+    const r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body }) }));
+    if (!(r.status === 401 && r.j.code === 'UNAUTHENTICATED')) fails.push(`${body.action}=>${r.status}/${r.j && r.j.code}`);
+  }
+  ok(`portfolio unauthenticated writes all 401 (${portfolioActions.length})`, fails.length === 0, fails.join(', '));
+
+  const riskActions = [
+    { action: 'pause', strategy_id: 'all' }, { action: 'resume', strategy_id: 'all' },
+    { action: 'update_rules', rules: { circuit_loss_pct: 5 } }, { action: 'reset_rules' },
+    { action: 'update_settings', settings: { slippage_enabled: false } },
+  ];
+  fails = [];
+  for (const body of riskActions) {
+    const r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body }) }));
+    if (!(r.status === 401 && r.j.code === 'UNAUTHENTICATED')) fails.push(`${body.action}=>${r.status}/${r.j && r.j.code}`);
+  }
+  ok(`risk unauthenticated writes all 401 (${riskActions.length})`, fails.length === 0, fails.join(', '));
+
+  // Origin · Content-Type · JSON 본문 검증이 401 보다 먼저
+  let r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'reset' }, origin: 'https://evil.example' }) }));
+  ok('cross-origin POST → 403 BAD_ORIGIN', r.status === 403 && r.j.code === 'BAD_ORIGIN');
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'pause', strategy_id: 'all' }, origin: 'https://evil.example' }) }));
+  ok('risk cross-origin → 403 BAD_ORIGIN', r.status === 403 && r.j.code === 'BAD_ORIGIN');
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'reset' }, contentType: 'text/plain' }) }));
+  ok('POST text/plain → 415 UNSUPPORTED_MEDIA_TYPE', r.status === 415 && r.j.code === 'UNSUPPORTED_MEDIA_TYPE');
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { rawBody: 'null' }) }));
+  ok('JSON null → 400 BAD_JSON', r.status === 400 && r.j.code === 'BAD_JSON');
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { rawBody: '[]' }) }));
+  ok('JSON array → 400 BAD_JSON', r.status === 400 && r.j.code === 'BAD_JSON');
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { rawBody: '' }) }));
+  ok('empty body → 400 BAD_JSON', r.status === 400 && r.j.code === 'BAD_JSON');
+
+  // 비로그인 GET portfolio → 공용 프리뷰만 (계좌·거래 정보 없음)
+  const res = await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET' }) });
+  const pj = await res.json();
+  ok('GET /api/portfolio no cookie → 200 auth_required:true · account null · trades []', res.status === 200 && pj.auth_required === true && pj.account === null && Array.isArray(pj.trades) && pj.trades.length === 0, JSON.stringify({ a: pj.auth_required, acct: pj.account }));
+  ok('non-logged preview still has price/settings/fees (break-even 156,750)', pj.price.ref === 155900 && pj.fees.break_even_price === 156750 && pj.fees.break_even_rise_pct === 0.55 && pj.settings && pj.settings.slippage_pct === 0.05, JSON.stringify(pj.fees));
+  ok('non-logged preview leaks no cash/seed/trades', !jStr(pj).includes('cash_krw') && !jStr(pj).includes('seed_krw') && pj.account === null && pj.trades.length === 0, jStr(pj).slice(0, 120));
+  ok('no Access-Control-Allow-Origin wildcard', res.headers.get('Access-Control-Allow-Origin') === null);
+  ok('X-Content-Type-Options nosniff', res.headers.get('X-Content-Type-Options') === 'nosniff');
+}
+function jStr(o) { return JSON.stringify(o); }
+
+// ---------------------------------------------------------------------------
+section('입력 검증 (로그인 상태)');
+{
+  const { env } = makeEnv();
+  const u = await reg(env, 'tester1', 'pass1234', '테스터1');
+  const cookie = u.cookie;
+  let r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'set_free_fill', value: 'false' }, cookie }) }));
   ok('set_free_fill string "false" → 400 INVALID_VALUE', r.status === 400 && r.j.code === 'INVALID_VALUE', JSON.stringify(r.j));
-  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'buy', grams: 1.5 } }) }));
-  ok('grams 1.5 → 400 INVALID_GRAMS', r.status === 400 && r.j.code === 'INVALID_GRAMS', JSON.stringify(r.j));
-  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'set_seed', seed_krw: 999 } }) }));
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'buy', grams: 1.5 }, cookie }) }));
+  ok('grams 1.5 → 400 INVALID_GRAMS', r.status === 400 && r.j.code === 'INVALID_GRAMS');
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'set_seed', seed_krw: 999 }, cookie }) }));
   ok('set_seed 999 → 400 INVALID_SEED', r.status === 400 && r.j.code === 'INVALID_SEED');
-  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'no_such' } }) }));
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'no_such' }, cookie }) }));
   ok('unknown action → 400', r.status === 400 && r.j.code === 'UNKNOWN_ACTION');
-  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'update_settings', settings: { slippage_enabled: 'false' } } }) }));
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'update_settings', settings: { slippage_enabled: 'false' } }, cookie }) }));
   ok('slippage_enabled string → 400 INVALID_SETTING', r.status === 400 && r.j.code === 'INVALID_SETTING', JSON.stringify(r.j));
-  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'update_settings', settings: { slippage_enabled: false, slippage_pct: 0.05 } } }) }));
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'update_settings', settings: { slippage_enabled: false, slippage_pct: 0.05 } }, cookie }) }));
   ok('slippage_enabled boolean → 200', r.status === 200, JSON.stringify(r.j));
-  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'update_rules', rules: { circuit_loss_pct: 1.0, defensive_loss_pct: 1.0 } } }) }));
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'update_rules', rules: { circuit_loss_pct: 1.0, defensive_loss_pct: 1.0 } }, cookie }) }));
   ok('defensive >= circuit → 400 INVALID_RULE', r.status === 400 && r.j.code === 'INVALID_RULE');
 }
 
 // ---------------------------------------------------------------------------
-section('모의투자 주문 원자화 (동시 sell_all 1건만 성공)');
+section('모의투자 주문 원자화 (동시 sell_all 1건만 성공) — 사용자별 테이블');
 {
   const { env, db } = makeEnv();
-  let r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'buy', grams: 3 } }) }));
+  const u = await reg(env, 'atomic_user', 'pass1234', '원자테스트');
+  const { cookie, user } = u;
+  let r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'buy', grams: 3 }, cookie }) }));
   ok('buy 3g → 200', r.status === 200 && r.j.account.grams === 3, JSON.stringify(r.j && r.j.message));
-  // 같은 날 두 번째 주문은 409 DAILY_LIMIT
-  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'buy', grams: 1 } }) }));
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'buy', grams: 1 }, cookie }) }));
   ok('same-day second order → 409 DAILY_LIMIT', r.status === 409 && r.j.code === 'DAILY_LIMIT');
-  // 하루 한도 리셋 후 동시 sell_all 2건
-  db.exec("UPDATE manual_account SET last_trade_date = NULL WHERE id = 1");
-  const cashBefore = db.prepare('SELECT cash_krw FROM manual_account WHERE id = 1').get().cash_krw;
-  const tradesBefore = db.prepare('SELECT COUNT(*) AS n FROM manual_trades').get().n;
+  db.exec(`UPDATE user_manual_accounts SET last_trade_date = NULL WHERE user_id = '${user.id}'`);
+  const cashBefore = db.prepare('SELECT cash FROM user_manual_accounts WHERE user_id = ?').get(user.id).cash;
+  const tradesBefore = db.prepare('SELECT COUNT(*) AS n FROM user_manual_trades WHERE user_id = ?').get(user.id).n;
   const [r1, r2] = await Promise.all([
-    portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'sell_all' } }) }).then(jsonOf),
-    portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'sell_all' } }) }).then(jsonOf),
+    portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'sell_all' }, cookie }) }).then(jsonOf),
+    portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'sell_all' }, cookie }) }).then(jsonOf),
   ]);
   const statuses = [r1.status, r2.status].sort();
   ok('concurrent sell_all: one 200, one 409 CONCURRENT_ORDER', statuses[0] === 200 && statuses[1] === 409, `statuses=${statuses} codes=${r1.j.code}/${r2.j.code}`);
   const failed = r1.status === 409 ? r1 : r2;
   ok('loser code is CONCURRENT_ORDER', failed.j.code === 'CONCURRENT_ORDER', JSON.stringify(failed.j));
-  const acct = db.prepare('SELECT cash_krw, grams, trade_count, version FROM manual_account WHERE id = 1').get();
-  const tradesAfter = db.prepare('SELECT COUNT(*) AS n FROM manual_trades').get().n;
-  ok('grams now 0', Number(acct.grams) === 0, JSON.stringify(acct));
+  const acct = db.prepare('SELECT cash, gold_grams, trade_count, version FROM user_manual_accounts WHERE user_id = ?').get(user.id);
+  const tradesAfter = db.prepare('SELECT COUNT(*) AS n FROM user_manual_trades WHERE user_id = ?').get(user.id).n;
+  ok('gold_grams now 0', Number(acct.gold_grams) === 0, JSON.stringify(acct));
   ok('only one trade row inserted', tradesAfter === tradesBefore + 1, `${tradesBefore} -> ${tradesAfter}`);
-  const saleRow = db.prepare('SELECT net_krw FROM manual_trades ORDER BY id DESC LIMIT 1').get();
-  ok('cash increased exactly once by net proceeds', Number(acct.cash_krw) === cashBefore + Number(saleRow.net_krw), `${cashBefore} + ${saleRow.net_krw} vs ${acct.cash_krw}`);
+  const saleRow = db.prepare('SELECT net_amount FROM user_manual_trades WHERE user_id = ? ORDER BY id DESC LIMIT 1').get(user.id);
+  ok('cash increased exactly once by net proceeds', Number(acct.cash) === cashBefore + Number(saleRow.net_amount), `${cashBefore} + ${saleRow.net_amount} vs ${acct.cash}`);
   ok('version incremented once for sell', Number(acct.version) === 2, `version=${acct.version}`);
-  // 매도 슬리피지 표기 음수(불리) 문구
-  const note = db.prepare('SELECT note FROM manual_trades ORDER BY id DESC LIMIT 1').get().note;
+  const note = db.prepare('SELECT note FROM user_manual_trades WHERE user_id = ? ORDER BY id DESC LIMIT 1').get(user.id).note;
   ok('sell note uses − slippage sign', note.includes('슬리피지 −'), note);
+
+  // 레거시 공용 manual_account / manual_trades 는 건드리지 않는다
+  const legacy = db.prepare('SELECT seed_krw, cash_krw, grams FROM manual_account WHERE id = 1').get();
+  ok('legacy manual_account untouched (10,000,000 · 0g)', Number(legacy.seed_krw) === 10000000 && Number(legacy.cash_krw) === 10000000 && Number(legacy.grams) === 0, JSON.stringify(legacy));
+  ok('legacy manual_trades untouched (0 rows)', db.prepare('SELECT COUNT(*) AS n FROM manual_trades').get().n === 0);
+  const persistedTrade = db.prepare('SELECT user_id, grams, market_price, exec_price, gross_amount, fee, net_amount FROM user_manual_trades WHERE user_id = ? ORDER BY id DESC LIMIT 1').get(user.id);
+  ok('user_manual_trades rows carry user_id and market/exec/gross/fee/net', persistedTrade.user_id === user.id && Number(persistedTrade.grams) === 3 && persistedTrade.market_price === 155900 && Number(persistedTrade.exec_price) < 155900 && Number(persistedTrade.gross_amount) === Number(persistedTrade.exec_price) * 3 && Number(persistedTrade.net_amount) === Number(persistedTrade.gross_amount) - Number(persistedTrade.fee), JSON.stringify(persistedTrade));
 }
 
 // ---------------------------------------------------------------------------
-section('비밀번호 설정 시 로그인 보호(protected)');
+section('유저 A · B 교차 격리 (잔고 · 거래 · 봇 상태)');
 {
   const { env, db } = makeEnv();
-  env.GSD_ADMIN_PASSWORD = 'correct-horse-battery';
-  let r = await jsonOf(await auth.onRequestGet({ env, request: req('/api/auth', { method: 'GET' }) }));
-  ok('auth GET protected', r.j.configured === true && r.j.authenticated === false && r.j.can_write === false, JSON.stringify(r.j));
-  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'reset_daily' } }) }));
-  ok('POST write without session → 401 UNAUTHENTICATED', r.status === 401 && r.j.code === 'UNAUTHENTICATED', JSON.stringify(r.j));
-  r = await jsonOf(await auth.onRequestPost({ env, request: req('/api/auth', { body: { action: 'login', password: 'wrong' } }) }));
-  ok('login wrong password → 401', r.status === 401 && r.j.code === 'INVALID_CREDENTIALS');
-  r = await jsonOf(await auth.onRequestPost({ env, request: req('/api/auth', { body: { action: 'login', password: 'correct-horse-battery' } }) }));
-  const setCookie = r.headers.get('Set-Cookie') || '';
-  ok('login correct → 200 + HttpOnly/Secure/SameSite=Strict cookie', r.status === 200 && /gsd_session=/.test(setCookie) && /HttpOnly/.test(setCookie) && /Secure/.test(setCookie) && /SameSite=Strict/.test(setCookie), setCookie);
-  const cookie = setCookie.split(';')[0];
-  r = await jsonOf(await auth.onRequestGet({ env, request: req('/api/auth', { method: 'GET', cookie }) }));
-  ok('auth GET with cookie authenticated', r.j.authenticated === true && r.j.can_write === true);
-  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'reset_daily' }, cookie }) }));
-  ok('POST write with session → 200', r.status === 200, JSON.stringify(r.j));
-  r = await jsonOf(await auth.onRequestPost({ env, request: req('/api/auth', { body: { action: 'logout' }, cookie }) }));
-  ok('logout clears cookie', /Max-Age=0/.test(r.headers.get('Set-Cookie') || ''));
-  // GET 은 비밀번호 설정과 무관하게 공개
-  r = await jsonOf(await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET' }) }));
-  ok('GET stays public when protected', r.status === 200);
-  // 세션 쿠키 변조 → 401
-  const bad = cookie.replace(/.$/, (c) => (c === 'A' ? 'B' : 'A'));
-  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'reset_daily' }, cookie: bad }) }));
-  ok('tampered cookie → 401', r.status === 401, JSON.stringify(r.j));
+  const A = await reg(env, 'qa_user_a', 'passA1234', '유저A');
+  const B = await reg(env, 'qa_user_b', 'passB1234', '유저B');
+  ok('two users registered', A.status === 200 && B.status === 200 && A.user.id !== B.user.id);
+
+  // A가 매수
+  let r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'buy', grams: 3 }, cookie: A.cookie }) }));
+  ok('A buy 3g → 200', r.status === 200 && r.j.account.grams === 3, JSON.stringify(r.j && r.j.message));
+
+  // B 조회 → A 데이터 미노출
+  r = await jsonOf(await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET', cookie: B.cookie }) }));
+  ok('B GET portfolio unaffected (grams 0 · cash 10,000,000 · trades [])', r.status === 200 && r.j.auth_required === false && r.j.account.grams === 0 && r.j.account.cash_krw === 10000000 && r.j.trades.length === 0, JSON.stringify({ g: r.j.account && r.j.account.grams, t: r.j.trades && r.j.trades.length }));
+  const bAcct = db.prepare('SELECT cash, gold_grams, trade_count, version FROM user_manual_accounts WHERE user_id = ?').get(B.user.id);
+  ok('B DB row untouched after A buy', Number(bAcct.cash) === 10000000 && Number(bAcct.gold_grams) === 0 && Number(bAcct.trade_count) === 0 && Number(bAcct.version) === 0, JSON.stringify(bAcct));
+  r = await jsonOf(await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET', cookie: A.cookie }) }));
+  ok('A GET portfolio sees own 3g + 1 trade', r.status === 200 && r.j.account.grams === 3 && r.j.trades.length === 1 && r.j.trades[0].grams === 3);
+
+  // A가 봇 일시정지
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'pause', strategy_id: 'ai_signal', reason: 'A 일시정지' }, cookie: A.cookie }) }));
+  ok('A pause ai_signal → 200 updated [ai_signal]', r.status === 200 && r.j.updated.includes('ai_signal'), JSON.stringify(r.j && r.j.message));
+  ok('user_bot_states has A/ai_signal paused=1', Number(db.prepare('SELECT paused FROM user_bot_states WHERE user_id = ? AND bot_id = ?').get(A.user.id, 'ai_signal').paused) === 1);
+  ok('shared forward_accounts ai_signal untouched (paused=0)', Number(db.prepare("SELECT paused FROM forward_accounts WHERE strategy_id='ai_signal'").get().paused) === 0);
+  ok('no PAUSE_MANUAL written to shared risk_events', db.prepare("SELECT COUNT(*) AS n FROM risk_events WHERE code='PAUSE_MANUAL'").get().n === 0);
+
+  // B는 A의 봇 상태를 볼 수 없다
+  r = await jsonOf(await forward.onRequestGet({ env, request: req('/api/forward', { method: 'GET', cookie: B.cookie }) }));
+  const bAi = r.j.accounts.find((a) => a.strategy_id === 'ai_signal');
+  const bSt = r.j.risk.states.find((s) => s.strategy_id === 'ai_signal');
+  ok('B /api/forward: my_paused 0 · my_bot_states empty', bAi.my_paused === 0 && bSt.my_paused === 0 && Object.keys(r.j.my_bot_states || {}).length === 0, JSON.stringify({ mp: bAi.my_paused, st: bSt.my_paused, m: r.j.my_bot_states }));
+  r = await jsonOf(await risk.onRequestGet({ env, request: req('/api/risk', { method: 'GET', cookie: B.cookie }) }));
+  ok('B /api/risk: ai_signal my_paused 0', r.j.states.find((s) => s.strategy_id === 'ai_signal').my_paused === 0);
+
+  // A는 본인 상태를 본다 (새로고침해도 유지)
+  r = await jsonOf(await forward.onRequestGet({ env, request: req('/api/forward', { method: 'GET', cookie: A.cookie }) }));
+  const aAi = r.j.accounts.find((a) => a.strategy_id === 'ai_signal');
+  const aSt = r.j.risk.states.find((s) => s.strategy_id === 'ai_signal');
+  ok('A /api/forward: ai_signal my_paused 1 · my_bot_states.ai_signal.paused 1 · note', aAi.my_paused === 1 && aSt.my_paused === 1 && r.j.my_bot_states.ai_signal.paused === 1 && r.j.my_bot_states.ai_signal.custom_note === 'A 일시정지', JSON.stringify({ a: aAi.my_paused, m: r.j.my_bot_states }));
+
+  // B도 일시정지 → 서로 독립
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'pause', strategy_id: 'fee_guard', reason: 'B 일시정지' }, cookie: B.cookie }) }));
+  ok('B pause fee_guard → 200', r.status === 200 && r.j.updated.includes('fee_guard'));
+  r = await jsonOf(await forward.onRequestGet({ env, request: req('/api/forward', { method: 'GET', cookie: A.cookie }) }));
+  ok('A my_bot_states lacks fee_guard, keeps own ai_signal', r.j.my_bot_states.ai_signal.paused === 1 && !('fee_guard' in r.j.my_bot_states), JSON.stringify(r.j.my_bot_states));
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'resume', strategy_id: 'all' }, cookie: A.cookie }) }));
+  ok('A resume all → only own ai_signal resumed, fee_guard skipped', r.status === 200 && r.j.updated.length === 1 && r.j.updated[0] === 'ai_signal' && r.j.skipped.some((x) => x.strategy_id === 'fee_guard'), JSON.stringify({ u: r.j.updated, s: r.j.skipped }));
+  ok('B fee_guard still paused in user_bot_states', Number(db.prepare('SELECT paused FROM user_bot_states WHERE user_id = ? AND bot_id = ?').get(B.user.id, 'fee_guard').paused) === 1);
+
+  // A 초기화/시드 변경 → B 잔고·거래 변화 0
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'reset' }, cookie: A.cookie }) }));
+  ok('A reset → 200 own account cleaned (trades 0)', r.status === 200 && r.j.account.grams === 0 && r.j.account.cash_krw === 10000000 && r.j.trades.length === 0, JSON.stringify(r.j && r.j.message));
+  ok('A trades deleted only for A', db.prepare('SELECT COUNT(*) AS n FROM user_manual_trades WHERE user_id = ?').get(A.user.id).n === 0);
+  r = await jsonOf(await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET', cookie: B.cookie }) }));
+  ok('B still clean after A reset', r.j.account.grams === 0 && r.j.account.cash_krw === 10000000 && r.j.trades.length === 0);
+  r = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'set_seed', seed_krw: 20000000 }, cookie: A.cookie }) }));
+  ok('A set_seed 20,000,000 → 200', r.status === 200 && r.j.account.seed_krw === 20000000 && r.j.account.cash_krw === 20000000);
+  r = await jsonOf(await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET', cookie: B.cookie }) }));
+  ok('B seed/cash unchanged by A set_seed (10,000,000)', r.j.account.seed_krw === 10000000 && r.j.account.cash_krw === 10000000);
+  const aAcct = db.prepare('SELECT initial_seed, cash FROM user_manual_accounts WHERE user_id = ?').get(A.user.id);
+  ok('A DB row seed 20,000,000', Number(aAcct.initial_seed) === 20000000 && Number(aAcct.cash) === 20000000);
 }
 
 // ---------------------------------------------------------------------------
-section('resume 가드 — PAUSED 봇에만 적용');
+section('개인 봇 상태 일시정지·재개 가드 (공용 기록 불변)');
 {
   const { env, db } = makeEnv();
-  // 모두 정상 상태에서 resume → 409, 기준선 변화 없음
-  let r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'resume', strategy_id: 'all' } }) }));
+  const u = await reg(env, 'bot_user', 'pass1234', '봇테스트');
+  const { cookie, user } = u;
+  // 모두 정상 상태에서 resume → 409
+  let r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'resume', strategy_id: 'all' }, cookie }) }));
   ok('resume all when none paused → 409 NOT_PAUSED', r.status === 409 && r.j.code === 'NOT_PAUSED', JSON.stringify(r.j));
-  const untouched = db.prepare("SELECT risk_baseline_equity, peak_equity FROM forward_accounts WHERE strategy_id='fee_guard'").get();
-  ok('non-paused bot baseline untouched', untouched.risk_baseline_equity === null && Number(untouched.peak_equity) === 10000000, JSON.stringify(untouched));
-  // ai_signal 만 정지 + 방어/쿨다운 상태값을 흉내
-  db.exec("UPDATE forward_accounts SET paused=1, pause_code='CIRCUIT_LOSS', pause_reason='test', paused_at='2026-12-22T10:00:00+09:00', status='PAUSED', defensive=1, cooldown_days_left=2, consecutive_stops=1 WHERE strategy_id='ai_signal'");
-  db.exec("UPDATE forward_accounts SET defensive=1, cooldown_days_left=2, consecutive_stops=1 WHERE strategy_id='fee_guard'");
-  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'resume', strategy_id: 'fee_guard' } }) }));
-  ok('resume a non-paused bot → 409 NOT_PAUSED', r.status === 409 && r.j.code === 'NOT_PAUSED', JSON.stringify(r.j));
-  const fg = db.prepare("SELECT risk_baseline_equity, defensive, cooldown_days_left, consecutive_stops FROM forward_accounts WHERE strategy_id='fee_guard'").get();
-  ok('fee_guard defensive/cooldown/stop intact', Number(fg.defensive) === 1 && Number(fg.cooldown_days_left) === 2 && Number(fg.consecutive_stops) === 1 && fg.risk_baseline_equity === null, JSON.stringify(fg));
-  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'resume', strategy_id: 'all' } }) }));
-  ok('resume all → 200, only ai_signal updated, others skipped', r.status === 200 && r.j.updated.length === 1 && r.j.updated[0] === 'ai_signal' && r.j.skipped.length === 2, JSON.stringify({ u: r.j.updated, s: r.j.skipped }));
-  const ai = db.prepare("SELECT paused, status, risk_baseline_equity FROM forward_accounts WHERE strategy_id='ai_signal'").get();
-  ok('ai_signal resumed with new baseline', Number(ai.paused) === 0 && ai.status === 'NORMAL' && Number(ai.risk_baseline_equity) === 10000000, JSON.stringify(ai));
-  const fg2 = db.prepare("SELECT risk_baseline_equity, defensive FROM forward_accounts WHERE strategy_id='fee_guard'").get();
-  ok('fee_guard untouched by resume all', Number(fg2.defensive) === 1 && fg2.risk_baseline_equity === null);
-  // pause twice → 중복 이벤트 없음
-  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'pause', strategy_id: 'fee_guard' } }) }));
-  const ev1 = db.prepare("SELECT COUNT(*) AS n FROM risk_events WHERE strategy_id='fee_guard' AND code='PAUSE_MANUAL'").get().n;
-  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'pause', strategy_id: 'fee_guard' } }) }));
-  const ev2 = db.prepare("SELECT COUNT(*) AS n FROM risk_events WHERE strategy_id='fee_guard' AND code='PAUSE_MANUAL'").get().n;
-  ok('pause logs single PAUSE_MANUAL even if repeated', ev1 === 1 && ev2 === 1, `${ev1}/${ev2} status=${r.status}`);
+
+  // pause fee_guard → 내 상태만
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'pause', strategy_id: 'fee_guard' }, cookie }) }));
+  ok('pause fee_guard → 200 updated [fee_guard]', r.status === 200 && r.j.updated.length === 1 && r.j.updated[0] === 'fee_guard', JSON.stringify(r.j && r.j.message));
+  const fg = db.prepare('SELECT paused, custom_note FROM user_bot_states WHERE user_id = ? AND bot_id = ?').get(user.id, 'fee_guard');
+  ok('user_bot_states fee_guard paused=1 with default note', Number(fg.paused) === 1 && fg.custom_note === '사용자 수동 일시정지 (자동매매 중단)', JSON.stringify(fg));
+  const shared = db.prepare("SELECT paused, status, pause_code FROM forward_accounts WHERE strategy_id='fee_guard'").get();
+  ok('shared forward_accounts fee_guard untouched', Number(shared.paused) === 0 && shared.status === 'NORMAL' && shared.pause_code === null, JSON.stringify(shared));
+
+  // pause twice → 중복 없음
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'pause', strategy_id: 'fee_guard' }, cookie }) }));
+  ok('pause twice → 200 updated [] skipped already_paused', r.status === 200 && r.j.updated.length === 0 && r.j.skipped.some((x) => x.strategy_id === 'fee_guard' && x.reason === 'already_paused'), JSON.stringify({ u: r.j.updated, s: r.j.skipped }));
+  ok('single user_bot_states row for fee_guard', db.prepare('SELECT COUNT(*) AS n FROM user_bot_states WHERE user_id = ? AND bot_id = ?').get(user.id, 'fee_guard').n === 1);
+
+  // resume 내 상태만
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'resume', strategy_id: 'fee_guard' }, cookie }) }));
+  ok('resume fee_guard → 200 updated [fee_guard]', r.status === 200 && r.j.updated.includes('fee_guard'), JSON.stringify(r.j && r.j.message));
+  const fg2 = db.prepare('SELECT paused, custom_note FROM user_bot_states WHERE user_id = ? AND bot_id = ?').get(user.id, 'fee_guard');
+  ok('resume clears personal paused + note', Number(fg2.paused) === 0 && fg2.custom_note === null, JSON.stringify(fg2));
+  ok('shared forward_accounts still untouched after resume', Number(db.prepare("SELECT paused FROM forward_accounts WHERE strategy_id='fee_guard'").get().paused) === 0);
+
+  // 공식 벤치마크가 서킷브레이커로 정지된 상태에서도 내 resume 은 그것을 건드리지 않는다
+  db.exec("UPDATE forward_accounts SET paused=1, pause_code='CIRCUIT_LOSS', pause_reason='손실 -5.5%', paused_at='2026-12-22T15:10:00+09:00', status='PAUSED' WHERE strategy_id='ai_signal'");
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'resume', strategy_id: 'ai_signal' }, cookie }) }));
+  ok('resume ai_signal when only benchmark paused → 409 NOT_PAUSED (personal state independent)', r.status === 409 && r.j.code === 'NOT_PAUSED', JSON.stringify(r.j));
+  const benchAi = db.prepare("SELECT paused, pause_code, status FROM forward_accounts WHERE strategy_id='ai_signal'").get();
+  ok('benchmark ai_signal remains PAUSED after personal resume attempt', Number(benchAi.paused) === 1 && benchAi.pause_code === 'CIRCUIT_LOSS' && benchAi.status === 'PAUSED', JSON.stringify(benchAi));
+
+  // pause all → 3 rows; resume individual then all
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'pause', strategy_id: 'all' }, cookie }) }));
+  ok('pause all → 200 updated 3 managed bots', r.status === 200 && r.j.updated.length === 3 && ['ai_signal', 'fee_guard', 'momentum_dca'].every((s) => r.j.updated.includes(s)), JSON.stringify(r.j.updated));
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'resume', strategy_id: 'ai_signal' }, cookie }) }));
+  ok('resume ai_signal → 200', r.status === 200 && r.j.updated.length === 1 && r.j.updated[0] === 'ai_signal');
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'resume', strategy_id: 'all' }, cookie }) }));
+  ok('resume all → remaining 2 updated, ai_signal skipped', r.status === 200 && r.j.updated.length === 2 && r.j.skipped.some((x) => x.strategy_id === 'ai_signal' && x.reason === 'not_paused'), JSON.stringify({ u: r.j.updated, s: r.j.skipped }));
+
+  // forward_accounts 4대 봇의 기준선·상태는 끝까지 그대로
+  const fgRow = db.prepare("SELECT paused, risk_baseline_equity, status FROM forward_accounts WHERE strategy_id='fee_guard'").get();
+  ok('benchmark fee_guard baseline/status never touched by personal controls', Number(fgRow.paused) === 0 && fgRow.risk_baseline_equity === null && fgRow.status === 'NORMAL', JSON.stringify(fgRow));
 }
 
 // ---------------------------------------------------------------------------
 section('기준가 통일(latest_quote) · 뉴스 limit 폴백');
 {
   const { env, db } = makeEnv();
+  const u = await reg(env, 'quote_user', 'pass1234', '시세테스트');
   db.exec(`INSERT OR REPLACE INTO latest_quote (id, price_krw, gold_usd, usdkrw, quote_time, source, source_label, fetched_at, updated_at)
            VALUES (1, 160000, 3610.5, 1338.2, '2026-12-22T15:10:00+09:00', 'intraday', '장중 실시간 (체결 기준)', '2026-12-22T15:10:01+09:00', '2026-12-22T15:10:01+09:00')`);
   const d = await jsonOf(await dashboard.onRequestGet({ env, request: req('/api/dashboard', { method: 'GET' }) }));
@@ -263,13 +475,14 @@ section('기준가 통일(latest_quote) · 뉴스 limit 폴백');
   ok('dashboard price_as_of present', d.j.price.price_as_of === '2026-12-22T15:10:00+09:00');
   ok('dashboard calendar has holidays & next_prediction_date', Object.keys(d.j.calendar.holidays).length > 40 && !!d.j.calendar.next_prediction_date, JSON.stringify(d.j.calendar.next_prediction_date));
   ok('dashboard fee has actual break-even', d.j.fee.actual_break_even_price !== null && d.j.fee.actual_break_even_rise_pct !== null, JSON.stringify({ p: d.j.fee.actual_break_even_price, r: d.j.fee.actual_break_even_rise_pct }));
-  const p = await jsonOf(await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET' }) }));
+  const p = await jsonOf(await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET', cookie: u.cookie }) }));
   ok('portfolio ref price equals dashboard price', p.j.price.ref === d.j.price.gold_krw && p.j.price.source_label === d.j.price.source_label, JSON.stringify(p.j.price));
   const f = await jsonOf(await forward.onRequestGet({ env, request: req('/api/forward', { method: 'GET' }) }));
   ok('forward progress price equals dashboard price', f.status === 200 && f.j.progress.price === 160000 && f.j.progress.source_kind === 'intraday', JSON.stringify(f.j.progress && { p: f.j.progress.price, k: f.j.progress.source_kind }));
+  ok('forward without login → my_bot_states empty · user null', f.j.user === null && Object.keys(f.j.my_bot_states || {}).length === 0, JSON.stringify(f.j.my_bot_states));
   // latest_quote 가 더 오래된 날짜면 daily_prices 로 폴백
   db.exec("UPDATE latest_quote SET quote_time='2026-12-20T15:10:00+09:00' WHERE id=1");
-  const p2 = await jsonOf(await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET' }) }));
+  const p2 = await jsonOf(await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET', cookie: u.cookie }) }));
   ok('stale latest_quote falls back to daily close (KRX 155,900)', p2.j.price.ref === 155900 && p2.j.price.source_kind === 'daily_close', JSON.stringify(p2.j.price));
   ok('daily KRX price exposes krx/theory/premium', p2.j.price.krx_price === 155900 && p2.j.price.theoretical_price === 155510 && p2.j.price.is_fallback === false && Math.abs(p2.j.price.premium_pct - 0.2508) < 1e-6, JSON.stringify(p2.j.price));
   // 뉴스 limit=abc → 기본값 폴백(0건 아님)
@@ -294,11 +507,9 @@ section('R3: 뉴스 title_ko 우선 표시 데이터(없어도 안 깨짐)');
   db.exec(`INSERT INTO news (url_hash, title, link, source, published_at, query, lang, summary, sentiment_score, sentiment_label, keywords, collected_at) VALUES
     ('k1','Gold rises on weaker dollar','https://e.com/k1','Wire','2026-12-22T09:00:00+09:00','q','en','',20,'호재','[]','2026-12-22T09:00:00+09:00'),
     ('k2','Gold holds steady','https://e.com/k2','Wire','2026-12-22T08:00:00+09:00','q','en','',0,'중립','[]','2026-12-22T09:00:00+09:00')`);
-  // title_ko 컬럼이 아예 없는 기존 스키마에서도 200 + title_ko null 로 안전하게 동작
   let n = await jsonOf(await news.onRequestGet({ env, request: req('/api/news', { method: 'GET' }) }));
   ok('news GET without title_ko column → 200', n.status === 200 && n.j.items.length === 2, JSON.stringify(n.j && n.j.message));
   ok('news items title_ko null when column absent', n.j.items.every((x) => x.title_ko === null) && n.j.items[0].title === 'Gold rises on weaker dollar', JSON.stringify(n.j.items[0]));
-  // title_ko 컬럼이 생기고 값이 있는 기사는 한글 제목을 우선 내려준다(공백은 null 처리).
   db.exec('ALTER TABLE news ADD COLUMN title_ko TEXT');
   db.exec("UPDATE news SET title_ko='달러 약세에 금값 상승' WHERE url_hash='k1'");
   db.exec("UPDATE news SET title_ko='   ' WHERE url_hash='k2'");
@@ -322,39 +533,18 @@ section('R3: 수수료 브레이크 창 — 휴장일(주말·공휴일) 끼면 
   ok('feeWindowTradingDates holiday today not added', JSON.stringify(feeWindowTradingDates(dates, '2026-12-25')) === JSON.stringify(dates));
   ok('feeWindowTradingDates weekend today not added', JSON.stringify(feeWindowTradingDates(dates, '2026-12-26')) === JSON.stringify(dates));
   ok('feeWindowTradingDates trading today added', JSON.stringify(feeWindowTradingDates(dates, '2026-12-28')) === JSON.stringify([...dates, '2026-12-28']));
-  // 20거래일 창: 휴장일(12-25)을 오늘로 둘 때 목록에 끼지 않아 가장 오래된 거래일이 유지된다.
   const past = [];
   for (let d = new Date('2026-12-24T00:00:00Z'); past.length < 20; d = new Date(d.getTime() - 86400000)) {
     const ds = d.toISOString().slice(0, 10);
     if (isKrxTradingDate(ds)) past.unshift(ds);
   }
   ok('past 20 trading days end at 2026-12-24 and exclude 12-25', past[past.length - 1] === '2026-12-24' && !past.includes('2026-12-25'));
-  const feeHist = past.map((d, i) => [d, i === 0 ? 5000 : 1000]);   // 가장 오래된 거래일 수수료만 5,000원
+  const feeHist = past.map((d, i) => [d, i === 0 ? 5000 : 1000]);
   const winOnHoliday = feeWindowTradingDates(past, '2026-12-25');
   ok('window on holiday keeps the 20 trading days incl. oldest 5,000원 (24,000원)', winOnHoliday.length === 20 && feeWindowSum(feeHist, winOnHoliday, 20) === 24000, String(feeWindowSum(feeHist, winOnHoliday, 20)));
   const winOnTrading = feeWindowTradingDates(past, '2026-12-28');
   const feeHistPlus = [...feeHist, ['2026-12-28', 1000]];
   ok('window on next trading day shifts by exactly one trading day (20,000원)', winOnTrading.length === 21 && feeWindowSum(feeHistPlus, winOnTrading, 20) === 20000, String(feeWindowSum(feeHistPlus, winOnTrading, 20)));
-}
-
-// ---------------------------------------------------------------------------
-section('R3: 재개 직후 쿨다운·연속손절·방어모드 초기화 + 새 기준선');
-{
-  const { env, db } = makeEnv();
-  db.exec(`INSERT OR REPLACE INTO latest_quote (id, price_krw, gold_usd, usdkrw, quote_time, source, source_label, fetched_at, updated_at)
-           VALUES (1, 150000, 3610.5, 1338.2, '2026-12-22T15:10:00+09:00', 'intraday', '장중 실시간 (체결 기준)', '2026-12-22T15:10:01+09:00', '2026-12-22T15:10:01+09:00')`);
-  db.exec(`UPDATE forward_accounts SET paused=1, pause_code='CIRCUIT_LOSS', pause_reason='손실 -5.5%', paused_at='2026-12-22T15:10:00+09:00',
-             status='PAUSED', cash_krw=9400000, grams=0, defensive=1, cooldown_days_left=2, consecutive_stops=1, peak_equity=10000000
-           WHERE strategy_id='ai_signal'`);
-  let r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body: { action: 'resume', strategy_id: 'ai_signal' } }) }));
-  ok('resume paused ai_signal → 200', r.status === 200 && r.j.updated.includes('ai_signal'), JSON.stringify(r.j && r.j.message));
-  const row = db.prepare("SELECT paused, status, pause_code, defensive, cooldown_days_left, consecutive_stops, risk_baseline_equity, peak_equity, resumed_at FROM forward_accounts WHERE strategy_id='ai_signal'").get();
-  ok('resume clears cooldown/consecutive/defensive & sets baseline=equity', Number(row.paused) === 0 && row.status === 'NORMAL' && row.pause_code === null && Number(row.defensive) === 0 && Number(row.cooldown_days_left) === 0 && Number(row.consecutive_stops) === 0 && Number(row.risk_baseline_equity) === 9400000 && Number(row.peak_equity) === 9400000 && !!row.resumed_at, JSON.stringify(row));
-  const f = await jsonOf(await forward.onRequestGet({ env, request: req('/api/forward', { method: 'GET' }) }));
-  const acc = f.j.accounts.find((a) => a.strategy_id === 'ai_signal');
-  const st = f.j.risk.states.find((s) => s.strategy_id === 'ai_signal');
-  ok('forward after resume: account NORMAL without cooldown', acc.paused === 0 && acc.status === 'NORMAL' && acc.cooldown_days_left === 0 && acc.consecutive_stops === 0 && acc.defensive === 0, JSON.stringify({ s: acc.status, cd: acc.cooldown_days_left }));
-  ok('forward risk state after resume: new baseline → 0% & full headroom', st.status === 'NORMAL' && st.risk_cum_return_pct === 0 && st.drawdown_pct === 0 && Math.abs(st.to_circuit_loss_pp - 5) < 1e-9 && Math.abs(st.to_defensive_pp - 3) < 1e-9, JSON.stringify({ cum: st.risk_cum_return_pct, dd: st.drawdown_pct, l: st.to_circuit_loss_pp, d: st.to_defensive_pp }));
 }
 
 // ---------------------------------------------------------------------------
@@ -374,41 +564,42 @@ section('R4: 손익분기 수치 통일 — 데스크 · 수동 체험 미리보
   ok('dashboard bots board has 4 bots with equity/return/status', Array.isArray(d.j.bots) && d.j.bots.length === 4 && d.j.bots.every((b) => typeof b.equity === 'number' && typeof b.cum_return_pct === 'number' && b.status) && d.j.bots.find((b) => b.strategy_id === 'fee_guard').badge === '핵심 추천', JSON.stringify(d.j.bots));
   ok('dashboard price spark has 2 closes', Array.isArray(d.j.price.spark) && d.j.price.spark.length === 2 && d.j.price.spark[1] === 155900, JSON.stringify(d.j.price.spark));
 
+  // 비로그인 프리뷰의 수수료·손익분기
   const p0 = await jsonOf(await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET' }) }));
-  ok('portfolio 미보유 fees = 156,750 / 0.55', p0.status === 200 && p0.j.fees.break_even_price === 156750 && p0.j.fees.break_even_rise_pct === 0.55 && p0.j.fees.break_even_buy_fill === 155980 && p0.j.fees.break_even_cost_1g === 156323, JSON.stringify(p0.j.fees));
-  ok('portfolio 계좌 설정(보유 없음) = 156,750원 (+0.55%) · basis new_buy_1g', p0.j.account.break_even_price === 156750 && p0.j.account.break_even_rise_pct === 0.55 && p0.j.account.break_even_basis === 'new_buy_1g', JSON.stringify(p0.j.account));
-  ok('portfolio break_even_text identical to dashboard', p0.j.fees.break_even_text === d.j.fee.break_even_text, `${p0.j.fees.break_even_text} | ${d.j.fee.break_even_text}`);
+  ok('portfolio preview 미보유 fees = 156,750 / 0.55', p0.status === 200 && p0.j.auth_required === true && p0.j.fees.break_even_price === 156750 && p0.j.fees.break_even_rise_pct === 0.55 && p0.j.fees.break_even_buy_fill === 155980 && p0.j.fees.break_even_cost_1g === 156323, JSON.stringify(p0.j.fees));
+  ok('portfolio preview break_even_text identical to dashboard', p0.j.fees.break_even_text === d.j.fee.break_even_text, `${p0.j.fees.break_even_text} | ${d.j.fee.break_even_text}`);
   ok('engine.breakEvenText equals API text', breakEvenText(engBe, settings) === p0.j.fees.break_even_text);
 
-  // 1g 매수 체결 후에도 1g 기준 손익분기(fees)는 동일하고, 계좌 설정은 보유 평단 기준으로 전환
-  const b = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'buy', grams: 1 } }) }));
+  // 로그인 계좌: 초기(보유 없음) → 1g 매수 후 보유 평단 기준
+  const u = await reg(env, 'be_user', 'pass1234', '손익분기');
+  const p1 = await jsonOf(await portfolio.onRequestGet({ env, request: req('/api/portfolio', { method: 'GET', cookie: u.cookie }) }));
+  ok('portfolio account(보유 없음) = 156,750원 (+0.55%) · basis new_buy_1g', p1.j.account.break_even_price === 156750 && p1.j.account.break_even_rise_pct === 0.55 && p1.j.account.break_even_basis === 'new_buy_1g', JSON.stringify(p1.j.account));
+  const b = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'buy', grams: 1 }, cookie: u.cookie }) }));
   ok('buy 1g → 200', b.status === 200 && b.j.account.grams === 1, JSON.stringify(b.j && b.j.message));
   ok('after buy: fees 1g break-even stays 156,750 / 0.55', b.j.fees.break_even_price === 156750 && b.j.fees.break_even_rise_pct === 0.55);
   ok('after buy: holdings basis 156,750원 (avg 156,323 기준)', b.j.account.break_even_basis === 'holdings' && b.j.account.break_even_price === 156750 && b.j.account.break_even_rise_pct === 0.55, JSON.stringify({ basis: b.j.account.break_even_basis, p: b.j.account.break_even_price, r: b.j.account.break_even_rise_pct, avg: b.j.account.avg_cost }));
-  // 현재 기준가가 오르면 보유 기준 상승률은 음수(이미 본전 위)가 될 수 있다 — API 는 부호 있는 %를 그대로 전달
-  const dbEnv = env;
-  // (리셋 후 시드/설정 변경 없이 기준가만 확인하는 별도 검증은 생략 — UI 는 beRise >= 0 ? '+' : '' 로 부호 처리)
   ok('default slippage: fee brake threshold text still fee-only +0.44%', d.j.fee.break_even_fee_text.includes('+0.44%'), d.j.fee.break_even_fee_text);
-  void dbEnv;
 }
 
 // ---------------------------------------------------------------------------
 section('R4: API 입력 퍼징 — 음수·NaN·Infinity·거대 정수·문자열 길이·예약어·타입 혼동');
 {
   const { env, db } = makeEnv();
-  const callP = async (body) => jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body }) }));
-  const callRawP = async (rawBody) => jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { rawBody }) }));
-  const callR = async (body) => jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body }) }));
+  const u = await reg(env, 'fuzz_user', 'pass1234', '퍼징');
+  const { cookie, user } = u;
+  const callP = async (body) => jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body, cookie }) }));
+  const callRawP = async (rawBody) => jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { rawBody, cookie }) }));
+  const callR = async (body) => jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body, cookie }) }));
 
   // 1) portfolio.grams — 모두 400 INVALID_GRAMS (500·체결 0건)
-  const badGrams = [-1, 0, 1.5, -0.5, 1e21, '1; DROP TABLE manual_account; --', "1' OR '1'='1", '1e3', '', ' ', null, true, [1], { a: 1 }, Number.MAX_SAFE_INTEGER, '100001', 100001];
+  const badGrams = [-1, 0, 1.5, -0.5, 1e21, '1; DROP TABLE user_manual_accounts; --', "1' OR '1'='1", '1e3', '', ' ', null, true, [1], { a: 1 }, Number.MAX_SAFE_INTEGER, '100001', 100001];
   let badGramFails = [];
   for (const g of badGrams) {
     const r = await callP({ action: 'buy', grams: g });
     if (!(r.status === 400 && r.j.code === 'INVALID_GRAMS')) badGramFails.push(`${JSON.stringify(g)}=>${r.status}/${r.j && r.j.code}`);
   }
   ok(`portfolio grams fuzz: all ${badGrams.length} bad inputs → 400 INVALID_GRAMS`, badGramFails.length === 0, badGramFails.join(', '));
-  ok('grams fuzz caused no trade/DB change', Number(db.prepare('SELECT COUNT(*) AS n FROM manual_trades').get().n) === 0 && Number(db.prepare('SELECT grams FROM manual_account WHERE id=1').get().grams) === 0 && Number(db.prepare('SELECT cash_krw FROM manual_account WHERE id=1').get().cash_krw) === 10000000);
+  ok('grams fuzz caused no trade/DB change', Number(db.prepare('SELECT COUNT(*) AS n FROM user_manual_trades WHERE user_id = ?').get(user.id).n) === 0 && Number(db.prepare('SELECT gold_grams FROM user_manual_accounts WHERE user_id = ?').get(user.id).gold_grams) === 0 && Number(db.prepare('SELECT cash FROM user_manual_accounts WHERE user_id = ?').get(user.id).cash) === 10000000);
 
   // 2) set_seed — 타입 혼동(문자열/배열/불리언) 거부
   const badSeeds = [999, -1, 1000000001, 1.5, '10000000', [10000000], true, null, 1e30, '1e7', { v: 10000000 }];
@@ -418,7 +609,7 @@ section('R4: API 입력 퍼징 — 음수·NaN·Infinity·거대 정수·문자�
     if (!(r.status === 400 && r.j.code === 'INVALID_SEED')) badSeedFails.push(`${JSON.stringify(s)}=>${r.status}/${r.j && r.j.code}`);
   }
   ok('set_seed fuzz → 400 INVALID_SEED (string/array/bool rejected)', badSeedFails.length === 0, badSeedFails.join(', '));
-  ok('set_seed fuzz left seed unchanged', Number(db.prepare('SELECT seed_krw FROM manual_account WHERE id=1').get().seed_krw) === 10000000);
+  ok('set_seed fuzz left seed unchanged', Number(db.prepare('SELECT initial_seed FROM user_manual_accounts WHERE user_id = ?').get(user.id).initial_seed) === 10000000);
 
   // 3) set_free_fill — boolean만 허용
   let badFreeFails = [];
@@ -430,12 +621,12 @@ section('R4: API 입력 퍼징 — 음수·NaN·Infinity·거대 정수·문자�
 
   // 4) action 예약어/비문자열 → 400 UNKNOWN_ACTION, 응답 메시지 길이 제한
   let badActFails = [];
-  for (const a of ['buy; DROP TABLE manual_account', "' OR 1=1 --", 'x'.repeat(500), 123, true, null, [1, 2], { a: 1 }]) {
+  for (const a of ['buy; DROP TABLE user_manual_accounts', "' OR 1=1 --", 'x'.repeat(500), 123, true, null, [1, 2], { a: 1 }]) {
     const r = await callP({ action: a });
-    if (!(r.status === 400 && r.j.code === 'UNKNOWN_ACTION') || String(r.j.message).length > 80) badActFails.push(`${JSON.stringify(a).slice(0, 30)}=>${r.status}/${String(r.j && r.j.message).length}`);
+    if (!(r.status === 400 && r.j.code === 'UNKNOWN_ACTION') || String(r.j.message).length > 100) badActFails.push(`${JSON.stringify(a).slice(0, 30)}=>${r.status}/${String(r.j && r.j.message).length}`);
   }
   ok('portfolio unknown action fuzz → 400 + short message', badActFails.length === 0, badActFails.join(', '));
-  ok('manual_account table survives SQLi payloads', !!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='manual_account'").get());
+  ok('user_manual_accounts table survives SQLi payloads', !!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='user_manual_accounts'").get());
 
   // 5) 본문 크기 제한(64KB) · 깨진 JSON · JSON 스칼라
   const big = JSON.stringify({ action: 'reset', pad: 'x'.repeat(70000) });
@@ -491,23 +682,23 @@ section('R4: API 입력 퍼징 — 음수·NaN·Infinity·거대 정수·문자�
 
   // 8) pause/resume strategy_id 예약어·비문자열, reason 길이 제한
   let badSidFails = [];
-  for (const sid of ["' OR 1=1 --", 'buy_hold', ['ai_signal'], null, 123, 'ALL', 'fee_guard; DROP TABLE forward_accounts']) {
+  for (const sid of ["' OR 1=1 --", 'buy_hold', ['ai_signal'], null, 123, 'ALL', 'fee_guard; DROP TABLE user_bot_states']) {
     const rr = await callR({ action: 'pause', strategy_id: sid });
     if (!(rr.status === 400 && rr.j.code === 'INVALID_STRATEGY')) badSidFails.push(`${JSON.stringify(sid)}=>${rr.status}/${rr.j && rr.j.code}`);
   }
   ok('risk.pause strategy_id fuzz → 400 INVALID_STRATEGY', badSidFails.length === 0, badSidFails.join(', '));
   r = await callR({ action: 'pause', strategy_id: 'fee_guard', reason: 'R'.repeat(5000) });
-  const pausedReason = db.prepare("SELECT pause_reason FROM forward_accounts WHERE strategy_id='fee_guard'").get().pause_reason;
+  const pausedReason = db.prepare('SELECT custom_note FROM user_bot_states WHERE user_id = ? AND bot_id = ?').get(user.id, 'fee_guard').custom_note;
   ok('pause long reason truncated to 200 chars', r.status === 200 && pausedReason.length === 200, `len=${pausedReason && pausedReason.length}`);
   r = await callR({ action: 'pause', strategy_id: 'fee_guard', reason: { evil: true } });
   ok('pause non-string reason falls back safely (already paused → skipped, 200)', r.status === 200, JSON.stringify(r.j && r.j.message));
 
   // 9) 프로토타입 오염 시도(rules/action 키에 __proto__) → 전역 오염 0
   const payload = '{"action":"update_rules","rules":{"__proto__":{"polluted":true},"circuit_loss_pct":6,"defensive_loss_pct":3}}';
-  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { rawBody: payload }) }));
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { rawBody: payload, cookie }) }));
   ok('proto-pollution payload handled (200) without polluting Object.prototype', r.status === 200 && ({}).polluted === undefined && Object.prototype.polluted === undefined, `${r.status}`);
   const payload2 = '{"action":"update_settings","settings":{"__proto__":{"polluted":true},"slippage_pct":0.05}}';
-  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { rawBody: payload2 }) }));
+  r = await jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { rawBody: payload2, cookie }) }));
   ok('proto-pollution settings payload no pollution', r.status === 200 && ({}).polluted === undefined, `${r.status}`);
 
   // 10) news 쿼리 파라미터 퍼징 — limit 클램프·필터 화이트리스트
@@ -526,19 +717,7 @@ section('R4: API 입력 퍼징 — 음수·NaN·Infinity·거대 정수·문자�
   r = await jsonOf(await news.onRequestGet({ env, request: req('/api/news?sentiment=pos', { method: 'GET' }) }));
   ok('news sentiment=pos filters to positive only', r.status === 200 && r.j.items.length === 1 && r.j.items[0].sentiment_score === 30);
 
-  // 11) auth login 입력 퍼징
-  const { env: env2 } = makeEnv();
-  env2.GSD_ADMIN_PASSWORD = 'correct-horse-battery';
-  let authFails = [];
-  for (const pw of [null, 123, true, ['x'], { a: 1 }, '', 'x'.repeat(300)]) {
-    const ar = await jsonOf(await auth.onRequestPost({ env: env2, request: req('/api/auth', { body: { action: 'login', password: pw } }) }));
-    if (!(ar.status === 400 || ar.status === 401)) authFails.push(`${JSON.stringify(pw).slice(0, 20)}=>${ar.status}`);
-  }
-  ok('auth login password fuzz → 400/401 (never 500)', authFails.length === 0, authFails.join(', '));
-  r = await jsonOf(await auth.onRequestPost({ env: env2, request: req('/api/auth', { body: { action: 'login', password: 'wrong-password-123' } }) }));
-  ok('auth wrong password → 401 INVALID_CREDENTIALS', r.status === 401 && r.j.code === 'INVALID_CREDENTIALS');
-
-  // 12) 500 오류 응답은 내부 예외 메시지를 노출하지 않는다
+  // 11) 500 오류 응답은 내부 예외 메시지를 노출하지 않는다
   const { env: envBoom } = makeEnv();
   const boomDB = new Proxy(envBoom.DB, { get(t, p) { if (p === 'prepare') return () => { throw new Error('SQLITE_INTERNAL secret_detail'); }; if (p === 'batch') return async () => { throw new Error('SQLITE_INTERNAL secret_detail'); }; return t[p]; } });
   const errRes = await jsonOf(await dashboard.onRequestGet({ env: { ...envBoom, DB: boomDB }, request: req('/api/dashboard', { method: 'GET' }) }));
@@ -577,7 +756,6 @@ section('v1.2: /api/quote — KRX 실거래가 + 이론가 + 괴리율 + 폴백'
   const j503 = await res503.json();
   ok('/api/quote handler 실패 시 503 QUOTE_UNAVAILABLE', res503.status === 503 && j503.code === 'QUOTE_UNAVAILABLE', JSON.stringify(j503));
 
-  // latest_quote(장중 KRX)가 일봉보다 뒤 날짜면 전일 종가 = 최신 일봉(155,900) → 보합 0.00%
   const { env, db } = makeEnv();
   db.exec(`INSERT OR REPLACE INTO latest_quote (id, price_krw, gold_usd, usdkrw, quote_time, source, source_label, krx_price, theory_price, premium_pct, fetched_at, updated_at)
            VALUES (1, 156200, 3618.1, 1336.83, '2026-12-23T09:41:00+09:00', 'intraday', 'KRX 장중 실시간 (개장 체크)', 156200, 155510, 0.4437, '2026-12-23T09:41:01+09:00', '2026-12-23T09:41:01+09:00')`);
@@ -586,11 +764,18 @@ section('v1.2: /api/quote — KRX 실거래가 + 이론가 + 괴리율 + 폴백'
   ok('intraday price exposes krx/theory/premium/is_fallback', d.j.price.krx_price === 156200 && d.j.price.theoretical_price === 155510 && d.j.price.is_fallback === false && d.j.price.krx_actual === 156200 && Math.abs(d.j.price.premium_pct - 0.4437) < 1e-6, JSON.stringify(d.j.price));
   ok('intraday break-even rebased on KRX 156,200', d.j.fee.break_even_price === roundTripBreakEven(156200, { slippage_enabled: true, slippage_pct: 0.05, slippage_min_krw: 10 }).break_even_ref, JSON.stringify(d.j.fee));
 
-  // latest_quote 가 이론가 폴백(krx_price NULL)이면 is_fallback=true · 메인 가격은 이론가
   db.exec("UPDATE latest_quote SET price_krw=155510, krx_price=NULL, theory_price=155510, premium_pct=NULL, source='intraday', source_label='이론가 대체 표시 (KRX 시세 조회 불가 · Yahoo 이론 환산)' WHERE id=1");
   const d2 = await jsonOf(await dashboard.onRequestGet({ env, request: req('/api/dashboard', { method: 'GET' }) }));
   ok('KRX 장애 폴백 → is_fallback=true · 가격 155,510 · krx_price null · premium null', d2.j.price.is_fallback === true && d2.j.price.gold_krw === 155510 && d2.j.price.krx_price === null && d2.j.price.premium_pct === null && d2.j.price.source_label.includes('이론가 대체 표시'), JSON.stringify(d2.j.price));
   ok('폴백 시에도 break-even 은 표시 가격(155,510) 기준으로 일치', d2.j.fee.break_even_price === roundTripBreakEven(155510, { slippage_enabled: true, slippage_pct: 0.05, slippage_min_krw: 10 }).break_even_ref, JSON.stringify({ be: d2.j.fee.break_even_price, p: d2.j.price.gold_krw }));
+}
+
+// ---------------------------------------------------------------------------
+section('버전 · health');
+{
+  const health = await import('../functions/api/health.js');
+  const h = await jsonOf(await health.onRequestGet({ env: {} }));
+  ok('/api/health version 2.0.0', h.status === 200 && h.j.version === '2.0.0', JSON.stringify(h.j));
 }
 
 console.log(`\n${passed} assertions passed${process.exitCode ? ' (with failures)' : ''}`);

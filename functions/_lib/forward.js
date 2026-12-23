@@ -33,10 +33,24 @@ export function feeWindowTradingDates(dates, today) {
   return [...set].sort();
 }
 
-export async function loadCore(env) {
+/** 로그인 사용자의 개인 봇 상태(user_bot_states) — 일시정지/재개는 계정별로만 저장된다. */
+export async function loadUserBotStates(env, userId) {
+  const map = {};
+  if (!userId) return map;
+  const res = await env.DB.prepare('SELECT bot_id, paused, custom_note, updated_at FROM user_bot_states WHERE user_id = ?').bind(userId).all();
+  for (const r of (res.results || [])) {
+    map[r.bot_id] = {
+      bot_id: r.bot_id, paused: Number(r.paused || 0),
+      custom_note: r.custom_note || null, updated_at: r.updated_at || null,
+    };
+  }
+  return map;
+}
+
+export async function loadCore(env, user = null) {
   const today = kstDateStr();
   const [
-    accounts, snapRows, ruleRows, settings, sellRows, feeRows, eventRows, ref,
+    accounts, snapRows, ruleRows, settings, sellRows, feeRows, eventRows, ref, myStateRows,
   ] = await Promise.all([
     bq(env, [['SELECT * FROM forward_accounts', []]]).then((x) => x[0]),
     bq(env, [['SELECT strategy_id, trade_date, equity_krw, cash_krw, grams, price_krw, daily_return_pct, cum_return_pct FROM forward_daily_snapshots ORDER BY trade_date ASC, strategy_id ASC', []]]).then((x) => x[0]),
@@ -47,7 +61,15 @@ export async function loadCore(env) {
     bq(env, [['SELECT strategy_id, trade_date, fee_krw FROM forward_trades', []]]).then((x) => x[0]),
     bq(env, [['SELECT * FROM risk_events ORDER BY id DESC LIMIT 25', []]]).then((x) => x[0]),
     loadReferencePrice(env),
+    user ? bq(env, [['SELECT bot_id, paused, custom_note, updated_at FROM user_bot_states WHERE user_id = ?', [user.id]]]).then((x) => x[0]) : Promise.resolve([]),
   ]);
+  const myBotStates = {};
+  for (const r of myStateRows) {
+    myBotStates[r.bot_id] = {
+      bot_id: r.bot_id, paused: Number(r.paused || 0),
+      custom_note: r.custom_note || null, updated_at: r.updated_at || null,
+    };
+  }
 
   const acctBySid = {};
   for (const a of accounts) acctBySid[a.strategy_id] = a;
@@ -152,6 +174,16 @@ export async function loadCore(env) {
     a.excess_vs_hold_krw = bh ? a.equity - bh.equity : 0;
   }
 
+  // 내 상태(계정별) 병합 — 공용 공식 계좌·상태는 그대로 두고, 내 일시정지 여부만 따로 얹는다.
+  for (const sid of STRATEGY_IDS) {
+    const a = baseAccounts[sid];
+    if (!a) continue;
+    const mine = myBotStates[sid];
+    a.my_paused = mine ? Number(mine.paused || 0) : 0;
+    a.my_paused_at = mine && mine.paused ? mine.updated_at : null;
+    a.my_custom_note = mine && mine.paused ? mine.custom_note : null;
+  }
+
   // 리스크 상태 (자동매매 봇 3종)
   const riskStates = [];
   for (const sid of MANAGED_IDS) {
@@ -195,6 +227,9 @@ export async function loadCore(env) {
       fee_brake_ratio_pct: feeThreshold > 0 ? round2(feesLast20 / feeThreshold * 100) : 0,
       last_trade_date: a.last_trade_date,
       resumed_at: a.resumed_at,
+      my_paused: a.my_paused,
+      my_paused_at: a.my_paused_at,
+      my_custom_note: a.my_custom_note,
     });
   }
 
@@ -230,6 +265,7 @@ export async function loadCore(env) {
     settings,
     schedule: SCHEDULE,
     today: today,
+    my_bot_states: myBotStates,
   };
 }
 
@@ -281,8 +317,8 @@ export async function loadPredictions(env) {
   };
 }
 
-export async function buildForwardPayload(env) {
-  const [core, preds] = await Promise.all([loadCore(env), loadPredictions(env)]);
+export async function buildForwardPayload(env, user = null) {
+  const [core, preds] = await Promise.all([loadCore(env, user), loadPredictions(env)]);
   const [tradesRows] = await bq(env, [[`SELECT * FROM forward_trades ORDER BY id DESC LIMIT 300`, []]]);
   const trades = tradesRows.map((t) => ({
     id: t.id, strategy_id: t.strategy_id,
@@ -336,6 +372,8 @@ export async function buildForwardPayload(env) {
     prediction_stats: preds.prediction_stats,
     open_checks: preds.open_checks,
     trades,
+    user: user ? { id: user.id, username: user.username, display_name: user.display_name } : null,
+    my_bot_states: core.my_bot_states,
     today: { ...preds.today, snapshot_today: snapshotToday, phases },
     risk: {
       rules: core.rules,

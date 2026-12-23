@@ -1,7 +1,7 @@
 # GOLD SIGNAL DESK
 
 케이뱅크(NH투자증권 제휴) **KRX 금시장 1g 현물 투자**를 위한 가상 모의투자 · **실전 포워드 테스트** · 거시/뉴스 리서치 데스크.
-Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v1.2.3** (KRX 금현물 실거래가 연동 · 오리지널 데스크 전면 개편)
+Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v2.0.0** (자체 회원가입·로그인 · 사용자별 모의계좌·봇 상태 완전 분리 · KRX 금현물 실거래가 연동)
 
 > ⚠️ 실제 케이뱅크·NH투자증권 계좌 자동 주문 기능은 없습니다. 가상 모의투자·전략 검증용이며 투자 조언이 아닙니다.
 
@@ -16,7 +16,7 @@ Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 
 | --- | --- |
 | **자동매매 현황** | 2026-12-22 개시 · **매일 자동 운용** — 4대 봇(단순 보유 / 단순 AI 신호 / 수수료 방어 / 분할·모멘텀)이 매일 예측·체크·체결·정산한 기록 + **자동매매 이력 카드**(봇·구분 필터, 관망·보류·정지·쿨다운 포함) |
 | **데스크** | 시세 히어로 카드(KRX 금 99.99% 1g 실제 체결가 + 국제 이론가·국내 괴리율·본전 기준가 3수치 + 30거래일 추이 스파크라인) · 자동매매 판단(복합 스코어 -100~+100 수평 게이지) · 4단계 하루 타임라인 스텝퍼 · 전략 봇 4대·안전장치 보드 · 최근 자동매매·금 뉴스 2단 · 핵심 지표/판단 근거/수수료 아코디언 |
-| **수동매매** | 내 수동 모의계좌 — 1g 정수 매수/매도/전량 매도, KRX 실거래가·손익분기 실시간 미리보기, 하루 최대 1회 제한, 계좌 초기화/시드 변경 |
+| **수동매매** | 로그인한 내 전용 모의계좌(가입 시 1,000만 원) — 1g 정수 매수/매도/전량 매도, KRX 실거래가·손익분기 실시간 미리보기, 하루 최대 1회 제한, 계좌 초기화/시드 변경. 비로그인 시에는 참고 시세·수수료 프리뷰만 보여 주고 로그인 안내 |
 | **백테스트(과거 참고)** | 과거 1년 일봉으로 같은 규칙을 검증하는 **참고용** 화면 (파라미터 슬라이더로 브라우저 즉시 재계산). 실전 리더보드와 분리 표기 |
 | **뉴스·리서치** | Google News RSS(한/영)로 수집한 금·거시 뉴스, 감성 태그·점수·원문 링크 |
 | **리스크 안전장치** | 자동매매 봇 3종(기준선 제외)에 쿨다운 · 방어 모드 · 서킷브레이커 · 수수료 브레이크 + 화면에서 기준 변경·일시정지·재개 |
@@ -126,16 +126,20 @@ Cloudflare Pages (public/)  +  Pages Functions (functions/api/*)  +  D1 (gold-si
   GET  /api/backtest    과거 참고 백테스트(기본 run + 일봉 + 체결)
   GET  /api/news        뉴스·리서치
   GET  /api/health
-  GET  /api/auth        관리자 인증 상태(configured/authenticated/can_write/mode)
-  POST /api/auth        login | logout (GSD_ADMIN_PASSWORD 설정 시에만 보호 활성)
+  GET  /api/auth/me     현재 로그인 사용자 { user: { id, username, display_name } | null }
+  POST /api/auth/register  회원가입(가입 즉시 자동 로그인 쿠키 + 1,000만 원 전용 계좌 생성)
+  POST /api/auth/login     아이디·비밀번호 로그인 (실패 시 같은 일반 메시지 · 상수시간 비교)
+  POST /api/auth/logout    서버 세션 삭제 + 쿠키 만료
+  (호환 별칭: GET/POST /api/auth)
 ```
 
 ### 접근 보호 · 쓰기 API 규칙 (QA 보강)
 
 - **읽기(GET)는 공개**, **쓰기(POST)는 동일 오리진(Origin/Referer) + `Content-Type: application/json` 필수** — JSON `null`·배열·빈 본문은 `400`, 교차 출처 `403`, 잘못된 Content-Type `415`, `Access-Control-Allow-Origin: *` 제거.
-- **`GSD_ADMIN_PASSWORD` Pages Secret 을 설정하면** 쓰기 API가 자동으로 관리자 인증을 요구합니다: PBKDF2-SHA256(10만 회, 상수시간 비교) + HMAC-SHA256 서명 세션 쿠키(`HttpOnly; Secure; SameSite=Strict`, 12시간). 설정하지 않으면 별도 로그인 없이 위 검증만으로 동작하며, 화면 헤더에 `자동매매 전용 · 설정 보호(비밀번호 미설정)` 이 표시됩니다. 설정 시 헤더에 `관리자 로그인` 버튼과 로그인 모달이 나타납니다.
-- 모의투자 주문은 `DB.batch()` + 낙관적 락(`manual_account.version`·`last_op_id`·조건부 UPDATE/INSERT…WHERE EXISTS)으로 동시 매수/동시 `sell_all` 경합 시 한 건만 성공하고 나머지는 `409 CONCURRENT_ORDER` 를 돌려줍니다(현금 복제·잔고 유실 차단).
-- `resume` 은 **정지(`paused=1`)된 봇에만** 적용됩니다(그 외에는 `409 NOT_PAUSED`, 정상·방어·쿨다운 봇의 기준선·쿨다운·연속손절을 건드리지 않음). 화면의 `전체 재개` 는 정지된 봇이 있을 때만 활성화됩니다.
+- **자체 회원가입·로그인(v2.0.0)**: Cloudflare 환경변수 설정 0개 — 기존 D1 + Pages Functions + Web Crypto API 만으로 동작합니다. 비밀번호는 **PBKDF2-SHA256 100,000회 · 사용자별 랜덤 솔트**, 세션은 256비트 랜덤 토큰을 쿠키(`gsd_session`, `HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000`)로만 나가고 DB 에는 **SHA-256 해시(`sessions.token_hash`)만** 저장합니다(30일 만료).
+- **쓰기 API 는 로그인 세션 필수(미로그인 `401 UNAUTHENTICATED`)**: `/api/portfolio` POST(주문·초기화·시드·자유체결·한도리셋)와 `/api/risk` POST(일시정지·재개·리스크 기준·슬리피지 설정)가 모두 본인 세션 기준으로 동작하며, 각 사용자의 `user_manual_accounts`·`user_manual_trades`·`user_bot_states` 행만 변경합니다. 읽기(GET)는 `/api/dashboard`·`/api/quote`·`/api/forward`·`/api/backtest`·`/api/news`·`/api/health` 모두 공개이며, `/api/portfolio` GET 은 비로그인 시 `{ auth_required: true }` 프리뷰만 반환합니다.
+- 모의투자 주문은 `DB.batch()` + 낙관적 락(`user_manual_accounts.version`·`last_op_id`·조건부 UPDATE/INSERT…WHERE EXISTS)으로 동시 매수/동시 `sell_all` 경합 시 한 건만 성공하고 나머지는 `409 CONCURRENT_ORDER` 를 돌려줍니다(현금 복제·잔고 유실 차단).
+- **일시정지·재개는 사용자별 상태(`user_bot_states`)**: 로그인한 사용자가 누르면 본인 계정 행만 바뀌고 공용 공식 자동매매 기록(`forward_accounts`·`forward_trades`·`forward_daily_snapshots`)은 누구도 직접 바꾸지 않습니다. `/api/forward`·`/api/risk` GET 은 로그인 상태일 때 본인 `my_bot_states`·`my_paused` 를 병합해 돌려줍니다. `resume` 은 본인 상태가 `paused=1` 인 봇에만 적용됩니다(`409 NOT_PAUSED`).
 - 기준가는 `latest_quote` 테이블을 단일 소스로 데스크·자동매매·수동매매·리스크가 함께 사용하며, 화면에 `price_as_of`(기준 시각/날짜)와 소스(`장전 이론가` / `장중 실시간` / `장마감 스냅샷`)를 표시합니다.
 - **KRX 거래일 캘린더**(`shared/krx_holidays.json` · `scripts/krx_calendar.py` · `functions/_lib/krx-calendar.js`): 2025~2027 휴장일(설·추석·대체공휴일·근로자의날·연말휴장일 등). 휴장일에는 파이프라인이 예측·체결·정산을 건너뛰고 `holiday` 로그만 남긴 뒤 정상 종료(exit 0)합니다. 치명 오류는 exit 1 로 워크플로를 실패 표시합니다. `daily_prices` 는 삭제 대신 `is_trading_day` 플래그로 구분합니다.
 - **15:10 체결 가드**: 09:40 결과만 믿지 않고 15:10 현재가와 08:30 기준가의 괴리를 재평가해(`±1.5%`) 오전 과열이 진정됐으면 허용, 오후 급변 시 보류합니다.
@@ -149,14 +153,16 @@ Cloudflare Pages (public/)  +  Pages Functions (functions/api/*)  +  D1 (gold-si
 
 ### D1 테이블
 
-- **포워드 테스트**: `forward_accounts` · `forward_trades` · `forward_daily_snapshots` · `forward_predictions` · `forward_open_checks`
+- **포워드 테스트(공용 공식 벤치마크)**: `forward_accounts` · `forward_trades` · `forward_daily_snapshots` · `forward_predictions` · `forward_open_checks`
 - **리스크**: `risk_rules` · `risk_events`
-- **수동 모의계좌**: `manual_account` · `manual_trades`
+- **사용자·인증**: `users` · `sessions`
+- **사용자별 수동 모의계좌**: `user_manual_accounts` · `user_manual_trades` (레거시 공용 `manual_account` · `manual_trades` 는 보존만 하고 신규 로그인 사용자는 사용하지 않음)
+- **사용자별 봇 상태**: `user_bot_states`
 - **시세/뉴스/신호**: `daily_prices` · `news` · `market_signal`
 - **과거 참고 백테스트**: `backtest_runs` · `backtest_strategy_results` · `backtest_equity_curve` · `backtest_trades`
 - **기타**: `app_settings`(슬리피지·개장 급변 가드) · `pipeline_runs`
 
-`forward_trades` · `manual_trades` 는 `ref_price`(주문 시점 기준가) · `slippage_krw` · `fill_price`(실제 체결가)를 분리 저장합니다.
+`forward_trades` 의 `ref_price`·`fill_price` 와 `user_manual_trades` 의 `market_price`·`exec_price` 는 기준가·실제 체결가를 분리 저장합니다.
 
 ---
 
@@ -175,7 +181,7 @@ python3 -m unittest discover -s tests -v
 python3 -m unittest tests.test_pipeline_e2e -v
 
 # 1-b) Pages Functions 통합 테스트 (node 22+: node:sqlite 로 D1 모의, 인증/Origin/CSRF·resume 가드·동시 주문 409·
-#      title_ko 패스스루 · 수수료 창 휴장일 경계 · 재개 직후 초기화 · 손익분기 통일 · API 퍼징 — 112 assertions)
+#      title_ko 패스스루 · 수수료 창 휴장일 경계 · 재개 직후 초기화 · 손익분기 통일 · API 퍼징 — 187 assertions)
 node tests/test_functions.mjs
 
 # 1-c) R4 스트레스 테스트 (극단 시나리오 4종 × 4전략 + 리스크 기제 발동/해제)
@@ -218,11 +224,12 @@ bash scripts/deploy_pending.sh
 ```bash
 wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0001_init.sql
 wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0002_qa_hardening.sql   # 기존 DB 업그레이드
+wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0004_multi_user_auth.sql  # v2.0.0 자체 로그인·사용자별 분리
 wrangler pages deploy public --project-name gold-signal-desk --branch main
-wrangler pages secret put GSD_ADMIN_PASSWORD --project-name gold-signal-desk   # 선택: 관리자 쓰기 보호 활성화
 ```
 
 `0002_qa_hardening.sql` 은 `manual_account.version/last_op_id`, `daily_prices.is_trading_day`(+휴장일 0 표시), `latest_quote`, `admin_audit` 테이블·인덱스를 추가하며 기존 포워드·수동 계좌 데이터는 보존합니다.
+`0004_multi_user_auth.sql` 은 `users`·`sessions`·`user_manual_accounts`·`user_manual_trades`·`user_bot_states` 를 멱등(`CREATE TABLE IF NOT EXISTS`)으로 추가하며 기존 `manual_account`·`manual_trades` 와 공용 `forward_*` 기록은 건드리지 않습니다.
 `wrangler.toml` 에 `DB` → `gold-signal-desk-db` 바인딩이 들어 있습니다.
 
 ---

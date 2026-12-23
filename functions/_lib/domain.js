@@ -2,7 +2,7 @@
 // 1g 정수 · 10원 호가 · 수수료 0.22%/0.22% · 슬리피지 0.05%(최소 10원) · 하루 최대 1회
 import { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay } from './krx-calendar.js';
 
-export const VERSION = '1.2.0';
+export const VERSION = '1.2.2';
 export { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay };
 
 export const TICK = 10;
@@ -277,7 +277,7 @@ export function roundTripBreakEven(refPrice, settings = {}) {
   };
 }
 
-/** 손익분기 안내 문구 — 데스크·수동 체험·계좌 설정이 같은 실제 기준가·상승률을 표시하도록 통일 */
+/** 손익분기 안내 문구 — 데스크·수동매매·계좌 설정이 같은 실제 기준가·상승률을 표시하도록 통일 */
 export function breakEvenText(be, settings = {}) {
   const enabled = settings.slippage_enabled !== undefined ? !!settings.slippage_enabled : DEFAULT_SLIPPAGE_ENABLED;
   const pct = settings.slippage_pct !== undefined ? Number(settings.slippage_pct) : DEFAULT_SLIPPAGE_PCT;

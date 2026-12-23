@@ -127,7 +127,7 @@ export function roundTripBreakEven(refPrice, settings = {}) {
   };
 }
 
-/** 손익분기 안내 문구 — 데스크·수동 체험·계좌 설정 공통 */
+/** 손익분기 안내 문구 — 데스크·수동매매·계좌 설정 공통 */
 export function breakEvenText(be, settings = {}) {
   const { enabled, pct } = beSettings(settings);
   const total = ROUNDTRIP_PCT + (enabled ? pct * 2 : 0);

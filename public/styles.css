@@ -1,4 +1,4 @@
-/* GOLD SIGNAL DESK — v1.2.0 오리지널 데스크 리디자인
+/* GOLD SIGNAL DESK — v1.2.2 오리지널 데스크 리디자인
    밝고 큰 글씨의 라이트 톤(#F6F7F9 배경 · #FFFFFF 카드 · #191F28 차콜 텍스트) + 다크 모드
    구조: 1) 시세 히어로 카드  2) 판단·일정 게이지/스테퍼  3) 봇·안전장치 보드
          4) 최근 자동매매 · 금 뉴스 2단  5) 하단 아코디언 — 데스크톱 2단(1120px) */
@@ -597,7 +597,7 @@ input[type="range"] { width: 100%; accent-color: var(--ink); height: 28px; }
 /* ---------- Portfolio ---------- */
 .stat-card { background: var(--card); border-radius: 14px; padding: 16px 17px; min-width: 0; border: 1px solid var(--line-soft); box-shadow: var(--shadow); }
 .stat-card .k { font-size: 13.5px; color: var(--muted); font-weight: 600; }
-.stat-card .v { font-size: 23px; font-weight: 800; letter-spacing: -0.03em; margin-top: 3px; line-height: 1.2; }
+.stat-card .v { font-size: 23px; font-weight: 800; letter-spacing: -0.03em; margin-top: 3px; line-height: 1.2; white-space: nowrap; }
 .stat-card .v .unit { font-size: 14px; font-weight: 700; margin-left: 2px; color: var(--ink-2); }
 .stat-card .s { font-size: 13px; color: var(--muted); margin-top: 3px; line-height: 1.45; }
 .order-grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
@@ -620,7 +620,7 @@ input[type="range"] { width: 100%; accent-color: var(--ink); height: 28px; }
 .prow { display: flex; justify-content: space-between; gap: 10px; padding: 8px 0; font-size: 15px; border-bottom: 1px solid var(--line-soft); }
 .prow:last-child { border-bottom: none; }
 .prow .k { color: var(--muted); }
-.prow .v { font-weight: 700; text-align: right; }
+.prow .v { font-weight: 700; text-align: right; white-space: nowrap; }
 .prow.total .k, .prow.total .v { font-weight: 800; font-size: 17px; }
 .notice-inline { margin-top: 8px; padding: 10px 13px; border-radius: 10px; font-size: 14px; background: var(--bg-sub); color: var(--ink-2); line-height: 1.5; }
 .notice-warn { background: var(--warn-soft); color: var(--warn-ink); }
@@ -629,9 +629,17 @@ input[type="range"] { width: 100%; accent-color: var(--ink); height: 28px; }
 .kv-list { display: flex; flex-direction: column; }
 .kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--line-soft); font-size: 14.5px; }
 .kv-row:last-child { border-bottom: none; }
-.kv-row .k { color: var(--muted); }
+.kv-row .k { color: var(--muted); white-space: nowrap; }
 .kv-row .v { font-weight: 700; text-align: right; }
-.kv-row .v small { display: block; font-size: 13px; font-weight: 500; color: var(--faint); margin-top: 2px; }
+.kv-row .v .nowrap { display: inline-block; }
+.kv-row .v small { display: block; font-size: 13px; font-weight: 500; color: var(--faint); margin-top: 2px; line-height: 1.4; }
+
+/* 수동매매 거래 내역 — 날짜·숫자·구분이 글자 단위로 쪼개지지 않도록 셀 줄바꿈 금지 + 가로 스크롤 */
+.pf-trades-wrap { margin-top: 2px; }
+.pf-trades-tbl { min-width: 960px; }
+.pf-trades-tbl th, .pf-trades-tbl td { white-space: nowrap; }
+.pf-trades-tbl td { vertical-align: middle; }
+.pf-trades-tbl td .sub { margin-left: 4px; font-weight: 500; }
 .kv-row.is-total .k, .kv-row.is-total .v { font-weight: 800; color: var(--ink); }
 .fee-line { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .fee-line b { font-size: 18px; }
@@ -702,8 +710,8 @@ details.fold .fold-body { margin-top: 8px; font-size: 14px; color: var(--muted);
   .header-inner { padding: 0 14px; }
   .header-top { height: 52px; gap: 8px; }
   .wordmark { font-size: 15px; letter-spacing: 0.07em; }
-  .tabs-inner { gap: 0; }
-  .tab { padding: 9px 9px 10px; font-size: 14px; min-height: 40px; }
+  .tabs-inner { gap: 0; width: 100%; }
+  .tab { flex: 1 1 0; padding: 9px 6px 10px; font-size: 14px; min-height: 40px; text-align: center; }
   .view { padding: 14px 14px 40px; }
   .card { padding: 16px; border-radius: 14px; }
   .card.compact { padding: 14px 16px; }
@@ -766,7 +774,7 @@ details.fold .fold-body { margin-top: 8px; font-size: 14px; color: var(--muted);
 }
 @media (max-width: 400px) {
   .wordmark { font-size: 14px; }
-  .tab { font-size: 13.5px; padding: 9px 8px 10px; }
+  .tab { font-size: 13.5px; padding: 9px 4px 10px; }
   .hero-price { font-size: 34px; }
   .hm-k { font-size: 12.5px; }
   .hm-v { font-size: 16px; }

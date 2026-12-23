@@ -280,7 +280,7 @@ function renderAuthArea() {
     const btn = $('#auth-btn', el);
     if (btn) btn.onclick = () => (a.authenticated ? doLogout() : openLoginModal().then((ok) => { if (ok) refreshCurrent(true); }));
   } else {
-    el.innerHTML = '<span class="auth-note" title="관리자 비밀번호(GSD_ADMIN_PASSWORD)가 설정되면 쓰기 기능이 자동으로 잠깁니다. 지금은 동일 오리진·JSON 검증만으로 자동매매 전용으로 동작합니다.">자동매매 전용</span>';
+    el.innerHTML = '<span class="auth-note" title="관리자 비밀번호가 설정되면 주문·설정 변경이 잠깁니다.">관리자 보호 미설정</span>';
   }
 }
 async function doLogout() {
@@ -754,7 +754,7 @@ function signalShortReason(sig) {
 }
 function deskBreakEven(p, fee) {
   // 현재 표시 기준가(실제 KRX 체결가, 폴백 시 이론가) 기준으로 엔진과 같은 규칙(10원 호가·수수료 반올림)으로 계산.
-  // (실시간 시세로 기준가가 갱신돼도 데스크·수동 체험·계좌 설정 3곳이 같은 값을 유지하도록 항상 기준가에서 다시 계산한다.)
+  // (실시간 시세로 기준가가 갱신돼도 데스크·수동매매·계좌 설정 3곳이 같은 값을 유지하도록 항상 기준가에서 다시 계산한다.)
   const ref = Math.trunc(Number(p && p.gold_krw) || 0);
   if (ref > 0) {
     try {
@@ -773,7 +773,7 @@ function deskBreakEven(p, fee) {
   return null;
 }
 
-/** 수동 체험 주문 미리보기·계좌 설정 공통: 1g 매수→매도 기준 손익분기(현재 기준가) */
+/** 수동매매 주문 미리보기·계좌 설정 공통: 1g 매수→매도 기준 손익분기(현재 기준가) */
 function roundBreakEvenFor(data) {
   const fees = (data && data.fees) || {};
   const s = (data && data.settings) || {};
@@ -902,7 +902,7 @@ function renderDesk(d) {
         <div class="hm">
           <span class="hm-k">국제 이론가</span>
           <span class="hm-v num" id="hero-theory">${theoryPrice !== null ? `${fmtNum(theoryPrice)}원` : '—'}</span>
-          <span class="hm-s">GC=F × USD/KRW ÷ 31.1035</span>
+          <span class="hm-s">국제 금 × 환율 ÷ 31.1035</span>
         </div>
         <div class="hm">
           <span class="hm-k">국내 괴리율</span>
@@ -1068,7 +1068,7 @@ function renderDesk(d) {
       <div><div class="fold-sub">핵심 지표 <span class="sub-note">· ${esc(fmtDateFull(p.as_of_date))} 종가</span></div><div class="ind-list">${indRows || '<div class="fold-note">지표 없음</div>'}</div></div>
       <div><div class="fold-sub">오늘의 판단 근거 <span class="sub-note">· ${sig ? (sig.confirmed ? `장전 확정 ${fmtTimeHM(sig.generated_at)}` : '장전 확정 전 · 참고') : '대기'}</span></div>${reasonList}</div>
       <div><div class="fold-sub">수수료 · 본전 <span class="sub-note">· 실제 체결가 기준</span></div><div class="fold-note">${esc(fee.break_even_text || fee.break_even_fee_text || '')}<br>${esc(fee.tax_note || '')} · ${esc(fee.unit_note || '')}</div></div>
-      <div><div class="fold-sub">시세 안내</div><div class="fold-note">${isFallback ? '현재 KRX 금현물 시세를 불러오지 못해 Yahoo 이론 환산가로 대체 표시 중입니다. ' : '메인 가격은 네이버 증권 KRX 금시장 금 99.99% 1g 실제 체결가(원/g)입니다. '}${esc(p.formula || '')} — GC=F $${p.usd_oz !== null && p.usd_oz !== undefined ? Number(p.usd_oz).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—'}/oz × USD/KRW ${p.usdkrw !== null && p.usdkrw !== undefined ? Number(p.usdkrw).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—'} ÷ 31.1034768. ${esc(p.source_note || '')}</div></div>
+      <div><div class="fold-sub">시세 안내</div><div class="fold-note">${isFallback ? 'KRX 시세를 불러오지 못해 이론 환산가로 대체 표시 중입니다.' : 'KRX 금시장 금 99.99% 1g 실제 체결가 기준입니다.'}${p.usd_oz !== null && p.usd_oz !== undefined && p.usdkrw !== null && p.usdkrw !== undefined ? ` 국제 금 $${Number(p.usd_oz).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/oz × 원/달러 ${Number(p.usdkrw).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ÷ 31.1035로 이론가를 환산합니다.` : ''}</div></div>
     </div>
   </details>`;
 
@@ -1189,9 +1189,32 @@ function mergeLiveQuoteIntoPortfolio(data, q) {
       data.fees.break_even_rise_pct = be.rise_pct;
       data.fees.break_even_buy_fill = be.buy_fill;
       data.fees.break_even_cost_1g = be.cost_1g;
-      if (data.account && data.account.break_even_basis === 'new_buy_1g') {
-        data.account.break_even_price = be.break_even_ref;
-        data.account.break_even_rise_pct = be.rise_pct;
+      data.fees.break_even_text = E.breakEvenText(be, data.settings);
+    }
+    // 계좌 평가액·손익·손익분기도 같은 실시간 기준가로 다시 계산해 요약 카드와 주문 미리보기를 일치시킨다.
+    const acct = data.account;
+    if (acct) {
+      const grams = Number(acct.grams) || 0;
+      const avg = Number(acct.avg_cost) || 0;
+      const cash = Number(acct.cash_krw) || 0;
+      const seed = Number(acct.seed_krw) || 0;
+      const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
+      acct.market_value = grams * ref;
+      acct.equity = cash + acct.market_value;
+      acct.total_pnl = acct.equity - seed;
+      acct.return_pct = seed ? round2((acct.total_pnl / seed) * 100) : 0;
+      acct.unrealized_pnl = grams > 0 ? Math.round(acct.market_value - avg * grams) : 0;
+      acct.unrealized_pnl_pct = grams > 0 && avg > 0 ? round2((ref / avg - 1) * 100) : 0;
+      if (acct.break_even_basis === 'holdings' && avg > 0) {
+        const holdRef = E.breakEvenSellRef(avg, data.settings);
+        if (holdRef) {
+          acct.break_even_price = holdRef;
+          acct.break_even_rise_pct = round2((holdRef / ref - 1) * 100);
+          acct.break_even_fee_only_price = E.ceilTick(avg / (1 - 0.0022));
+        }
+      } else if (be) {
+        acct.break_even_price = be.break_even_ref;
+        acct.break_even_rise_pct = be.rise_pct;
       }
     }
   } catch (e) { /* ignore */ }
@@ -1414,9 +1437,9 @@ function renderForward(d) {
   return `<section class="page">
     <header class="page-head">
       <div>
-        <div class="page-eyebrow">실전 포워드 테스트</div>
+        <div class="page-eyebrow">매일 자동 운용</div>
         <h1>자동매매 현황</h1>
-        <p class="page-desc">${esc(p.start_date)} 개시 · GitHub Actions가 매일 자동으로 예측·체결·정산합니다. 손으로 눌러야만 매매되지 않습니다.</p>
+        <p class="page-desc">${esc(p.start_date)} 개시 · 4개 전략 봇이 매일 자동으로 예측·체결·정산합니다.</p>
       </div>
       <div class="page-facts">
         <div class="page-fact"><span>진행</span><b class="num">${esc(p.day_label)} · ${p.trading_days_completed}거래일차</b></div>
@@ -1461,7 +1484,7 @@ function renderForward(d) {
       <div class="card-head"><h2 class="card-title">자동매매 이력</h2><span class="card-meta">체결 ${d.trades.length}건 · 관망·보류·정지 포함</span></div>
       <div id="auto-history-filters" class="filter-bar">${fwdHistAll.length ? historyFilterBarHTML(state.fwdFilter, fwdHistAll, 'fwd') : ''}</div>
       <div id="auto-history-body">${historyBodyHTML(fwdHistAll, state.fwdFilter, { ariaLabel: '자동매매 이력 표' })}</div>
-      ${d.trades.some((t) => t.timing === 'delayed') ? '<div class="inline-note">일부 체결에 <b>지연 체결</b> 표시 — cron 지연으로 장마감 이후 실행된 경우입니다.</div>' : ''}
+      ${d.trades.some((t) => t.timing === 'delayed') ? '<div class="inline-note">일부 체결에 <b>지연 체결</b> 표시 — 장마감 이후 체결된 경우입니다.</div>' : ''}
     </section>
   </section>`;
 }
@@ -1562,7 +1585,7 @@ function wireRiskControls(root) {
 }
 
 // ---------------------------------------------------------------------------
-// 수동 체험 (구 모의투자 — 보조)
+// 수동매매 (1g 모의 주문 계좌)
 // ---------------------------------------------------------------------------
 function portfolioPreview(data, side, grams) {
   const ref = data.price.ref;
@@ -1609,7 +1632,7 @@ function renderPortfolio(data) {
   let blockMsg = null;
   if (guard) blockMsg = { cls: 'notice-warn', text: '관리자 로그인이 필요합니다 — 주문·설정 변경은 로그인 후 가능합니다.' };
   else if (todayTraded) blockMsg = { cls: 'notice-up', text: '오늘은 이미 1회 매매했습니다. 하루 최대 1회 제한 — 내일 다시 가능합니다.' };
-  else if (!canTradeMarket) blockMsg = { cls: 'notice-warn', text: `장외 시간입니다(${ms.label}). '시뮬레이션 자유 체결'을 켜면 언제든 체결됩니다.` };
+  else if (!canTradeMarket) blockMsg = { cls: 'notice-warn', text: `장외 시간입니다(${ms.label}). '자유 체결'을 켜면 언제든 체결됩니다.` };
   else if (pv.over) blockMsg = { cls: 'notice-muted', text: side === 'buy' ? '수량을 1g 이상 정수로 입력하세요.' : '매도 수량을 1g 이상 정수로 입력하세요.' };
   else if (pv.insufficient) blockMsg = side === 'buy' ? { cls: 'notice-up', text: `현금 부족: 총 결제액 ${fmtWon(pv.total)} > 보유 현금 ${fmtWon(a.cash_krw)}.` } : { cls: 'notice-up', text: `보유 수량 부족: ${fmtNum(pv.grams)}g 요청 > 보유 ${fmtNum(a.grams)}g.` };
   const submitDisabled = guard || todayTraded || !canTradeMarket || pv.over || pv.insufficient;
@@ -1644,13 +1667,13 @@ function renderPortfolio(data) {
   const holdBe = (a.break_even_basis === 'holdings' && a.break_even_price)
     ? `${fmtNum(a.break_even_price)}원${a.break_even_rise_pct !== null && a.break_even_rise_pct !== undefined ? ` (${beRise >= 0 ? '+' : ''}${beRise.toFixed(2)}%)` : ''}`
     : null;
+  const slipTxt = data.settings.slippage_enabled ? `슬리피지 ${Number(data.settings.slippage_pct).toFixed(2)}%` : '슬리피지 미적용';
 
   return `<section class="page">
     <header class="page-head">
       <div>
-        <div class="page-eyebrow">가상 모의투자 · 보조 기능</div>
-        <h1>수동 체험</h1>
-        <p class="page-desc">손으로 눌러 보는 보조 가상 계좌입니다. <b>실제 자동매매는 '자동매매 현황' 탭</b>에서 매일 자동으로 돌아갑니다. 실제 주문이 아닙니다.</p>
+        <h1>수동매매</h1>
+        <p class="page-desc">KRX 금 1g 모의 주문 · 수수료 0.22% · ${esc(slipTxt)}</p>
       </div>
       <div class="btn-row">
         <label class="toggle" title="장외에도 현재 기준가로 즉시 체결"><input type="checkbox" id="pf-free-fill" ${freeFill ? 'checked' : ''}> 자유 체결</label>
@@ -1710,21 +1733,21 @@ function renderPortfolio(data) {
           ${todayTraded ? '<button class="btn btn-sm" id="pf-reset-daily2" type="button">오늘 매매 한도 리셋</button>' : ''}
         </div>
         <div class="kv-list mt">
-          <div class="kv-row"><span class="k">보유 평단</span><span class="v num">${a.grams > 0 ? `${fmtNum(a.avg_cost)}원` : '—'}</span></div>
-          <div class="kv-row"><span class="k">손익분기 매도 기준가</span><span class="v num">${be}<small>현재 기준가 1g 매수 → 매도 · 10원 호가·수수료 반올림</small></span></div>
-          ${holdBe ? `<div class="kv-row"><span class="k">보유 평단 기준 본전가</span><span class="v num">${holdBe}<small>보유 ${fmtNum(a.grams)}g · 평단 ${fmtNum(a.avg_cost)}원 기준</small></span></div>` : ''}
+          <div class="kv-row"><span class="k">보유 평단</span><span class="v num"><span class="nowrap">${a.grams > 0 ? `${fmtNum(a.avg_cost)}원` : '—'}</span></span></div>
+          <div class="kv-row"><span class="k">손익분기 기준가</span><span class="v num"><span class="nowrap">${be}</span><small>현재 기준가 1g 매수 → 매도 기준</small></span></div>
+          ${holdBe ? `<div class="kv-row"><span class="k">보유 평단 본전가</span><span class="v num"><span class="nowrap">${holdBe}</span><small>보유 ${fmtNum(a.grams)}g · 평단 ${fmtNum(a.avg_cost)}원 기준</small></span></div>` : ''}
           <div class="kv-row"><span class="k">수수료 (매수/매도)</span><span class="v num">각 0.22%</span></div>
           <div class="kv-row"><span class="k">슬리피지</span><span class="v num">${data.settings.slippage_enabled ? `${data.settings.slippage_pct}% · 최소 ${data.settings.slippage_min_krw}원` : 'OFF'}</span></div>
         </div>
-        <div class="inline-note">${state.auth.configured ? '' : '자동매매 전용 · 설정 보호(비밀번호 미설정). '}${freeFill ? '자유 체결 ON — 장외에도 현재 기준가로 체결됩니다.' : '자유 체결 OFF — 평일 09:00~15:30 장중에만 체결됩니다.'}</div>
+        <div class="inline-note">${freeFill ? '자유 체결 ON — 장외에도 현재 기준가로 체결됩니다.' : '자유 체결 OFF — 평일 09:00~15:30 장중에만 체결됩니다.'}</div>
       </section>
     </div>
 
     <section class="card">
       <div class="card-head"><h2 class="card-title">거래 내역</h2><span class="card-meta">${trades.length}건</span></div>
-      ${trades.length ? `<div class="scroll-hint">← 표를 좌우로 밀어 전체 보기 →</div><div class="table-wrap scroll-x" tabindex="0" role="region" aria-label="거래 내역 표"><table class="tbl">
+      ${trades.length ? `<div class="scroll-hint">← 표를 좌우로 밀어 전체 보기 →</div><div class="table-wrap scroll-x pf-trades-wrap" tabindex="0" role="region" aria-label="거래 내역 표"><table class="tbl pf-trades-tbl">
         <thead><tr><th>일시</th><th class="c">구분</th><th class="r">수량</th><th class="r">기준가</th><th class="r">슬리피지</th><th class="r">체결가</th><th class="r">금액</th><th class="r">수수료</th><th class="r">실현손익</th><th class="r">결제/수령</th><th class="r">현금 잔고</th></tr></thead>
-        <tbody>${tradeRows}</tbody></table></div>` : '<div class="tbl-empty">아직 거래 내역이 없습니다. 위 주문에서 첫 1g 매수를 해 보세요 — 가상 계좌입니다.</div>'}
+        <tbody>${tradeRows}</tbody></table></div>` : '<div class="tbl-empty">아직 거래 내역이 없습니다. 위 주문에서 첫 1g 매수를 해 보세요.</div>'}
     </section>
   </section>`;
 }
@@ -1744,7 +1767,7 @@ function wirePortfolio(data) {
     let blockMsg = null;
     if (guard) blockMsg = { cls: 'notice-warn', text: '관리자 로그인이 필요합니다 — 주문·설정 변경은 로그인 후 가능합니다.' };
     else if (todayTraded) blockMsg = { cls: 'notice-up', text: '오늘은 이미 1회 매매했습니다. 하루 최대 1회 제한 — 내일 다시 가능합니다.' };
-    else if (!canTradeMarket) blockMsg = { cls: 'notice-warn', text: `장외 시간입니다(${ms.label}). '시뮬레이션 자유 체결'을 켜면 언제든 체결됩니다.` };
+    else if (!canTradeMarket) blockMsg = { cls: 'notice-warn', text: `장외 시간입니다(${ms.label}). '자유 체결'을 켜면 언제든 체결됩니다.` };
     else if (pv.over) blockMsg = { cls: 'notice-muted', text: side === 'buy' ? '수량을 1g 이상 정수로 입력하세요.' : '매도 수량을 1g 이상 정수로 입력하세요.' };
     else if (pv.insufficient) blockMsg = side === 'buy' ? { cls: 'notice-up', text: `현금 부족: 총 결제액 ${fmtWon(pv.total)} > 보유 현금 ${fmtWon(a.cash_krw)}.` } : { cls: 'notice-up', text: `보유 수량 부족: ${fmtNum(pv.grams)}g > 보유 ${fmtNum(a.grams)}g.` };
     const blk = $('#pf-block');
@@ -1788,8 +1811,8 @@ function wirePortfolio(data) {
     const pv = portfolioPreview(data, state.pf.side, state.pf.grams);
     const isBuy = state.pf.side === 'buy';
     const ok = await confirmModal({
-      title: isBuy ? '체험 매수 주문 확인' : '체험 매도 주문 확인',
-      body: `<b>${isBuy ? '매수' : '매도'} ${fmtNum(pv.grams)}g</b> · 기준가 ${fmtNum(pv.ref)}원 → 체결가 ${fmtNum(pv.fill)}원<br>${isBuy ? '총 결제액' : '실수령액'} <b>${fmtNum(pv.total)}원</b> (수수료 ${fmtNum(pv.fee)}원) — 가상 계좌 주문입니다.`,
+      title: isBuy ? '매수 주문 확인' : '매도 주문 확인',
+      body: `<b>${isBuy ? '매수' : '매도'} ${fmtNum(pv.grams)}g</b> · 기준가 ${fmtNum(pv.ref)}원 → 체결가 ${fmtNum(pv.fill)}원<br>${isBuy ? '총 결제액' : '실수령액'} <b>${fmtNum(pv.total)}원</b> (수수료 ${fmtNum(pv.fee)}원) — 모의 주문입니다.`,
       confirmLabel: isBuy ? '매수 주문' : '매도 주문',
     });
     if (!ok) return;
@@ -1959,7 +1982,7 @@ function btResultsInnerHTML(result, data) {
   }
   const ordered = STRATEGY_IDS.slice().sort((a, b) => (vm.results[b]?.return_pct ?? -1e9) - (vm.results[a]?.return_pct ?? -1e9));
   return `<section class="card">
-    <div class="card-head"><h2 class="card-title">전략별 참고 성과</h2><span class="card-meta">수익률 순 · t-1 신호 → t 체결(룩어헤드 없음)</span></div>
+    <div class="card-head"><h2 class="card-title">전략별 성과</h2><span class="card-meta">수익률 순 · 전일 신호 → 당일 체결</span></div>
     ${deltaNote}
     <div class="bot-list">${ordered.map((sid) => btStrategyCardHTML(vm.results[sid], isDefault)).join('')}</div>
   </section>
@@ -1991,9 +2014,9 @@ function renderBacktest(data) {
   return `<section class="page">
     <header class="page-head">
       <div>
-        <div class="page-eyebrow">과거 참고 백테스트 — 실전 자동매매가 아닙니다</div>
+        <div class="page-eyebrow">과거 데이터 기준</div>
         <h1>백테스트</h1>
-        <p class="page-desc">${esc(data.run?.start_date || state.btBaseResult?.start_date || '')} ~ ${esc(data.run?.end_date || state.btBaseResult?.end_date || '')} · ${data.run?.trading_days || data.prices.length}거래일(KRX 거래일) · 전일까지의 신호로 당일 체결합니다.</p>
+        <p class="page-desc">${esc(data.run?.start_date || state.btBaseResult?.start_date || '')} ~ ${esc(data.run?.end_date || state.btBaseResult?.end_date || '')} · ${data.run?.trading_days || data.prices.length}거래일 · 전일 신호로 당일 체결합니다.</p>
       </div>
       <button class="btn btn-sm btn-primary" data-goto="forward" type="button">자동매매 현황 →</button>
     </header>
@@ -2125,7 +2148,7 @@ function renderNews(data) {
       <div>
         <div class="page-eyebrow">금·거시 경제 뉴스</div>
         <h1>뉴스</h1>
-        <p class="page-desc">Google News RSS 수집 · 감성 점수 −100~+100 (금 가격 기준). 달러 강세·금리 인상은 금 악재, 달러 약세·금리 인하·지정학 위기는 금 호재로 채점합니다.</p>
+        <p class="page-desc">금·거시 뉴스 감성 점수 −100~+100 (금 가격 기준). 달러 강세·금리 인상은 악재, 달러 약세·금리 인하·지정학 위기는 호재로 채점합니다.</p>
       </div>
       <div class="page-facts">
         <div class="page-fact"><span>수집 시각</span><b class="num">${data.collected_at ? esc(fmtDateTime(data.collected_at)) : '—'}</b></div>
@@ -2170,12 +2193,12 @@ const FETCHERS = {
   backtest: () => api('/api/backtest'),
   news: () => api('/api/news?limit=120'),
   portfolio: async () => {
-    // 같은 시세 스냅샷(6초 이내)을 재사용해 데스크·수동 체험의 기준가·손익분기가 어긋나지 않게 한다.
+    // 같은 시세 스냅샷(6초 이내)을 재사용해 데스크·수동매매의 기준가·손익분기가 어긋나지 않게 한다.
     const [p, q] = await Promise.all([api('/api/portfolio'), fetchLiveQuote(12000).catch(() => null)]);
     return mergeLiveQuoteIntoPortfolio(p, q);
   },
 };
-const TABS = ['desk', 'forward', 'backtest', 'news', 'portfolio'];
+const TABS = ['desk', 'forward', 'portfolio', 'backtest', 'news'];
 
 function loadingHTML(text = '불러오는 중…') { return `<div class="loading" role="status" aria-live="polite"><span class="spinner" aria-hidden="true"></span> ${esc(text)}</div>`; }
 function errorHTML(msg, retryTab) {
@@ -2284,7 +2307,7 @@ function revealActiveTab(tab) {
 }
 
 // ---------------------------------------------------------------------------
-// 모바일 좌우 터치 스와이프로 탭 이동 (데스크 → 자동매매 현황 → 백테스트 → 뉴스 → 수동 체험)
+// 모바일 좌우 터치 스와이프로 탭 이동 (데스크 → 자동매매 → 수동매매 → 백테스트 → 뉴스)
 //  - 세로 스크롤(|dy| 우세)은 건드리지 않는다: touchmove·touchend 모두 같은 비율(|dx| >= |dy| * 1.25)
 //  - 최소 이동 52px, 화면 좌우 20px 시스템 제스처 데드존은 무시
 //  - 가로 스크롤 영역(표·탭 바·차트·입력·버튼·모달 등)에서 시작한 제스처는 무시

@@ -1,4 +1,4 @@
-// 내 수동 모의투자(수동 체험) 계좌 API — 1g 정수 · 10원 호가 · 수수료 0.22% · 슬리피지 · 하루 최대 1회
+// 내 수동매매 모의계좌 API — 1g 정수 · 10원 호가 · 수수료 0.22% · 슬리피지 · 하루 최대 1회
 // 쓰기(POST)는 guardWrite(동일 오리진 · application/json · 비밀번호 설정 시 세션) + 낙관적 락(version/op_id)으로 보호된다.
 import {
   VERSION, FEE_PCT, ROUNDTRIP_PCT, TAX_PCT, TICK,
@@ -40,7 +40,7 @@ function buildPayload({ acct, ref, trades, settings }) {
   const unrealizedPct = grams > 0 && avg > 0 ? Math.round((refPrice / avg - 1) * 10000) / 100 : 0;
   const totalPnl = equity - seed;
   const friction = frictionPct(settings.slippage_pct, settings.slippage_enabled);
-  // 1g 매수→매도 기준 손익분기(현재 기준가 기준) — 데스크·수동 체험 미리보기가 같은 값을 쓴다.
+  // 1g 매수→매도 기준 손익분기(현재 기준가 기준) — 데스크·수동매매 미리보기가 같은 값을 쓴다.
   const roundBe = roundTripBreakEven(refPrice, settings);
   // 실제 손익분기: 보유 중이면 평단(수수료·매수 슬리피지 포함) 기준, 미보유면 현재 기준가 1g 매수 가정(roundBe 와 동일)
   let be = null, beBasis = null;

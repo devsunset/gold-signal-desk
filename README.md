@@ -1,7 +1,7 @@
 # GOLD SIGNAL DESK
 
 케이뱅크(NH투자증권 제휴) **KRX 금시장 1g 현물 투자**를 위한 가상 모의투자 · **실전 포워드 테스트** · 거시/뉴스 리서치 데스크.
-Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v1.2.2** (KRX 금현물 실거래가 연동 · 오리지널 데스크 전면 개편)
+Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v1.2.3** (KRX 금현물 실거래가 연동 · 오리지널 데스크 전면 개편)
 
 > ⚠️ 실제 케이뱅크·NH투자증권 계좌 자동 주문 기능은 없습니다. 가상 모의투자·전략 검증용이며 투자 조언이 아닙니다.
 

@@ -1704,10 +1704,12 @@ function renderPortfolio(data) {
         <div class="qty-row">
           <div class="qty-input">
             <button type="button" data-pf-delta="-1" aria-label="1g 빼기">−</button>
-            <input id="pf-grams" type="number" inputmode="numeric" min="1" step="1" value="${esc(state.pf.grams)}" aria-label="수량(g)">
+            <span class="qty-field">
+              <input id="pf-grams" type="number" inputmode="numeric" min="1" step="1" value="${esc(state.pf.grams)}" aria-label="수량(g)">
+              <span class="qty-unit" aria-hidden="true">g</span>
+            </span>
             <button type="button" data-pf-delta="1" aria-label="1g 더하기">＋</button>
           </div>
-          <span class="muted small">g</span>
           <div class="quick-chips">
             ${[1, 5, 10].map((n) => `<button type="button" data-pf-set="${n}">${n}g</button>`).join('')}
             ${side === 'buy' ? `<button type="button" data-pf-set="max">최대 ${fmtNum(maxG)}g</button>` : `<button type="button" data-pf-set="all">보유 전량 ${fmtNum(a.grams)}g</button>`}
@@ -1721,25 +1723,25 @@ function renderPortfolio(data) {
         </div>
       </section>
 
-      <section class="card">
+      <section class="card acct-card">
         <div class="card-head"><h2 class="card-title">계좌 설정</h2></div>
         <div class="field">
           <label for="pf-seed">초기 시드 (원)</label>
-          <div class="btn-row"><input class="input num" id="pf-seed" type="number" min="1000000" max="1000000000" step="100000" value="${a.seed_krw}" style="flex:1;min-width:130px"><button class="btn btn-sm" id="pf-seed-apply" type="button">적용</button></div>
+          <div class="seed-row"><input class="input num" id="pf-seed" type="number" min="1000000" max="1000000000" step="100000" value="${a.seed_krw}"><button class="btn" id="pf-seed-apply" type="button">적용</button></div>
           <span class="hint">1,000,000 ~ 1,000,000,000원 · 변경 시 계좌 초기화</span>
         </div>
         <div class="btn-row mt">
-          <button class="btn btn-sm btn-danger-ghost" id="pf-reset" type="button">계좌 초기화</button>
-          ${todayTraded ? '<button class="btn btn-sm" id="pf-reset-daily2" type="button">오늘 매매 한도 리셋</button>' : ''}
+          <button class="btn btn-danger-ghost" id="pf-reset" type="button">계좌 초기화</button>
+          ${todayTraded ? '<button class="btn" id="pf-reset-daily2" type="button">오늘 매매 한도 리셋</button>' : ''}
         </div>
-        <div class="kv-list mt">
+        <div class="kv-list mt acct-kv">
           <div class="kv-row"><span class="k">보유 평단</span><span class="v num"><span class="nowrap">${a.grams > 0 ? `${fmtNum(a.avg_cost)}원` : '—'}</span></span></div>
           <div class="kv-row"><span class="k">손익분기 기준가</span><span class="v num"><span class="nowrap">${be}</span><small>현재 기준가 1g 매수 → 매도 기준</small></span></div>
           ${holdBe ? `<div class="kv-row"><span class="k">보유 평단 본전가</span><span class="v num"><span class="nowrap">${holdBe}</span><small>보유 ${fmtNum(a.grams)}g · 평단 ${fmtNum(a.avg_cost)}원 기준</small></span></div>` : ''}
           <div class="kv-row"><span class="k">수수료 (매수/매도)</span><span class="v num">각 0.22%</span></div>
           <div class="kv-row"><span class="k">슬리피지</span><span class="v num">${data.settings.slippage_enabled ? `${data.settings.slippage_pct}% · 최소 ${data.settings.slippage_min_krw}원` : 'OFF'}</span></div>
         </div>
-        <div class="inline-note">${freeFill ? '자유 체결 ON — 장외에도 현재 기준가로 체결됩니다.' : '자유 체결 OFF — 평일 09:00~15:30 장중에만 체결됩니다.'}</div>
+        <div class="inline-note acct-note">${freeFill ? '자유 체결 ON — 장외에도 현재 기준가로 체결됩니다.' : '자유 체결 OFF — 평일 09:00~15:30 장중에만 체결됩니다.'}</div>
       </section>
     </div>
 

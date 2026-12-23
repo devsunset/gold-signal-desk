@@ -1,4 +1,4 @@
-/* GOLD SIGNAL DESK — v1.2.2 오리지널 데스크 리디자인
+/* GOLD SIGNAL DESK — v1.2.3 오리지널 데스크 리디자인
    밝고 큰 글씨의 라이트 톤(#F6F7F9 배경 · #FFFFFF 카드 · #191F28 차콜 텍스트) + 다크 모드
    구조: 1) 시세 히어로 카드  2) 판단·일정 게이지/스테퍼  3) 봇·안전장치 보드
          4) 최근 자동매매 · 금 뉴스 2단  5) 하단 아코디언 — 데스크톱 2단(1120px) */
@@ -90,6 +90,10 @@ body {
 }
 button, input, select { font-family: inherit; font-size: inherit; color: inherit; }
 button { cursor: pointer; }
+/* 네이티브 number 입력의 흰색 스핀 버튼 제거 — 수량·시드 입력은 커스텀 −/＋ 또는 직접 입력만 사용 */
+input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; appearance: none; margin: 0; }
 a { color: inherit; }
 h1, h2, h3, h4 { margin: 0; font-weight: 800; letter-spacing: -0.025em; }
 p { margin: 0; }
@@ -600,7 +604,14 @@ input[type="range"] { width: 100%; accent-color: var(--ink); height: 28px; }
 .stat-card .v { font-size: 23px; font-weight: 800; letter-spacing: -0.03em; margin-top: 3px; line-height: 1.2; white-space: nowrap; }
 .stat-card .v .unit { font-size: 14px; font-weight: 700; margin-left: 2px; color: var(--ink-2); }
 .stat-card .s { font-size: 13px; color: var(--muted); margin-top: 3px; line-height: 1.45; }
-.order-grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
+.order-grid { display: grid; grid-template-columns: 1fr; gap: 16px; align-items: stretch; }
+.order-grid > .card { display: flex; flex-direction: column; min-width: 0; }
+.seed-row { display: flex; align-items: stretch; gap: 8px; }
+.seed-row input[type="number"] { flex: 1 1 auto; width: auto; min-width: 0; height: 44px; }
+.seed-row .btn { flex: none; height: 44px; padding: 0 18px; }
+.acct-card .acct-note { margin-top: auto; }
+.acct-kv { margin-bottom: 12px; flex: 1 1 auto; }
+.acct-card .acct-kv .kv-row { flex: 1 1 0; align-items: center; min-height: 40px; }
 .price-strip { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-bottom: 12px; border-bottom: 1px solid var(--line-soft); margin-bottom: 14px; }
 .price-strip .k { font-size: 14px; color: var(--muted); }
 .price-strip .big { font-size: 30px; font-weight: 800; letter-spacing: -0.03em; }
@@ -610,12 +621,14 @@ input[type="range"] { width: 100%; accent-color: var(--ink); height: 28px; }
 .seg button[aria-pressed="true"] { background: var(--card); color: var(--ink); box-shadow: var(--shadow); }
 .seg button.buy[aria-pressed="true"] { color: var(--up); }
 .seg button.sell[aria-pressed="true"] { color: var(--down); }
-.qty-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
-.qty-input { display: inline-flex; align-items: center; gap: 4px; }
-.qty-input button { width: 42px; height: 44px; border: 1px solid var(--line-strong); background: var(--card); border-radius: 10px; font-size: 20px; font-weight: 800; }
-.qty-input input { width: 68px; text-align: center; min-height: 44px; font-size: 16px; font-weight: 700; }
-.quick-chips { display: inline-flex; gap: 6px; flex-wrap: wrap; }
-.quick-chips button { border: 1px solid var(--line-strong); background: var(--card); border-radius: 8px; padding: 7px 12px; min-height: 38px; font-size: 14px; font-weight: 700; color: var(--ink-2); }
+.qty-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+.qty-input { display: inline-flex; align-items: center; gap: 6px; }
+.qty-input button { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; padding: 0; border: 1px solid var(--line-strong); background: var(--card); border-radius: 10px; font-size: 20px; font-weight: 800; line-height: 1; }
+.qty-field { position: relative; display: inline-flex; align-items: center; }
+.qty-input input { width: 88px; height: 44px; min-height: 44px; padding: 0 24px 0 10px; text-align: center; font-size: 16px; font-weight: 800; }
+.qty-unit { position: absolute; right: 13px; top: 50%; transform: translateY(-50%); font-size: 14px; font-weight: 700; color: var(--muted); pointer-events: none; line-height: 1; }
+.quick-chips { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.quick-chips button { display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--line-strong); background: var(--card); border-radius: 10px; padding: 0 14px; height: 44px; min-height: 44px; font-size: 14px; font-weight: 700; color: var(--ink-2); white-space: nowrap; }
 .preview { display: flex; flex-direction: column; gap: 0; }
 .prow { display: flex; justify-content: space-between; gap: 10px; padding: 8px 0; font-size: 15px; border-bottom: 1px solid var(--line-soft); }
 .prow:last-child { border-bottom: none; }
@@ -685,7 +698,7 @@ details.fold .fold-body { margin-top: 8px; font-size: 14px; color: var(--muted);
 
 /* ---------- Responsive ---------- */
 @media (min-width: 1000px) {
-  .order-grid { grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); align-items: start; }
+  .order-grid { grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); align-items: stretch; }
 }
 @media (min-width: 721px) {
   .rule-grid { grid-template-columns: repeat(2, 1fr); }

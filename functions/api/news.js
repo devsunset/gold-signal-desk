@@ -54,13 +54,16 @@ export async function onRequestGet(context) {
     const sig = sigRes.results?.[0] || null;
     let meta = null;
     try { meta = sig ? JSON.parse(sig.news_meta_json || 'null') : null; } catch (e) { meta = null; }
-    // v2.2.0 — 집계 기준 통일: 감성 점수가 반영된 최신 80건(scored_window)의 분포를 별도로 내린다.
+    // v2.2.1 — 집계 기준 문구 정합: scored_window 는 '최신 80건'이 아니라 마지막 채점 수집분(80건, news_meta) 기준이다.
+    // 화면 라벨도 '채점 수집분 80건 기준'(짧은 자리 '채점 80건 기준')을 쓴다.
     // 전체 누적 건수(total_count·counts)는 보조 표기이며, 필터 칩·목록 필터는 전체 기준을 유지한다.
     const scoredWindow = (() => {
       if (meta && Number(meta.count) > 0) {
+        const count = Number(meta.count);
         return {
-          count: Number(meta.count), pos: Number(meta.pos || 0), neu: Number(meta.neu || 0), neg: Number(meta.neg || 0),
+          count, pos: Number(meta.pos || 0), neu: Number(meta.neu || 0), neg: Number(meta.neg || 0),
           source: 'news_meta', as_of: sig?.generated_at || null,
+          label: `채점 수집분 ${count}건 기준`,
         };
       }
       const w = rows.slice(0, 80);
@@ -71,6 +74,7 @@ export async function onRequestGet(context) {
         neg: sc.filter((x) => x <= -15).length,
         neu: sc.filter((x) => x > -15 && x < 15).length,
         source: 'latest_rows', as_of: null,
+        label: `채점 수집분 ${w.length}건 기준`,
       };
     })();
     return jsonResponse({

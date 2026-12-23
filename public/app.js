@@ -1620,6 +1620,17 @@ function mergeLiveQuoteIntoPortfolio(data, q) {
   } catch (e) { /* ignore */ }
   return data;
 }
+// v2.2.1 — 수동매매 POST 응답 반영: 응답이 실시간 시세(ref_live=true)면 그 기준가를 그대로 유지하고(스냅샷으로 되돌리지 않음),
+// 서버가 실시간 조회에 실패해 폴백 스냅샷(ref_live=false)으로 내려온 경우에만 /api/quote 를 다시 조회해 실시간 기준가를 덧씌운다.
+async function adoptPortfolioPost(res) {
+  let out = res;
+  if (res && res.price && res.ref_live !== true) {
+    const q = await fetchLiveQuote().catch(() => null);
+    out = mergeLiveQuoteIntoPortfolio(res, q);
+  }
+  state.portfolio = out;
+  return out;
+}
 function startLiveQuote() {
   clearInterval(liveQuote.timer);
   liveQuote.timer = setInterval(() => {
@@ -2404,8 +2415,7 @@ function wirePortfolio(data) {
     if (!ok) return;
     submit.disabled = true;
     try {
-      const res = await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: state.pf.side === 'buy' ? 'buy' : 'sell', grams: Math.trunc(state.pf.grams), preview_ref_price: Math.trunc(pv.ref) }) });
-      state.portfolio = res;
+      const res = await adoptPortfolioPost(await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: state.pf.side === 'buy' ? 'buy' : 'sell', grams: Math.trunc(state.pf.grams), preview_ref_price: Math.trunc(pv.ref) }) }));
       toast(res.message || '주문이 체결되었습니다.', 'ok');
       renderTab('portfolio', res);
     } catch (e) {
@@ -2425,8 +2435,7 @@ function wirePortfolio(data) {
     if (!ok) return;
     sellAll.disabled = true;
     try {
-      const res = await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'sell_all', preview_ref_price: Math.trunc(data.price.ref) }) });
-      state.portfolio = res;
+      const res = await adoptPortfolioPost(await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'sell_all', preview_ref_price: Math.trunc(data.price.ref) }) }));
       toast(res.message || '전량 매도 완료.', 'ok');
       renderTab('portfolio', res);
     } catch (e) { await onWriteError(e); if (state.portfolio) renderTab('portfolio', state.portfolio); }
@@ -2435,8 +2444,7 @@ function wirePortfolio(data) {
   if (freeToggle) freeToggle.onchange = async () => {
     if (!(await ensureLogin('주문·계좌 설정은 로그인 후 가능합니다.'))) { freeToggle.checked = !freeToggle.checked; return; }
     try {
-      const res = await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'set_free_fill', value: freeToggle.checked }) });
-      state.portfolio = res;
+      const res = await adoptPortfolioPost(await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'set_free_fill', value: freeToggle.checked }) }));
       toast(res.message, 'ok');
       renderTab('portfolio', res);
     } catch (e) { freeToggle.checked = !freeToggle.checked; await onWriteError(e); }
@@ -2444,8 +2452,8 @@ function wirePortfolio(data) {
   const resetDaily = async () => {
     if (!(await ensureLogin('주문·계좌 설정은 로그인 후 가능합니다.'))) return;
     try {
-      const res = await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'reset_daily' }) });
-      state.portfolio = res; toast(res.message, 'ok'); renderTab('portfolio', res);
+      const res = await adoptPortfolioPost(await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'reset_daily' }) }));
+      toast(res.message, 'ok'); renderTab('portfolio', res);
     } catch (e) { await onWriteError(e); }
   };
   ['#pf-reset-daily', '#pf-reset-daily2'].forEach((sel) => { const el = $(sel); if (el) el.onclick = resetDaily; });
@@ -2455,8 +2463,8 @@ function wirePortfolio(data) {
     const ok = await confirmModal({ title: '계좌 초기화', body: `보유 금과 거래 내역을 모두 지우고 <b>${fmtWon(data.account.seed_krw)}</b> 시드로 되돌립니다. 계속할까요?`, confirmLabel: '초기화', danger: true });
     if (!ok) return;
     try {
-      const res = await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'reset' }) });
-      state.portfolio = res; state.pf.grams = 1; toast(res.message, 'ok'); renderTab('portfolio', res);
+      const res = await adoptPortfolioPost(await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'reset' }) }));
+      state.pf.grams = 1; toast(res.message, 'ok'); renderTab('portfolio', res);
     } catch (e) { await onWriteError(e); }
   };
   const seedApply = $('#pf-seed-apply');
@@ -2467,8 +2475,8 @@ function wirePortfolio(data) {
     const ok = await confirmModal({ title: '초기 시드 변경', body: `시드를 <b>${fmtWon(seed)}</b>으로 바꾸고 계좌를 초기화합니다(거래 내역 삭제). 계속할까요?`, confirmLabel: '적용', danger: true });
     if (!ok) return;
     try {
-      const res = await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'set_seed', seed_krw: seed }) });
-      state.portfolio = res; state.pf.grams = 1;
+      const res = await adoptPortfolioPost(await api('/api/portfolio', { method: 'POST', body: JSON.stringify({ action: 'set_seed', seed_krw: seed }) }));
+      state.pf.grams = 1;
       // v2.1.2/2.1.3 — 초기 시드가 바뀌면 데스크·자동매매·백테스트도 새 시드 기준으로 다시 계산되게 캐시를 비운다.
       invalidateSeedViews();
       syncBacktestSeed(res.account && res.account.seed_krw !== undefined ? res.account.seed_krw : seed);
@@ -2731,19 +2739,20 @@ function renderNews(data) {
   const c = data.counts || {};
   const nAll = Number(c.all) || 0, nPos = Number(c.pos) || 0, nNeu = Number(c.neu) || 0, nNeg = Number(c.neg) || 0;
   const nKo = Number(c.ko) || 0, nEn = Number(c.en) || 0;
-  // v2.2.0 — 뉴스 집계 기준 통일: 분포 바·감성 점수는 복합 스코어에 반영된 최신 80건(scored_window),
-  // 전체 누적 건수(total_count·counts·필터 칩)는 보조 표기로 분리한다.
+  // v2.2.1 — 문구 정합: scored_window 는 '최신 N건'이 아니라 마지막 채점 수집분(news_meta, 80건) 기준이다.
+  // 분포 바·감성 점수는 '채점 수집분 80건 기준'(짧은 자리 '채점 80건 기준'), 전체 누적 건수는 보조 표기로 분리한다.
   const sw = data.scored_window || null;
   const hasScored = !!(sw && Number(sw.count) > 0);
   const windowCount = hasScored ? Number(sw.count) : nAll;
   const dPos = hasScored ? Number(sw.pos) || 0 : nPos;
   const dNeu = hasScored ? Number(sw.neu) || 0 : nNeu;
   const dNeg = hasScored ? Number(sw.neg) || 0 : nNeg;
-  const windowLabel = `최신 ${fmtNum(windowCount)}건 기준`;
+  const windowFullLabel = (sw && sw.label) ? String(sw.label) : `채점 수집분 ${fmtNum(windowCount)}건 기준`;
+  const windowLabel = `채점 ${fmtNum(windowCount)}건 기준`;
   const distSegs = [[dPos, 'is-pos'], [dNeu, 'is-neu'], [dNeg, 'is-neg']]
     .filter(([v]) => v > 0)
     .map(([v, cls]) => `<i class="${cls}" style="flex:${v} 1 0"></i>`).join('');
-  const distLabel = `감성 분포 — ${windowLabel} · 호재 ${dPos}건 · 중립 ${dNeu}건 · 악재 ${dNeg}건`;
+  const distLabel = `감성 분포 — ${windowFullLabel} · 호재 ${dPos}건 · 중립 ${dNeu}건 · 악재 ${dNeg}건`;
   const collectedTxt = data.collected_at ? fmtDateTime(data.collected_at) : '';
   const [colDate, colTime] = collectedTxt ? collectedTxt.split(' ') : ['', ''];
   const hasScore = data.news_score !== null && data.news_score !== undefined;
@@ -2818,7 +2827,7 @@ function renderNews(data) {
         </div>
       </div>
       <div class="news-dist">
-        ${hasScored ? `<div class="news-dist-note" title="복합 스코어 반영 시점 집계 — ${windowLabel} · 호재 ${dPos} · 중립 ${dNeu} · 악재 ${dNeg} (전체 누적 ${fmtNum(nAll)}건)">복합 스코어 <b>35%</b> 반영 · ${windowLabel} · <span class="num">${esc(fmtDateTime(data.generated_at))}</span> 기준 · 전체 누적 <span class="num">${fmtNum(nAll)}</span>건</div>` : ''}
+        ${hasScored ? `<div class="news-dist-note" title="복합 스코어 반영 시점 집계 — ${windowFullLabel} · 호재 ${dPos} · 중립 ${dNeu} · 악재 ${dNeg} (전체 누적 ${fmtNum(nAll)}건)">복합 스코어 <b>35%</b> 반영 · ${windowFullLabel} · <span class="num">${esc(fmtDateTime(data.generated_at))}</span> 기준 · 전체 누적 <span class="num">${fmtNum(nAll)}</span>건</div>` : ''}
         <div class="news-dist-bar" role="img" aria-label="${distLabel}">${distSegs}</div>
         <div class="news-dist-legend" aria-hidden="true"><span class="lg-pos">호재 ${fmtNum(dPos)}</span><span class="lg-neu">중립 ${fmtNum(dNeu)}</span><span class="lg-neg">악재 ${fmtNum(dNeg)}</span></div>
       </div>

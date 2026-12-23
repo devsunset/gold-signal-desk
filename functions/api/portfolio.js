@@ -184,6 +184,33 @@ export async function onRequestPost(context) {
     let orderRefSource = refRow ? (refRow.source_kind || 'latest_quote') : null;
     let orderRefTime = refRow ? (refRow.price_as_of || refRow.quote_time || null) : null;
     let orderRefLive = false;
+    // v2.2.1 — 상태 변경 POST 응답 전체(주문·reset_daily·reset·set_seed·set_free_fill)가 같은 실시간 KRX 시세(buildQuote)를
+    // 기준가로 쓴다. 조회는 요청당 한 번만 하고, 실패 시에만 latest_quote·daily_prices 폴백(refRow)을 유지한다.
+    let liveResolved = false;
+    const resolveLiveRef = async () => {
+      if (liveResolved) return orderRefLive;
+      liveResolved = true;
+      try {
+        const fetchImpl = typeof context.fetchImpl === 'function' ? context.fetchImpl : fetch;
+        const q = await buildQuote(fetchImpl);
+        const liveRef = quoteToReference(q, refRow, now);
+        if (liveRef && Number(liveRef.price) > 0) {
+          orderRefRow = liveRef;
+          ref = Number(liveRef.price);
+          orderRefSource = (q && (q.source || q.price_kind)) || 'live_quote';
+          orderRefTime = (q && (q.krx_traded_at || q.fetched_at)) || liveRef.price_as_of || now;
+          orderRefLive = true;
+        }
+      } catch (e) { /* 실시간 시세 실패 → latest_quote 폴백 유지 */ }
+      return orderRefLive;
+    };
+    const refMeta = () => ({ ref_price: ref, ref_source: orderRefSource, ref_time: orderRefTime, ref_live: orderRefLive });
+    const postPayload = async () => {
+      await resolveLiveRef();
+      const fresh = await loadRaw(env, user);
+      // buildPayload 에 실시간 기준가를 넘겨 price.ref·손익분기·평가액이 모두 같은 기준가를 쓰게 한다.
+      return buildPayload({ ...fresh, ref: orderRefRow || fresh.ref });
+    };
 
     if (action === 'set_free_fill') {
       if (typeof body.value !== 'boolean') {
@@ -192,15 +219,13 @@ export async function onRequestPost(context) {
       const val = body.value ? 1 : 0;
       await env.DB.prepare('UPDATE user_manual_accounts SET free_fill=?, updated_at=? WHERE user_id=?').bind(val, now, userId).run();
       await logAdminAudit(env, request, 'PORTFOLIO_SET_FREE_FILL', `user=${user.username} free_fill=${val}`);
-      const fresh = await loadRaw(env, user);
-      return jsonResponse({ ...buildPayload(fresh), message: val ? '시뮬레이션 자유 체결을 켰습니다. 장외에도 현재 기준가로 즉시 체결됩니다.' : '시뮬레이션 자유 체결을 껐습니다. 평일 09:00~15:30 KST 장중에만 체결됩니다.' });
+      return jsonResponse({ ...(await postPayload()), ...refMeta(), message: val ? '시뮬레이션 자유 체결을 켰습니다. 장외에도 현재 기준가로 즉시 체결됩니다.' : '시뮬레이션 자유 체결을 껐습니다. 평일 09:00~15:30 KST 장중에만 체결됩니다.' });
     }
 
     if (action === 'reset_daily') {
       await env.DB.prepare('UPDATE user_manual_accounts SET last_trade_date=NULL, updated_at=? WHERE user_id=?').bind(now, userId).run();
       await logAdminAudit(env, request, 'PORTFOLIO_RESET_DAILY', `user=${user.username} 당일 매매 한도 리셋`);
-      const fresh = await loadRaw(env, user);
-      return jsonResponse({ ...buildPayload(fresh), message: '오늘 매매 한도를 리셋했습니다 (시뮬레이션). 다시 1회 체결할 수 있습니다.' });
+      return jsonResponse({ ...(await postPayload()), ...refMeta(), message: '오늘 매매 한도를 리셋했습니다 (시뮬레이션). 다시 1회 체결할 수 있습니다.' });
     }
 
     if (action === 'reset' || action === 'set_seed') {
@@ -224,9 +249,8 @@ export async function onRequestPost(context) {
         env.DB.prepare('DELETE FROM user_manual_trades WHERE user_id = ?').bind(userId),
       ]);
       await logAdminAudit(env, request, action === 'set_seed' ? 'PORTFOLIO_SET_SEED' : 'PORTFOLIO_RESET', `user=${user.username} seed=${seed}`);
-      const fresh = await loadRaw(env, user);
       return jsonResponse({
-        ...buildPayload(fresh),
+        ...(await postPayload()), ...refMeta(),
         message: action === 'set_seed'
           ? `초기 시드를 ${seed.toLocaleString('ko-KR')}원으로 설정하고 계좌를 초기화했습니다.`
           : `계좌를 초기화했습니다. (시드 ${seed.toLocaleString('ko-KR')}원 · 0g · 거래 0건)`,
@@ -257,18 +281,7 @@ export async function onRequestPost(context) {
         if (grams > 100000) return errorResponse('INVALID_GRAMS', '한 번에 100,000g 을 넘을 수 없습니다.', 400);
       }
       // v2.2.0 — /api/quote 와 같은 실시간 KRX 시세(buildQuote)로 체결 기준가를 잡는다(실패 시에만 latest_quote 폴백).
-      try {
-        const fetchImpl = typeof context.fetchImpl === 'function' ? context.fetchImpl : fetch;
-        const q = await buildQuote(fetchImpl);
-        const liveRef = quoteToReference(q, refRow, now);
-        if (liveRef && Number(liveRef.price) > 0) {
-          orderRefRow = liveRef;
-          ref = Number(liveRef.price);
-          orderRefSource = (q && (q.source || q.price_kind)) || 'live_quote';
-          orderRefTime = (q && (q.krx_traded_at || q.fetched_at)) || liveRef.price_as_of || now;
-          orderRefLive = true;
-        }
-      } catch (e) { /* 실시간 시세 실패 → latest_quote 폴백 유지 */ }
+      await resolveLiveRef();
       if (!ref) return errorResponse('NO_PRICE', '기준가 시세가 없어 주문할 수 없습니다.', 503);
       const { fill, slip } = slippageAdjust(ref, side, settings.slippage_enabled, settings.slippage_pct, settings.slippage_min_krw);
       const mode = ms.open ? '장중 체결' : '시뮬레이션 자유 체결';

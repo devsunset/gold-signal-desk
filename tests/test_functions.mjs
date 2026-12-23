@@ -1134,9 +1134,56 @@ section('v2.2.0 뉴스 집계 기준 통일(scored_window)');
            VALUES (1,'2026-12-22','2026-12-23T12:26:32+09:00',155900,-7.07,'{"count":5,"score":-7.07,"pos":1,"neg":1,"neu":3}')`);
   const r = await jsonOf(await news.onRequestGet({ env, request: req('/api/news', { method: 'GET' }) }));
   ok('scored_window = news_meta 분포(최신 5건 · 1/3/1) · total_count/counts = 전체 6건', r.status === 200 && r.j.total_count === 6 && r.j.counts.all === 6 && r.j.scored_window.count === 5 && r.j.scored_window.pos === 1 && r.j.scored_window.neu === 3 && r.j.scored_window.neg === 1 && r.j.scored_window.source === 'news_meta' && r.j.scored_window.as_of === '2026-12-23T12:26:32+09:00', JSON.stringify({ total: r.j.total_count, sw: r.j.scored_window }));
+  ok('v2.2.1 scored_window.label = 채점 수집분 5건 기준 (문구 정합)', r.j.scored_window.label === '채점 수집분 5건 기준', JSON.stringify(r.j.scored_window));
   db.exec('DELETE FROM market_signal');
   const r2 = await jsonOf(await news.onRequestGet({ env, request: req('/api/news', { method: 'GET' }) }));
   ok('news_meta 없음 → 최신 80건 이내 행으로 scored_window 폴백(6건 · 2/2/2)', r2.status === 200 && r2.j.scored_window.count === 6 && r2.j.scored_window.pos === 2 && r2.j.scored_window.neu === 2 && r2.j.scored_window.neg === 2 && r2.j.scored_window.source === 'latest_rows', JSON.stringify(r2.j.scored_window));
+  ok('v2.2.1 폴백 scored_window.label = 채점 수집분 6건 기준', r2.j.scored_window.label === '채점 수집분 6건 기준', JSON.stringify(r2.j.scored_window));
+  const appSrc = readFileSync(join(root, 'public/app.js'), 'utf8');
+  ok('v2.2.1 뉴스 탭 라벨: 최신 N건 기준 제거 → 채점 수집분/채점 N건 기준', !appSrc.includes('`최신 ${fmtNum(windowCount)}건 기준`') && appSrc.includes('`채점 수집분 ${fmtNum(windowCount)}건 기준`') && appSrc.includes('`채점 ${fmtNum(windowCount)}건 기준`'), 'app.js label');
+}
+
+// ---------------------------------------------------------------------------
+section('v2.2.1 상태 변경 POST 응답 기준가 = /api/quote 실시간 시세 (O-2)');
+{
+  const { env, db } = makeEnv();
+  const u = await reg(env, 'qa_v221_post_ref', 'pass1234', '포스트기준가');
+  db.exec(`INSERT OR REPLACE INTO latest_quote (id, price_krw, gold_usd, usdkrw, quote_time, source, source_label, krx_price, theory_price, premium_pct, fetched_at, updated_at)
+           VALUES (1, 155810, 3618.1, 1336.83, '2026-12-23T12:26:31+09:00', 'premarket', 'KRX 전일 종가 (장전 기준)', 155810, 155600, 0.135, '2026-12-23T12:26:31+09:00', '2026-12-23T12:26:31+09:00')`);
+  const naver = { closePrice: '155,240', marketStatus: 'OPEN', localTradedAt: '2026-12-23T15:03:54+09:00' };
+  const chart = (p) => ({ chart: { result: [{ meta: { regularMarketPrice: p } }] } });
+  const fetchLive = async (url) => {
+    if (String(url).includes('api.stock.naver.com/marketindex/metals/M04020000')) return new Response(JSON.stringify(naver), { status: 200 });
+    if (String(url).includes('GC%3DF')) return new Response(JSON.stringify(chart(3618.1)), { status: 200 });
+    if (String(url).includes('KRW%3DX')) return new Response(JSON.stringify(chart(1336.83)), { status: 200 });
+    return new Response('nope', { status: 404 });
+  };
+  const post = async (body, fetchImpl) => jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body, cookie: u.cookie }), ...(fetchImpl ? { fetchImpl } : {}) }));
+  const expectLive = (r) => r.status === 200 && r.j.price.ref === 155240 && r.j.ref_price === 155240 && r.j.ref_live === true && r.j.ref_source === 'naver_marketindex' && r.j.ref_time === '2026-12-23T15:03:54+09:00' && r.j.price.source_kind === 'intraday' && /실시간/.test(String(r.j.price.source_label || ''));
+
+  let r = await post({ action: 'reset_daily' }, fetchLive);
+  ok('reset_daily 응답 price.ref·ref_price = 실시간 155,240 (스냅샷 155,810 아님) · ref_live true · intraday', expectLive(r), JSON.stringify({ price: r.j.price, ref_price: r.j.ref_price, live: r.j.ref_live }));
+  ok('reset_daily 응답 손익분기·is_fallback 도 실시간 기준가(155,240) 기준', r.j.fees.break_even_price === roundTripBreakEven(155240, r.j.settings).break_even_ref && r.j.price.is_fallback === false && r.j.price.krx_price === 155240, JSON.stringify({ be: r.j.fees.break_even_price, p: r.j.price }));
+
+  r = await post({ action: 'set_free_fill', value: true }, fetchLive);
+  ok('set_free_fill 응답도 실시간 기준가 유지 (price.ref 155,240 · ref_live true · free_fill 1)', expectLive(r) && r.j.account.free_fill === 1, JSON.stringify({ ref: r.j.price.ref, live: r.j.ref_live, free: r.j.account && r.j.account.free_fill }));
+
+  r = await post({ action: 'set_seed', seed_krw: 30000000 }, fetchLive);
+  ok('set_seed 응답도 실시간 기준가 유지 (price.ref 155,240 · ref_live true · seed 30,000,000 · equity 30,000,000)', expectLive(r) && r.j.account.seed_krw === 30000000 && r.j.account.equity === 30000000 && r.j.fees.break_even_price === roundTripBreakEven(155240, r.j.settings).break_even_ref, JSON.stringify({ ref: r.j.price.ref, live: r.j.ref_live, eq: r.j.account && r.j.account.equity }));
+
+  r = await post({ action: 'reset' }, fetchLive);
+  ok('reset 응답도 실시간 기준가 유지 (price.ref 155,240 · ref_live true)', expectLive(r), JSON.stringify({ ref: r.j.price.ref, live: r.j.ref_live }));
+
+  // 실시간 시세 실패 → latest_quote 스냅샷(155,810) 폴백 · ref_live false
+  r = await post({ action: 'reset_daily' }, async () => new Response('down', { status: 503 }));
+  ok('실시간 시세 실패 시 reset_daily 도 latest_quote 폴백(155,810) · ref_live false · ref_source premarket', r.status === 200 && r.j.price.ref === 155810 && r.j.ref_price === 155810 && r.j.ref_live === false && r.j.ref_source === 'premarket' && r.j.price.source_kind === 'premarket', JSON.stringify({ ref: r.j.price.ref, meta: [r.j.ref_price, r.j.ref_source, r.j.ref_live] }));
+
+  // 주문 응답과 reset_daily 응답의 기준가 메타 형태가 같다
+  r = await post({ action: 'buy', grams: 1, preview_ref_price: 155240 }, fetchLive);
+  ok('buy 응답과 reset_daily 응답의 기준가 메타 동일(ref_price·ref_source·ref_time·ref_live)', r.status === 200 && r.j.ref_price === 155240 && r.j.ref_source === 'naver_marketindex' && r.j.ref_time === '2026-12-23T15:03:54+09:00' && r.j.ref_live === true && r.j.price.ref === 155240 && r.j.price_changed === false, JSON.stringify({ meta: [r.j.ref_price, r.j.ref_source, r.j.ref_time, r.j.ref_live], changed: r.j.price_changed }));
+
+  const appSrc = readFileSync(join(root, 'public/app.js'), 'utf8');
+  ok('v2.2.1 프론트: POST 응답은 adoptPortfolioPost 로 반영(ref_live 유지·폴백 시 /api/quote 재병합)', appSrc.includes('async function adoptPortfolioPost(res)') && appSrc.includes("if (res && res.price && res.ref_live !== true)") && (appSrc.match(/adoptPortfolioPost\(await api\('\/api\/portfolio'/g) || []).length === 6, 'adoptPortfolioPost count');
 }
 
 // ---------------------------------------------------------------------------
@@ -1167,7 +1214,7 @@ section('버전 · health');
 {
   const health = await import('../functions/api/health.js');
   const h = await jsonOf(await health.onRequestGet({ env: {} }));
-  ok('/api/health version 2.2.0', h.status === 200 && h.j.version === '2.2.0', JSON.stringify(h.j));
+  ok('/api/health version 2.2.1', h.status === 200 && h.j.version === '2.2.1', JSON.stringify(h.j));
 }
 
 console.log(`\n${passed} assertions passed${process.exitCode ? ' (with failures)' : ''}`);

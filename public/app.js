@@ -716,8 +716,11 @@ function timelineHTML(t) {
   };
   return `<ol class="steps">${stepperItems(t).map((s) => {
     const cls = `${s.st}${s.isCur ? ' current' : ''}${s.isPast ? ' missed' : ''}`;
+    const mark = s.st === 'done'
+      ? '<span class="step-check" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.6l4.2 4.2L19 6.8"/></svg></span>'
+      : '<span class="dot" aria-hidden="true"></span>';
     return `<li class="step ${cls}">
-      <div class="step-top"><span class="dot" aria-hidden="true"></span><span class="step-time num">${s.time}</span></div>
+      <div class="step-top">${mark}<span class="step-time num">${s.time}</span></div>
       <div class="step-name">${esc(s.short)}</div>
       <div class="step-desc">${esc(detail[s.key])}</div>
       <div class="step-state">${esc(s.badge)}</div>
@@ -854,18 +857,27 @@ function buildBacktestHistory(vm) {
   // vm.trades 는 이미 시간순(오래된→최신) 정렬
   return vm.trades.map((t, i) => histFromTrade({ ...t, id: t.id ?? i }, { prefix: 'bt', backtest: true }));
 }
+// v2.0.4: 전략×구분 두 축을 항상 'all' 기본값으로 정규화 — 누락·오타 키(예: side)가 들어와도 이력이 통째로 사라지지 않게 한다.
+function histFilterState(filt) {
+  return { strategy: (filt && filt.strategy) || 'all', kind: (filt && filt.kind) || 'all' };
+}
 function filterHistory(entries, filt) {
+  const f = histFilterState(filt);
   return entries.filter((e) => {
-    if (filt.strategy !== 'all' && e.strategy_id !== filt.strategy) return false;
-    if (filt.kind !== 'all' && e.kind !== filt.kind) return false;
+    if (f.strategy !== 'all' && e.strategy_id !== f.strategy) return false;
+    if (f.kind !== 'all' && e.kind !== f.kind) return false;
     return true;
   });
 }
 function historyFilterBarHTML(filt, entries, scope) {
-  const cnt = (v) => (v === 'all' ? entries.length : entries.filter((e) => (v === 'buy' || v === 'sell' || v === 'hold' || v === 'halt') ? e.kind === v : e.strategy_id === v).length);
-  const botChips = HIST_BOTS.map(([v, l]) => `<button class="fchip" type="button" data-hist-scope="${scope}" data-hist-bot="${v}" aria-pressed="${filt.strategy === v}">${esc(l)}${v === 'all' ? '' : ` <span class="num">${cnt(v)}</span>`}</button>`).join('');
-  const kindChips = HIST_KINDS.map(([v, l]) => `<button class="fchip" type="button" data-hist-scope="${scope}" data-hist-kind="${v}" aria-pressed="${filt.kind === v}">${esc(l)}${v === 'all' ? '' : ` <span class="num">${cnt(v)}</span>`}</button>`).join('');
-  return `<div class="filter-chips" role="group" aria-label="봇 필터">${botChips}</div><div class="filter-chips" role="group" aria-label="구분 필터">${kindChips}</div>`;
+  const f = histFilterState(filt);
+  // 건수 뱃지는 반대쪽 축의 현재 필터와의 교집합 기준 — 선택한 조합에서 실제로 보이는 건수와 일치한다.
+  const botCount = (v) => entries.filter((e) => (v === 'all' || e.strategy_id === v) && (f.kind === 'all' || e.kind === f.kind)).length;
+  const kindCount = (v) => entries.filter((e) => (f.strategy === 'all' || e.strategy_id === f.strategy) && (v === 'all' || e.kind === v)).length;
+  const chip = (attr, val, label, active, n) => `<button class="fchip" type="button" data-hist-scope="${scope}" ${attr}="${esc(val)}" aria-pressed="${active}"${n === 0 && !active ? ' data-empty="1"' : ''}>${esc(label)} <span class="num">${n}</span></button>`;
+  const botChips = HIST_BOTS.map(([v, l]) => chip('data-hist-bot', v, l, f.strategy === v, botCount(v))).join('');
+  const kindChips = HIST_KINDS.map(([v, l]) => chip('data-hist-kind', v, l, f.kind === v, kindCount(v))).join('');
+  return `<div class="filter-chips hist-bot-chips" role="group" aria-label="전략 필터">${botChips}</div><div class="filter-chips hist-kind-chips" role="group" aria-label="구분 필터">${kindChips}</div>`;
 }
 function historyTableHTML(entries, opts = {}) {
   if (!entries.length) return `<div class="tbl-empty">${esc(opts.empty || HIST_EMPTY)}</div>`;
@@ -1440,6 +1452,8 @@ function mergeLiveQuoteIntoPortfolio(data, q) {
   data.price.is_fallback = !!q.is_fallback;
   data.price.price_kind = q.price_kind || (q.is_fallback ? 'theoretical' : 'krx');
   if (q.source_label) data.price.source_label = q.source_label;
+  // 실시간 시세로 기준가를 갱신하면 배지도 '실시간 · KRX'로 바뀌도록 source_kind 를 맞춘다.
+  data.price.source_kind = /실시간/.test(String(q.source_label || '')) ? 'intraday' : (data.price.source_kind || 'premarket');
   data.price.price_as_of = q.fetched_at || null;
   data.price.price_as_of_is_date = false;
   try {
@@ -1704,23 +1718,33 @@ function renderForward(d) {
         <h1>자동매매 현황</h1>
         <p class="page-desc">${esc(p.start_date)} 개시 · 4개 전략 봇이 매일 자동으로 예측·체결·정산합니다.</p>
       </div>
-      <div class="page-facts">
-        <div class="page-fact"><span>진행</span><b class="num">${esc(p.day_label)} · ${p.trading_days_completed}거래일차</b></div>
-        <div class="page-fact"><span>현재 기준가</span><b class="num">${fmtNum(p.price)}원</b>${priceMeta ? `<span>${esc(priceMeta)}</span>` : ''}</div>
-        <div class="page-fact"><span>봇 시드</span><b class="num">각 10,000,000원</b></div>
-      </div>
     </header>
 
-    <div class="summary-bar">
-      <div class="summary-text">
-        <b>${p.status === 'waiting' ? `D+0 · 첫 장전 신호는 ${esc(`${nextPred}(${weekdayKo(nextPred)}) 08:30`)} 자동 확정` : `D+${p.trading_days_completed} 진행 중 · 예측 적중률 ${predStats.hit_rate_pct === null ? '평가 전' : `${predStats.hit_rate_pct}%`} (${predStats.hits}/${predStats.evaluated}건)`}</b>
-        <span>08:30 예측 → 09:40 체크 → 15:10 체결 → 15:45 정산 · 하루 최대 1회 · 슬리피지 반영</span>
+    <div class="stat-grid news-stat-grid fwd-stat-grid">
+      <div class="stat-card">
+        <div class="k">진행</div>
+        <div class="v num">${esc(p.day_label)}<span class="unit">· ${p.trading_days_completed}거래일차</span></div>
+        <div class="s num">${p.status === 'waiting' ? `첫 장전 신호 ${esc(nextPred)}(${esc(weekdayKo(nextPred))}) 08:30` : `예측 적중률 ${predStats.hit_rate_pct === null ? '평가 전' : `${predStats.hit_rate_pct}%`} (${predStats.hits}/${predStats.evaluated}건)`}</div>
       </div>
-      <span class="auto-banner"><i class="dot" aria-hidden="true"></i>자동 실행</span>
+      <div class="stat-card">
+        <div class="k">KRX 기준가</div>
+        <div class="v num">${fmtNum(p.price)}<span class="unit">원/g</span></div>
+        <div class="s">${priceMeta ? esc(priceMeta) : '실제 체결가 기준'}</div>
+      </div>
+      <div class="stat-card">
+        <div class="k">봇 시드</div>
+        <div class="v num">각 ${fmtNum(10000000)}<span class="unit">원</span></div>
+        <div class="s">4개 전략 봇 · 동일 시드</div>
+      </div>
+      <div class="stat-card fwd-run-card">
+        <div class="k">운용 상태</div>
+        <div class="v fwd-run"><i class="dot" aria-hidden="true"></i>자동 실행</div>
+        <div class="s">하루 4단계 · 08:30 → 15:45</div>
+      </div>
     </div>
 
     <section class="card compact">
-      <div class="card-head"><h2 class="card-title">오늘의 자동매매</h2><span class="card-meta">${esc(d.today.date)} (${weekdayKo(d.today.date)})</span></div>
+      <div class="card-head hist-head"><h2 class="card-title">오늘의 자동매매</h2><span class="card-meta">${esc(d.today.date)} (${weekdayKo(d.today.date)})</span></div>
       ${timelineHTML(todayObj)}
       <div class="countdown"></div>
     </section>
@@ -1744,7 +1768,7 @@ function renderForward(d) {
     </section>
 
     <section class="card" id="auto-history">
-      <div class="card-head"><h2 class="card-title">자동매매 이력</h2><span class="card-meta">체결 ${d.trades.length}건 · 관망·보류·정지 포함</span></div>
+      <div class="card-head hist-head"><h2 class="card-title">자동매매 이력</h2><span class="card-meta">체결 ${d.trades.length}건 · 관망·보류·정지 포함</span></div>
       <div id="auto-history-filters" class="filter-bar">${fwdHistAll.length ? historyFilterBarHTML(state.fwdFilter, fwdHistAll, 'fwd') : ''}</div>
       <div id="auto-history-body">${historyBodyHTML(fwdHistAll, state.fwdFilter, { ariaLabel: '자동매매 이력 표' })}</div>
       ${d.trades.some((t) => t.timing === 'delayed') ? '<div class="inline-note">일부 체결에 <b>지연 체결</b> 표시 — 장마감 이후 체결된 경우입니다.</div>' : ''}
@@ -1888,6 +1912,7 @@ function renderPortfolioGate(data) {
   const asOfRaw = data.price.price_as_of || data.price.as_of_date;
   const asOfIsDate = data.price.price_as_of === undefined ? true : !!data.price.price_as_of_is_date;
   const asOf = asOfIsDate ? `${esc(fmtDateFull(asOfRaw))} 기준` : `기준 ${esc(fmtTimeHM(asOfRaw))} KST`;
+  const liveNow = !data.price.is_fallback && (data.price.source_kind === 'intraday' || /실시간/.test(String(data.price.source_label || '')));
   return `<section class="page">
     <header class="page-head">
       <div>
@@ -1900,22 +1925,38 @@ function renderPortfolioGate(data) {
     <div class="order-grid">
       <section class="card">
         <div class="price-strip">
-          <div><div class="k">주문 기준가 · ${esc(data.price.source_label || '')} (${asOf})</div><div class="big num">${fmtNum(data.price.ref)}<span class="unit">원/g</span></div></div>
+          <div class="price-strip-main">
+            <div class="k">주문 기준가 · ${esc(data.price.source_label || '')} (${asOf})</div>
+            <div class="price-line">
+              <div class="big num">${fmtNum(data.price.ref)}<span class="unit">원/g</span></div>
+              ${data.price.is_fallback
+                ? '<span class="live-badge is-fallback">이론가</span>'
+                : (liveNow
+                  ? '<span class="live-badge is-live"><i class="dot" aria-hidden="true"></i>실시간 · KRX</span>'
+                  : '<span class="live-badge is-ref">KRX · 실제 체결가</span>')}
+            </div>
+          </div>
         </div>
         <div class="card-head" style="margin-bottom:10px"><h2 class="card-title">참고 시세 · 수수료</h2></div>
         <div class="kv-list acct-kv">
           <div class="kv-row"><span class="k">수수료 (매수/매도)</span><span class="v num">각 0.22% · 왕복 0.44%</span></div>
           <div class="kv-row"><span class="k">슬리피지</span><span class="v num">${data.settings.slippage_enabled ? `${data.settings.slippage_pct}% · 최소 ${data.settings.slippage_min_krw}원` : 'OFF'}</span></div>
-          <div class="kv-row"><span class="k">손익분기 매도 기준가</span><span class="v num"><span class="nowrap">${be ? `${fmtNum(be.price)}원` : '—'}</span><small>현재 기준가 1g 매수 → 매도 기준</small></span></div>
-          <div class="kv-row"><span class="k">손익분기 상승률</span><span class="v num">${be ? `약 ${Number(be.risePct) >= 0 ? '+' : ''}${Number(be.risePct).toFixed(2)}%` : '—'}</span></div>
+          <div class="kv-row be-row"><span class="k">손익분기 매도 기준가</span><span class="v num"><span class="nowrap be-price">${be ? `${fmtNum(be.price)}원` : '—'}</span><small>현재 기준가 1g 매수 → 매도 기준</small></span></div>
+          <div class="kv-row be-rise-row"><span class="k">손익분기 상승률</span><span class="v num"><b class="be-rise">${be ? `약 ${Number(be.risePct) >= 0 ? '+' : ''}${Number(be.risePct).toFixed(2)}%` : '—'}</b></span></div>
         </div>
       </section>
 
       <section class="card login-gate-card">
-        <div class="card-head"><h2 class="card-title">내 모의 계좌</h2></div>
-        <div class="btn-row mt">
-          <button class="btn btn-primary" data-open-auth="login" type="button">로그인</button>
-          <button class="btn" data-open-auth="register" type="button">회원가입</button>
+        <div class="login-gate-inner">
+          <div class="login-gate-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="6.5" width="17" height="13" rx="2.5"/><path d="M3.5 10.5h17"/><path d="M8 6.5V4.8A1.8 1.8 0 0 1 9.8 3h4.4A1.8 1.8 0 0 1 16 4.8v1.7"/><circle cx="16.4" cy="14.5" r="1.2" fill="currentColor" stroke="none"/></svg>
+          </div>
+          <h2 class="login-gate-title">내 모의 계좌</h2>
+          <div class="login-gate-spec">기본 1,000만 원 · 시드 직접 설정</div>
+          <div class="login-gate-actions">
+            <button class="btn btn-primary" data-open-auth="login" type="button">로그인</button>
+            <button class="btn" data-open-auth="register" type="button">회원가입</button>
+          </div>
         </div>
       </section>
     </div>
@@ -2299,7 +2340,7 @@ function btResultsInnerHTML(result, data) {
     <details class="fold"><summary>누적 지불 수수료 비교</summary><div class="fold-body">${feeBarsHTML(resultsById)}</div></details>
   </section>
   <section class="card" id="bt-history">
-    <div class="card-head"><h2 class="card-title">과거 참고 체결 이력</h2><span class="card-meta">${btHistAll.length}건 · 시간순(오래된→최신)</span></div>
+    <div class="card-head hist-head"><h2 class="card-title">과거 참고 체결 이력</h2><span class="card-meta">${btHistAll.length}건 · 시간순(오래된→최신)</span></div>
     <div id="bt-history-filters" class="filter-bar">${historyFilterBarHTML(state.btFilter, btHistAll, 'bt')}</div>
     <div id="bt-history-body">${historyBodyHTML(btHistAll, state.btFilter, { ariaLabel: '과거 참고 체결 이력 표' })}</div>
   </section>`;
@@ -2398,7 +2439,7 @@ function wireBacktest(data) {
   if (reset) reset.onclick = () => {
     state.btParams = btDefaultParams(data);
     state.btResult = btRun(data, state.btParams);
-    state.btFilter = { strategy: 'all', side: 'all' };
+    state.btFilter = { strategy: 'all', kind: 'all' };
     renderTab('backtest', data);
   };
   wireBtResultControls(data);

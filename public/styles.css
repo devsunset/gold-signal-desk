@@ -1,4 +1,4 @@
-/* GOLD SIGNAL DESK — v2.0.3 오리지널 데스크 + 자체 로그인 + 뉴스 감성 아이콘 배지
+/* GOLD SIGNAL DESK — v2.0.4 오리지널 데스크 + 자체 로그인 + 뉴스 감성 아이콘 배지
    밝고 큰 글씨의 라이트 톤(#F6F7F9 배경 · #FFFFFF 카드 · #191F28 차콜 텍스트) + 다크 모드
    구조: 1) 시세 히어로 카드  2) 판단·일정 게이지/스테퍼  3) 봇·안전장치 보드
          4) 최근 자동매매 · 금 뉴스 2단  5) 하단 아코디언 — 데스크톱 2단(1120px) */
@@ -184,6 +184,8 @@ p { margin: 0; }
 .card-title .title-sub { font-size: 14px; font-weight: 600; color: var(--faint); letter-spacing: -0.01em; }
 .card-meta { font-size: 13.5px; color: var(--faint); font-weight: 500; }
 .card-head .text-link { margin-left: auto; }
+.card-head.hist-head { justify-content: space-between; }
+.card-head.hist-head .card-meta { margin-left: auto; text-align: right; }
 .text-link {
   background: none; border: none; padding: 4px 0; font-size: 14px; font-weight: 700; color: var(--muted);
   text-decoration: none; white-space: nowrap; line-height: 1.4;
@@ -424,8 +426,12 @@ p { margin: 0; }
 
 /* ---------- 4-step timeline (forward tab) ---------- */
 .steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-.step { display: flex; flex-direction: column; gap: 3px; min-width: 0; background: var(--bg-sub); border-radius: 12px; padding: 12px 13px; border-top: 2px solid var(--line-strong); }
-.step.done { border-top-color: var(--ok); }
+.step { display: flex; flex-direction: column; gap: 3px; min-width: 0; background: var(--bg-sub); border-radius: 12px; padding: 12px 13px; border: 1px solid var(--line-soft); border-top: 2px solid var(--line-strong); }
+.step.done { background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 28%, var(--line-soft)); border-top-color: var(--ok); }
+[data-theme="dark"] .step.done { border-color: color-mix(in srgb, var(--ok) 34%, var(--line)); }
+.step-check { width: 18px; height: 18px; border-radius: 50%; background: var(--ok); color: #fff; display: inline-flex; align-items: center; justify-content: center; flex: none; }
+[data-theme="dark"] .step-check { color: #0d1117; }
+.step-check svg { width: 11px; height: 11px; display: block; }
 .step.overheated { border-top-color: var(--warn); }
 .step.no_trade { border-top-color: var(--muted); }
 .step-top { display: flex; align-items: center; gap: 7px; }
@@ -439,7 +445,7 @@ p { margin: 0; }
 .step.overheated .step-top .dot { background: var(--warn); }
 .step.no_trade .step-state { color: var(--muted); }
 .step.pending .step-top .dot { background: var(--line-strong); }
-.step.current { border-top-color: var(--gold); }
+.step.current { background: color-mix(in srgb, var(--gold-soft) 72%, var(--card)); border-color: color-mix(in srgb, var(--gold) 62%, var(--line)); border-top-color: var(--gold); box-shadow: 0 0 0 3px color-mix(in srgb, var(--gold) 14%, transparent); }
 .step.current .step-state { color: var(--gold-ink); }
 .step.current .step-top .dot { background: var(--gold); }
 .step.missed .step-top .dot { background: var(--line-strong); box-shadow: inset 0 0 0 2px var(--bg-sub); }
@@ -635,8 +641,12 @@ select { padding-right: 10px; }
 .fchip[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--card); }
 .fchip .num { color: var(--faint); margin-left: 3px; }
 .fchip[aria-pressed="true"] .num { color: inherit; opacity: 0.8; }
-.filter-bar { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
-.filter-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.fchip[data-empty="1"]:not([aria-pressed="true"]) { color: var(--faint); }
+/* v2.0.4: 이력 필터 바 — 데스크톱 한 줄 좌(전략)·우(구분) 양끝 정렬 + 아래 얇은 구분선, 모바일 2줄 스택 */
+.filter-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; margin-bottom: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--line-soft); }
+.filter-bar:empty { display: none; }
+.filter-chips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.hist-kind-chips { margin-left: auto; }
 
 /* ---------- Tables ---------- */
 .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
@@ -714,6 +724,14 @@ input[type="range"] { width: 100%; accent-color: var(--ink); height: 28px; }
 .price-strip .k { font-size: 14px; color: var(--muted); }
 .price-strip .big { font-size: 30px; font-weight: 800; letter-spacing: -0.03em; }
 .price-strip .big .unit { font-size: 15px; font-weight: 700; color: var(--ink-2); }
+.price-strip-main { min-width: 0; }
+.price-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 2px; }
+.live-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 800; padding: 3px 9px; border-radius: 999px; line-height: 1.35; white-space: nowrap; border: 1px solid transparent; }
+.live-badge .dot { width: 6px; height: 6px; }
+.live-badge.is-live { background: var(--gold-soft); color: var(--gold-ink); border-color: color-mix(in srgb, var(--gold) 40%, var(--line)); }
+.live-badge.is-live .dot { background: var(--gold); }
+.live-badge.is-ref { background: var(--gray-soft); color: var(--ink-2); border-color: var(--line); }
+.live-badge.is-fallback { background: var(--warn-soft); color: var(--warn-ink); border-color: color-mix(in srgb, var(--warn) 35%, var(--line)); }
 .seg { display: inline-flex; background: var(--bg-sub); border-radius: 10px; padding: 3px; gap: 2px; }
 .seg button { border: none; background: transparent; border-radius: 8px; padding: 8px 18px; min-height: 40px; font-size: 15px; font-weight: 800; color: var(--muted); }
 .seg button[aria-pressed="true"] { background: var(--card); color: var(--ink); box-shadow: var(--shadow); }
@@ -744,6 +762,13 @@ input[type="range"] { width: 100%; accent-color: var(--ink); height: 28px; }
 .kv-row .v { font-weight: 700; text-align: right; }
 .kv-row .v .nowrap { display: inline-block; }
 .kv-row .v small { display: block; font-size: 13px; font-weight: 500; color: var(--faint); margin-top: 2px; line-height: 1.4; }
+/* v2.0.4: 손익분기 2행 강조 — 골드 소프트 박스 + 골드 볼드 기준가 + 상승률 컬러 */
+.kv-row.be-row { align-items: center; margin-top: 4px; padding: 10px 12px; background: var(--gold-soft); border-radius: 10px 10px 0 0; border-bottom: 1px solid color-mix(in srgb, var(--gold) 28%, var(--line-soft)); }
+.kv-row.be-rise-row { align-items: center; padding: 9px 12px; background: var(--gold-soft); border-radius: 0 0 10px 10px; border-bottom: none; margin-bottom: 4px; }
+.be-price { color: var(--gold-ink); font-weight: 800; font-size: 16px; }
+.be-rise { font-weight: 800; color: var(--up-ink); font-size: 15px; }
+.fwd-stat-grid .stat-card .v.fwd-run { display: inline-flex; align-items: center; gap: 7px; }
+.fwd-run .dot { width: 9px; height: 9px; background: var(--ok); }
 
 /* 수동매매 거래 내역 — 날짜·숫자·구분이 글자 단위로 쪼개지지 않도록 셀 줄바꿈 금지 + 가로 스크롤 */
 .pf-trades-wrap { margin-top: 2px; }
@@ -916,7 +941,14 @@ details.fold .fold-body { margin-top: 8px; font-size: 14px; color: var(--muted);
 .auth-modal .field .hint { display: block; margin-top: 5px; }
 .auth-user-btn { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .auth-user-btn .auth-name { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
-.login-gate-card { display: flex; flex-direction: column; justify-content: center; }
+.login-gate-card { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 28px 22px; }
+.login-gate-inner { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 14px; width: 100%; max-width: 340px; }
+.login-gate-icon { width: 48px; height: 48px; border-radius: 14px; background: var(--gold-soft); color: var(--gold-ink); display: flex; align-items: center; justify-content: center; flex: none; border: 1px solid color-mix(in srgb, var(--gold) 36%, var(--line)); }
+.login-gate-icon svg { width: 26px; height: 26px; display: block; }
+.login-gate-title { font-size: 21px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.25; }
+.login-gate-spec { font-size: 13px; font-weight: 700; color: var(--muted); background: var(--bg-sub); border: 1px solid var(--line-soft); border-radius: 999px; padding: 4px 12px; white-space: nowrap; }
+.login-gate-actions { display: flex; gap: 8px; width: 100%; margin-top: 2px; }
+.login-gate-actions .btn { flex: 1 1 0; min-height: 44px; height: 44px; padding: 0 14px; }
 .login-gate-text { font-size: 15px; color: var(--muted); line-height: 1.65; margin: 0; }
 .login-gate-text b { color: var(--ink); }
 .my-paused-note { color: var(--warn-ink) !important; font-weight: 600; }
@@ -949,6 +981,8 @@ details.fold .fold-body { margin-top: 8px; font-size: 14px; color: var(--muted);
   .news-stat-grid .stat-card .v { font-size: 21px; }
   .nd-card .nd-v { font-size: 16px; gap: 2px 10px; }
   .news-filter-top { flex-direction: column; align-items: stretch; gap: 8px; }
+  .filter-bar { flex-direction: column; align-items: stretch; gap: 8px; }
+  .hist-kind-chips { margin-left: 0; }
   .news-dist { flex-wrap: wrap; gap: 8px 10px; }
   .news-dist-note { flex: 1 1 100%; white-space: normal; }
   .news-dist-bar { flex: 1 1 80px; min-width: 0; }

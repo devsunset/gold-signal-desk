@@ -804,7 +804,7 @@ section('버전 · health');
 {
   const health = await import('../functions/api/health.js');
   const h = await jsonOf(await health.onRequestGet({ env: {} }));
-  ok('/api/health version 2.0.3', h.status === 200 && h.j.version === '2.0.3', JSON.stringify(h.j));
+  ok('/api/health version 2.0.4', h.status === 200 && h.j.version === '2.0.4', JSON.stringify(h.j));
 }
 
 console.log(`\n${passed} assertions passed${process.exitCode ? ' (with failures)' : ''}`);

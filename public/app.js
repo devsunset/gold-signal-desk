@@ -582,6 +582,28 @@ function tickClock() {
     if (!ne) { cd.innerHTML = ''; return; }
     cd.innerHTML = `다음 자동 실행 <b>${esc(ne.ev.short)}</b> ${ne.ev.time}(${ne.dateStr})까지 <b>${leftTxt}</b>`;
   });
+  // v2.0.5 — 자동매매 현황 '오늘의 자동매매' 카운트다운 바: 매초 타이머·진행률만 갱신(구조는 timelineHTML 이 그린다)
+  const tlCd = $('#tl-countdown');
+  if (tlCd) {
+    const timer = $('.js-tl-timer', tlCd);
+    const target = $('.js-tl-target', tlCd);
+    if (timer) timer.textContent = ne ? leftTxt : '--:--:--';
+    if (target) {
+      const sig = ne ? `${ne.ev.key}|${ne.ev.time}|${ne.dateStr}` : '';
+      if (target.dataset.sig !== sig) {
+        target.dataset.sig = sig;
+        target.innerHTML = ne
+          ? `<b>${esc(ne.ev.short)}</b> <span class="num">${esc(ne.ev.time)}</span><span class="tl-cd-date num">(${esc(ne.dateStr)})</span>`
+          : '거래일 일정 대기';
+      }
+    }
+    const pct = todayTimelinePct(now);
+    const pctTxt = pct.toFixed(1);
+    const fill = $('.js-tl-progress', tlCd);
+    if (fill && fill.dataset.pct !== pctTxt) { fill.style.width = `${pctTxt}%`; fill.dataset.pct = pctTxt; }
+    const bar = $('.tl-progress', tlCd);
+    if (bar) bar.setAttribute('aria-valuenow', String(Math.round(pct)));
+  }
   $$('.js-next-run').forEach((el) => {
     if (!ne) { el.innerHTML = '<div class="mini-title">실행 일정 대기</div><div class="mini-sub">거래일 기준</div>'; return; }
     el.innerHTML = `<div class="mini-title"><span class="num">${ne.ev.time}</span> ${esc(ne.ev.short)}</div><div class="mini-sub num">${leftTxt} 남음</div>`;
@@ -698,6 +720,45 @@ function stepperItems(t, now = new Date()) {
     return { ...s, st, isCur, isPast, badge };
   });
 }
+/**
+ * 오늘 자동매매 경과율(%) — 08:30(장전 예측)~15:45(종가 정산) KST 기준.
+ * 자동매매 현황 '오늘의 자동매매' 하단 카운트다운 바의 얇은 골드 진행률 바에 쓴다.
+ */
+function todayTimelinePct(now = new Date()) {
+  const p = kstPartsOf(now);
+  const ds = `${p.y}-${pad2(p.m)}-${pad2(p.d)}`;
+  if (!isTradingDate(ds)) return 0;
+  const mins = p.hh * 60 + p.mm + p.ss / 60;
+  const start = 8 * 60 + 30;
+  const end = 15 * 60 + 45;
+  if (mins <= start) return 0;
+  if (mins >= end) return 100;
+  return ((mins - start) / (end - start)) * 100;
+}
+/**
+ * 오늘의 자동매매 타임라인 하단 카운트다운 바 모델 — tickClock() 이 1초마다 타이머·진행률만 갱신한다.
+ * (구조는 timelineHTML() 이 한 번 그리고, 여기서는 텍스트·너비만 바꿔 펄스 애니메이션이 끊기지 않게 한다.)
+ */
+function timelineCountdownModel(now = new Date(), todayState = null) {
+  const ne = nextStep(now, todayState);
+  return {
+    ne,
+    leftTxt: ne ? fmtRemain(ne.diffMs) : '--:--:--',
+    targetHTML: ne
+      ? `<b>${esc(ne.ev.short)}</b> <span class="num">${esc(ne.ev.time)}</span><span class="tl-cd-date num">(${esc(ne.dateStr)})</span>`
+      : '거래일 일정 대기',
+    sig: ne ? `${ne.ev.key}|${ne.ev.time}|${ne.dateStr}` : '',
+    pct: todayTimelinePct(now),
+  };
+}
+
+const TL_CHECK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.6l4.2 4.2L19 6.8"/></svg>';
+
+/**
+ * v2.0.5 — 자동매매 현황 '오늘의 자동매매' 4단계 타임라인.
+ * 카드 위 가로 트랙(데스크톱) / 좌측 세로 트랙(모바일) 위에 단계별 원형 노드를 두고,
+ * 완료 구간까지 연결선을 컬러로 채운다. 하단에는 다음 실행 카운트다운 바 + 경과율 진행률 바를 붙인다.
+ */
 function timelineHTML(t) {
   const phases = t.phases || {};
   const pred = t.prediction;
@@ -714,18 +775,42 @@ function timelineHTML(t) {
     trade: phases.trade === 'done' ? `${tradesToday}건 체결` : phases.trade === 'no_trade' ? '매매 없음 (관망)' : '하루 최대 1회',
     settle: phases.settle === 'done' ? '스냅샷 · 적중 정산' : '종가 자산 스냅샷',
   };
-  return `<ol class="steps">${stepperItems(t).map((s) => {
+  const cd = timelineCountdownModel(new Date(), { date: t.date, phases });
+  const steps = stepperItems(t).map((s) => {
     const cls = `${s.st}${s.isCur ? ' current' : ''}${s.isPast ? ' missed' : ''}`;
-    const mark = s.st === 'done'
-      ? '<span class="step-check" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.6l4.2 4.2L19 6.8"/></svg></span>'
-      : '<span class="dot" aria-hidden="true"></span>';
-    return `<li class="step ${cls}">
-      <div class="step-top">${mark}<span class="step-time num">${s.time}</span></div>
-      <div class="step-name">${esc(s.short)}</div>
-      <div class="step-desc">${esc(detail[s.key])}</div>
-      <div class="step-state">${esc(s.badge)}</div>
+    const pillCls = s.isCur ? 'current'
+      : s.isPast ? 'missed'
+        : s.st === 'done' ? 'done'
+          : s.st === 'overheated' ? 'warn'
+            : s.st === 'no_trade' ? 'muted' : 'pending';
+    let mark;
+    if (s.st === 'done') mark = `<span class="tl-node-mark">${TL_CHECK_SVG}</span>`;
+    else if (s.st === 'overheated') mark = '<span class="tl-node-mark" aria-hidden="true">!</span>';
+    else if (s.st === 'no_trade') mark = '<span class="tl-node-mark" aria-hidden="true">–</span>';
+    else mark = '<span class="tl-node-dot"></span>';
+    return `<li class="tl-step ${cls}" data-step-key="${s.key}" title="${esc(s.label)} — ${esc(s.desc)}">
+      <div class="tl-rail" aria-hidden="true"><span class="tl-node">${mark}</span></div>
+      <div class="tl-card">
+        <div class="tl-card-top"><span class="tl-time num">${s.time}</span><span class="tl-pill ${pillCls}">${esc(s.badge)}</span></div>
+        <div class="tl-name">${esc(STEP_NAMES[s.key] || s.short)}</div>
+        <div class="tl-desc">${esc(detail[s.key])}</div>
+      </div>
     </li>`;
-  }).join('')}</ol>`;
+  }).join('');
+  return `<div class="tl">
+    <ol class="tl-steps" aria-label="오늘의 자동매매 4단계 타임라인">${steps}</ol>
+    <div class="tl-countdown" id="tl-countdown" aria-label="다음 자동 실행 카운트다운">
+      <div class="tl-cd-main">
+        <div class="tl-cd-text">
+          <span class="tl-cd-label"><i class="tl-cd-ping" aria-hidden="true"></i>다음 자동 실행</span>
+          <span class="tl-cd-sep" aria-hidden="true">·</span>
+          <span class="tl-cd-target js-tl-target" data-sig="${esc(cd.sig)}">${cd.targetHTML}</span>
+        </div>
+        <span class="tl-cd-timer num js-tl-timer">${esc(cd.leftTxt)}</span>
+      </div>
+      <div class="tl-progress" role="progressbar" aria-label="오늘 자동매매 경과율 (08:30~15:45)" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(cd.pct)}"><i class="js-tl-progress" style="width:${cd.pct.toFixed(1)}%"></i></div>
+    </div>
+  </div>`;
 }
 
 function predResultBadge(p) {
@@ -1743,10 +1828,9 @@ function renderForward(d) {
       </div>
     </div>
 
-    <section class="card compact">
+    <section class="card compact" id="today-timeline">
       <div class="card-head hist-head"><h2 class="card-title">오늘의 자동매매</h2><span class="card-meta">${esc(d.today.date)} (${weekdayKo(d.today.date)})</span></div>
       ${timelineHTML(todayObj)}
-      <div class="countdown"></div>
     </section>
 
     <section class="card">

@@ -2662,6 +2662,166 @@ function btResultsInnerHTML(result, data) {
   </section>`;
 }
 
+// v2.2.6 — 백테스트 '서킷 발동 후 자동 재개' 커스텀 드롭다운 (OS 네이티브 select 팝업 교체)
+// 옵션 값·라벨 4종은 기존 resumeOpts 그대로다. 문서(document) 리스너는 bindBtSelectGlobal()에서 한 번만 등록한다.
+const BT_RESUME_OPTS = [[0, '재개 안 함 (기간 끝까지 정지)'], [5, '5거래일 냉각 후 재개'], [10, '10거래일 냉각 후 재개 (기본)'], [20, '20거래일 냉각 후 재개']];
+const BT_SELECT_ARROW = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3.5 6 8 10.5 12.5 6"/></svg>';
+const BT_SELECT_CHECK = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 8.4 6.6 12 13 4.6"/></svg>';
+let btSelectDocBound = false;
+let btSelectActiveIndex = -1;
+
+function btResumeLabel(value) {
+  const hit = BT_RESUME_OPTS.find(([v]) => Number(v) === Number(value));
+  return hit ? hit[1] : BT_RESUME_OPTS[2][1];
+}
+
+function btResumeSelectHTML(current, opts = BT_RESUME_OPTS) {
+  const cur = Number(current);
+  return `<div class="gsd-select" id="bt-resume-select" data-value="${cur}">
+    <button class="gsd-select-trigger" id="bt-resume" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="bt-resume-menu" aria-labelledby="bt-resume-label bt-resume-value">
+      <span class="gsd-select-value" id="bt-resume-value">${esc(btResumeLabel(cur))}</span>
+      <span class="gsd-select-arrow" aria-hidden="true">${BT_SELECT_ARROW}</span>
+    </button>
+    <ul class="gsd-select-menu" id="bt-resume-menu" role="listbox" aria-labelledby="bt-resume-label" tabindex="-1" hidden>
+      ${opts.map(([v, l]) => {
+        const sel = Number(v) === cur;
+        return `<li class="gsd-select-option${sel ? ' is-selected' : ''}" id="bt-resume-opt-${v}" role="option" data-value="${v}" aria-selected="${sel}" tabindex="-1"><span class="gsd-select-opt-label">${esc(l)}</span><span class="gsd-select-check" aria-hidden="true">${BT_SELECT_CHECK}</span></li>`;
+      }).join('')}
+    </ul>
+  </div>`;
+}
+
+function btSelectParts() {
+  const wrap = $('#bt-resume-select');
+  if (!wrap) return null;
+  const trigger = $('.gsd-select-trigger', wrap);
+  const menu = $('.gsd-select-menu', wrap);
+  if (!trigger || !menu) return null;
+  return { wrap, trigger, menu, value: $('.gsd-select-value', wrap), options: $$('.gsd-select-option', menu) };
+}
+
+function btSelectSetActive(parts, index, { focus = false } = {}) {
+  const n = parts.options.length;
+  if (!n) return;
+  const i = ((index % n) + n) % n;
+  btSelectActiveIndex = i;
+  parts.options.forEach((o, k) => o.classList.toggle('is-active', k === i));
+  if (focus) parts.options[i].focus({ preventScroll: true });
+}
+
+function btSelectOpen(parts) {
+  const cur = Number(parts.wrap.dataset.value);
+  const idx = parts.options.findIndex((o) => Number(o.dataset.value) === cur);
+  parts.menu.hidden = false;
+  parts.wrap.classList.add('is-open');
+  parts.trigger.setAttribute('aria-expanded', 'true');
+  btSelectSetActive(parts, idx >= 0 ? idx : 0, { focus: true });
+}
+
+function btSelectClose({ focusTrigger = false } = {}) {
+  const parts = btSelectParts();
+  if (!parts) return;
+  const wasOpen = !parts.menu.hidden;
+  parts.menu.hidden = true;
+  parts.wrap.classList.remove('is-open');
+  parts.trigger.setAttribute('aria-expanded', 'false');
+  parts.options.forEach((o) => o.classList.remove('is-active'));
+  btSelectActiveIndex = -1;
+  if (wasOpen && focusTrigger) parts.trigger.focus({ preventScroll: true });
+}
+
+/** 트리거 라벨·선택(체크) 상태를 값에 맞춰 동기화한다. 기본값으로 초기화 때도 호출한다. */
+function updateBtResumeSelect(value) {
+  const parts = btSelectParts();
+  if (!parts) return;
+  const v = Number(value);
+  parts.wrap.dataset.value = String(v);
+  if (parts.value) parts.value.textContent = btResumeLabel(v);
+  parts.options.forEach((o) => {
+    const on = Number(o.dataset.value) === v;
+    o.setAttribute('aria-selected', String(on));
+    o.classList.toggle('is-selected', on);
+  });
+}
+
+/** 바깥 클릭·Escape 닫기용 문서 리스너. 앱 수명 동안 한 번만 등록해 탭 전환·재렌더 때 중복되지 않는다. */
+function bindBtSelectGlobal() {
+  if (btSelectDocBound) return;
+  btSelectDocBound = true;
+  const closeIfOutside = (ev) => {
+    const parts = btSelectParts();
+    if (!parts || parts.menu.hidden) return;
+    if (!parts.wrap.contains(ev.target)) btSelectClose();
+  };
+  document.addEventListener('pointerdown', closeIfOutside, true);
+  document.addEventListener('click', closeIfOutside, true);
+  document.addEventListener('focusin', closeIfOutside);
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape') return;
+    const parts = btSelectParts();
+    if (!parts || parts.menu.hidden) return;
+    ev.preventDefault();
+    btSelectClose({ focusTrigger: true });
+  });
+}
+
+function wireBtResumeSelect(wrap, onPick) {
+  const trigger = $('.gsd-select-trigger', wrap);
+  const menu = $('.gsd-select-menu', wrap);
+  if (!trigger || !menu) return;
+  const parts = { wrap, trigger, menu, value: $('.gsd-select-value', wrap), options: $$('.gsd-select-option', menu) };
+  const pick = (opt) => {
+    if (!opt) return;
+    const v = Number(opt.dataset.value);
+    updateBtResumeSelect(v);
+    btSelectClose({ focusTrigger: true });
+    onPick(v);
+  };
+  trigger.onclick = () => {
+    if (menu.hidden) btSelectOpen(parts);
+    else btSelectClose({ focusTrigger: true });
+  };
+  trigger.onkeydown = (ev) => {
+    const k = ev.key;
+    if (k === 'ArrowDown' || k === 'ArrowUp' || k === 'Enter' || k === ' ' || k === 'Spacebar') {
+      ev.preventDefault();
+      if (menu.hidden) btSelectOpen(parts);
+      else if (k === 'Enter' || k === ' ' || k === 'Spacebar') pick(parts.options[btSelectActiveIndex]);
+      else btSelectSetActive(parts, btSelectActiveIndex + (k === 'ArrowDown' ? 1 : -1), { focus: true });
+    } else if (k === 'Escape' && !menu.hidden) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      btSelectClose({ focusTrigger: true });
+    }
+  };
+  menu.onkeydown = (ev) => {
+    const k = ev.key;
+    const n = parts.options.length;
+    if (k === 'ArrowDown' || k === 'ArrowUp' || k === 'Home' || k === 'End') {
+      ev.preventDefault();
+      let i = btSelectActiveIndex;
+      if (k === 'ArrowDown') i = (i + 1 + n) % n;
+      else if (k === 'ArrowUp') i = (i - 1 + n) % n;
+      else if (k === 'Home') i = 0;
+      else i = n - 1;
+      btSelectSetActive(parts, i, { focus: true });
+    } else if (k === 'Enter' || k === ' ' || k === 'Spacebar') {
+      ev.preventDefault();
+      pick(parts.options[btSelectActiveIndex]);
+    } else if (k === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      btSelectClose({ focusTrigger: true });
+    } else if (k === 'Tab') {
+      btSelectClose();
+    }
+  };
+  parts.options.forEach((opt) => {
+    opt.onclick = () => pick(opt);
+    opt.onmousedown = (ev) => ev.preventDefault();
+  });
+}
+
 function renderBacktest(data) {
   const seed = displaySeedOf(data);
   const def = btDefaultParams(data);
@@ -2686,7 +2846,7 @@ function renderBacktest(data) {
   const tpMax = Number(data.defaults?.take_profit_max_pct) > 0 ? Number(data.defaults.take_profit_max_pct) : 30;
   const slMin = Number(data.defaults?.stop_loss_min_pct) > 0 ? Number(data.defaults.stop_loss_min_pct) : 0.5;
   const slMax = Number(data.defaults?.stop_loss_max_pct) > 0 ? Number(data.defaults.stop_loss_max_pct) : 20;
-  const resumeOpts = [[0, '재개 안 함 (기간 끝까지 정지)'], [5, '5거래일 냉각 후 재개'], [10, '10거래일 냉각 후 재개 (기본)'], [20, '20거래일 냉각 후 재개']];
+  const resumeOpts = BT_RESUME_OPTS;
   return `<section class="page">
     <header class="page-head">
       <div>
@@ -2720,8 +2880,8 @@ function renderBacktest(data) {
           <input type="range" id="bt-sl" min="${slMin}" max="${slMax}" step="0.5" value="${ob.stop_loss_pct}" aria-label="손절">
         </div>
         <div class="field">
-          <label for="bt-resume">서킷 발동 후 자동 재개</label>
-          <select id="bt-resume">${resumeOpts.map(([v, l]) => `<option value="${v}" ${Number(ob.pause_resume_days) === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+          <label for="bt-resume" id="bt-resume-label">서킷 발동 후 자동 재개</label>
+          ${btResumeSelectHTML(ob.pause_resume_days, resumeOpts)}
           <span class="hint">냉각 후 현재 자산을 새 기준선으로 재개</span>
         </div>
       </div>
@@ -2762,13 +2922,19 @@ function wireBacktest(data) {
   bindSlider('#bt-margin', 'fee_guard_margin_pct', (v) => `${v.toFixed(1)}%`);
   bindSlider('#bt-tp', 'take_profit_pct', (v) => `+${v.toFixed(1)}%`);
   bindSlider('#bt-sl', 'stop_loss_pct', (v) => `-${v.toFixed(1)}%`);
-  const resumeSel = $('#bt-resume');
-  if (resumeSel) resumeSel.onchange = () => { state.btParams.pause_resume_days = Number(resumeSel.value); recompute(); };
+  bindBtSelectGlobal();
+  const resumeBox = $('#bt-resume-select');
+  if (resumeBox) wireBtResumeSelect(resumeBox, (v) => {
+    state.btParams.pause_resume_days = v;
+    recompute();
+  });
   const reset = $('#bt-reset');
   if (reset) reset.onclick = () => {
     state.btParams = btDefaultParams(data);
     state.btResult = btRun(data, state.btParams);
     state.btFilter = { strategy: 'all', kind: 'all' };
+    // v2.2.6 — 커스텀 드롭다운 표시 라벨·선택 상태도 기본값으로 동기화한 뒤 다시 그린다.
+    updateBtResumeSelect(state.btParams.pause_resume_days);
     renderTab('backtest', data);
   };
   wireBtResultControls(data);

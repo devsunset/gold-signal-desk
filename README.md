@@ -1,7 +1,7 @@
 # GOLD SIGNAL DESK
 
 케이뱅크(NH투자증권 제휴) **KRX 금시장 1g 현물 투자**를 위한 가상 모의투자 · **실전 포워드 테스트** · 거시/뉴스 리서치 데스크.
-Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v2.2.5** (아침 급등 목표가 익절 카드 2단 균형 리디자인 — 토글 스위치·예상 실질 순수익 요약)
+Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v2.2.6** (백테스트 '서킷 발동 후 자동 재개' 커스텀 드롭다운 — OS 네이티브 select 팝업 교체)
 
 > ⚠️ 실제 케이뱅크·NH투자증권 계좌 자동 주문 기능은 없습니다. 가상 모의투자·전략 검증용이며 투자 조언이 아닙니다.
 
@@ -189,7 +189,7 @@ python3 -m unittest discover -s tests -v
 python3 -m unittest tests.test_pipeline_e2e -v
 
 # 1-b) Pages Functions 통합 테스트 (node 22+: node:sqlite 로 D1 모의, 인증/Origin/CSRF·resume 가드·동시 주문 409·
-#      title_ko 패스스루 · 수수료 창 휴장일 경계 · 재개 직후 초기화 · 손익분기 통일 · 가입 초기 시드 · 아침 급등 목표가 설정 격리(유저 A 2.5% ↔ B 5.0%) · 회원가입 비밀번호 확인(password_confirm) · 백테스트 시드 연동·익절/손절 범위 · v2.2.0 실시간 체결 기준가·quote 보안헤더·scored_window·백테스트 엔진 재계산 · v2.2.1 뉴스 라벨·POST 응답 실시간 기준가 · v2.2.3 버전 2.2.3·index 푸터/?v=2.2.3 · v2.2.4 수동매매 기준가 전일 종가 대비 등락(prev_close·change_krw·change_pct·quote 등락·UI 정적 검사) · v2.2.5 목표가 익절 카드 2단 리디자인(스위치 role=switch·aria-checked·실시간 순수익·OFF opacity·≤768 1단 정적 검사) — 317 assertions)
+#      title_ko 패스스루 · 수수료 창 휴장일 경계 · 재개 직후 초기화 · 손익분기 통일 · 가입 초기 시드 · 아침 급등 목표가 설정 격리(유저 A 2.5% ↔ B 5.0%) · 회원가입 비밀번호 확인(password_confirm) · 백테스트 시드 연동·익절/손절 범위 · v2.2.0 실시간 체결 기준가·quote 보안헤더·scored_window·백테스트 엔진 재계산 · v2.2.1 뉴스 라벨·POST 응답 실시간 기준가 · v2.2.3 버전 2.2.3·index 푸터/?v=2.2.3 · v2.2.4 수동매매 기준가 전일 종가 대비 등락(prev_close·change_krw·change_pct·quote 등락·UI 정적 검사) · v2.2.5 목표가 익절 카드 2단 리디자인(스위치 role=switch·aria-checked·실시간 순수익·OFF opacity·≤768 1단 정적 검사) · v2.2.6 백테스트 재개 커스텀 드롭다운(네이티브 select 0건·aria-haspopup=listbox/role=listbox/option/aria-selected·문서 리스너 1회 등록·키보드·기본값 동기화·CSS 정적 검사) — 323 assertions)
 node tests/test_functions.mjs
 
 # 1-c) R4 스트레스 테스트 (극단 시나리오 4종 × 4전략 + 리스크 기제 발동/해제)
@@ -275,6 +275,7 @@ wrangler pages deploy public --project-name gold-signal-desk --branch main
   3. **전략 봇 & 안전장치 보드** — 4대 봇 요약 행(현재 자산·수익률·상태, 부제 `핵심 · 0g · 0건` 형식) · 3중 안전장치 상태(서킷브레이커·방어 모드·손절 쿨다운·수수료 브레이크) 여유/발동 한눈 표
   4. **최근 자동매매 · 금 뉴스 2단**(모바일 1단) — 최근 체결/관망 로그(이력 2건 이하면 오늘의 판단 요약: 복합 점수 · 기대 변동폭 vs 왕복 마찰비용 · 다음 체결 예정 시각 병기) · 최신 뉴스 3건(한글 제목/원제 + 감성 아이콘 필 배지)
   5. 하단 아코디언 — 수수료/본전 안내 · 시세 안내(지표·판단 근거는 카드로 이동해 중복 제거)
+- **백테스트 재개 커스텀 드롭다운(v2.2.6)**: `백테스트` 탭 파라미터 카드의 `서킷 발동 후 자동 재개` 컨트롤을 OS 기본 `<select>` 팝업 대신 앱 테마(라이트·다크)에 맞춘 커스텀 드롭다운으로 교체했습니다. 트리거 버튼(`#bt-resume`)은 현재 선택된 라벨 + 우측 화살표(열리면 180° 회전)로 44px 높이·기존 폼 필드 테두리·골드 포커스 링을 따르고, 메뉴(`#bt-resume-menu`, `role="listbox"`)는 트리거 바로 아래에 붙는 카드형 리스트로 선택 항목을 골드 톤 배경·굵은 글씨·체크 표시로 강조합니다. 옵션 4종의 값·라벨(`BT_RESUME_OPTS` — 기존 `resumeOpts` 재사용)은 그대로이며, 옵션을 고르면 즉시 `state.btParams.pause_resume_days`에 반영하고 트리거 라벨·`aria-selected`를 갱신한 뒤 메뉴를 닫고 `recompute()`로 백테스트 결과를 다시 계산합니다. `기본값으로`를 누르면 `10거래일 냉각 후 재개 (기본)`으로 표시 라벨·선택 상태도 함께 돌아갑니다. 바깥 클릭(pointerdown·click)과 `Escape`로 닫히며, 문서 리스너는 `bindBtSelectGlobal()`에서 한 번만 등록해 탭 전환·재렌더 때 중복되지 않습니다. 키보드는 `aria-haspopup="listbox"`·`aria-expanded`·`role="option"`·`aria-selected`와 함께 ArrowUp/ArrowDown(+Home/End)·Enter/Space·Escape·Tab을 지원합니다.
 - **아침 급등 목표가 익절 카드 리디자인(v2.2.5)**: `자동매매` 탭의 목표가 설정 카드를 데스크톱 2단 균형 레이아웃(`grid-template-columns: minmax(0, 1.35fr) minmax(280px, 1fr)`, gap 20px)으로 다시 만들었습니다. 헤더는 한 줄에 좌측 제목 `아침 급등 목표가 익절` + 보조 `내 목표가 설정`, 우측에 `적용 봇 3종 · 기본값/내 설정` 뱃지와 `role="switch"`·`aria-checked` 를 유지한 ON/OFF 토글 스위치를 둡니다(기존 `#mtp-enabled`·폼 제출·저장 로직 그대로). 좌측 설정 영역은 `목표 상승률` 라벨 + 콤팩트 입력칸(`3.0 %`) + 4등분 세그먼트 칩(`+1.5% / +2% / +3% / +5%`), 우측은 골드 톤 요약 박스에 `예상 실질 순수익` 큰 숫자(예 `+2.45%`, 실시간 계산) + `왕복 마찰 0.55% 차감 · 09:40 감지 → 15:10 익절` 한 줄 + 전폭 `저장` 버튼(44px)을 배치합니다. OFF 상태에서는 입력·요약 영역만 `opacity: 0.5` 로 톤다운되고 토글·저장은 그대로 조작할 수 있습니다. 모바일 ≤768px(390/360px)에서는 1단 세로 스택(입력 → 4등분 칩 → 요약 박스 → 전폭 저장)으로 전환되어 가로 오버플로가 없습니다.
 - **수동매매 주문 기준가 등락 표시(v2.2.4)**: `수동매매` 탭 주문 기준가 스트립(비로그인·로그인 공통)의 `155,750원/g` 바로 아래에 데스크 히어로와 같은 형식의 전일 종가 대비 등락(`▲ 320원 +0.21%` · `▼ 150원 -0.10%` · 보합 `– 0원 0.00%` + `전일 종가 대비`)을 표시합니다. 상승은 레드, 하락은 블루, 보합은 중립 색이며 라이트 모드에서는 명암비를 위해 진한 잉크 색(`--up-ink` `#c22b2e` 5.71:1 · `--down-ink` `#1d4ed8` 6.70:1)을, 다크 모드에서는 `--up` `#f45c68` 5.48:1 · `--down` `#4c8dff` 5.46:1 을 씁니다. 390px 모바일에서는 `flex-wrap` 으로 자연스럽게 줄바꿈되며 가로 오버플로가 없습니다.
 - **뉴스 제목 배치 최소 호출 번역(v2.2.3)**: 뉴스 수집 파이프라인(`scripts/collect_and_predict.py`)이 영문 기사 중 `title_ko` 가 없는 제목을 청크(최대 20건·2,000자) 단위로 모아 `\n` 줄바꿈으로 묶은 뒤 **청크당 1회 호출**로 번역합니다(영문 20건 → 1~2회 호출). 1차 Google gtx 호출이 실패(HTTP 429·타임아웃)하면 이번 실행은 MyMemory 폴백으로 전환하고, 응답 줄 수가 입력 제목 수와 다르면 해당 청크를 절반 분할해 1회 재시도한 뒤 MyMemory 폴백 → 그래도 실패한 항목만 `title_ko=NULL` 로 두고 수집은 계속합니다. 한국어 제목은 번역 대상에서 제외하며, 호출 횟수는 `translate_api_calls`(·`translate_chunks`·`translate_items`·`translate_failed`)로 `collect_report.json`·`pipeline_runs.summary`·stderr 로그에 남습니다. `upsert_news` 는 생성된 `title_ko` 를 저장하고 기존 행의 `title_ko` 가 있으면 NULL 로 덮어쓰지 않고 보존합니다(v2.2.0 백필 38건 유지). v2.2.2 에서 잠시 제거했던 외부 번역 호출을 이 방식으로 복원했습니다.

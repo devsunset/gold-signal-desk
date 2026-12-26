@@ -1285,9 +1285,9 @@ section('버전 · health');
 {
   const health = await import('../functions/api/health.js');
   const h = await jsonOf(await health.onRequestGet({ env: {} }));
-  ok('/api/health version 2.2.5', h.status === 200 && h.j.version === '2.2.5', JSON.stringify(h.j));
+  ok('/api/health version 2.2.6', h.status === 200 && h.j.version === '2.2.6', JSON.stringify(h.j));
   const idxHtml = readFileSync(join(root, 'public/index.html'), 'utf8');
-  ok('index.html 푸터·정적 자산 ?v=2.2.5', idxHtml.includes('GOLD SIGNAL DESK v2.2.5') && idxHtml.includes('/app.js?v=2.2.5') && idxHtml.includes('/styles.css?v=2.2.5') && !idxHtml.includes('?v=2.2.4') && !idxHtml.includes('GOLD SIGNAL DESK v2.2.4'), 'footer/version mismatch');
+  ok('index.html 푸터·정적 자산 ?v=2.2.6', idxHtml.includes('GOLD SIGNAL DESK v2.2.6') && idxHtml.includes('/app.js?v=2.2.6') && idxHtml.includes('/styles.css?v=2.2.6') && !idxHtml.includes('?v=2.2.5') && !idxHtml.includes('GOLD SIGNAL DESK v2.2.5'), 'footer/version mismatch');
 }
 
 // ---------------------------------------------------------------------------
@@ -1297,6 +1297,19 @@ section('v2.2.5 목표가 익절 카드 리디자인 — 2단 균형·스위치�
   const cssSrc = readFileSync(join(root, 'public/styles.css'), 'utf8');
   ok('app.js: 헤더 스위치(role=switch·aria-checked)·2단 레이아웃·실시간 순수익(09:40 감지 → 15:10 익절)', appSrc.includes('function morningTpHtml(mtp, user)') && appSrc.includes('role="switch" aria-checked=') && appSrc.includes('class="tp-layout"') && appSrc.includes('id="mtp-net"') && appSrc.includes('09:40 감지 → 15:10 익절') && appSrc.includes("chk.setAttribute('aria-checked', String(chk.checked))") && appSrc.includes("form.classList.toggle('is-off', !chk.checked)"), 'v2.2.5 markup');
   ok('styles.css: .tp-layout 2단(1.35fr·minmax(280px,1fr)·gap 20px)·스위치·OFF opacity·모바일 ≤768 1단', cssSrc.includes('.tp-layout { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(280px, 1fr); gap: 20px;') && cssSrc.includes('.tp-switch input:checked + .tp-switch-track { background: var(--ok); }') && cssSrc.includes('.tp-form.is-off .tp-settings, .tp-form.is-off .tp-summary-body { opacity: 0.5; }') && cssSrc.includes('@media (max-width: 768px) {') && cssSrc.includes('.tp-summary {'), 'v2.2.5 css');
+}
+
+// ---------------------------------------------------------------------------
+section('v2.2.6 백테스트 재개 커스텀 드롭다운 — 네이티브 select 제거·접근성·테마 정적 검사');
+{
+  const appSrc = readFileSync(join(root, 'public/app.js'), 'utf8');
+  const cssSrc = readFileSync(join(root, 'public/styles.css'), 'utf8');
+  ok('app.js: 네이티브 <select>·<option> 0건', !appSrc.includes('<select') && !appSrc.includes('<option'), 'native select remains');
+  ok('app.js: 커스텀 드롭다운 마크업(aria-haspopup=listbox·aria-expanded·role=listbox·role=option·aria-selected)', appSrc.includes('function btResumeSelectHTML(current, opts = BT_RESUME_OPTS)') && appSrc.includes('aria-haspopup="listbox" aria-expanded="false" aria-controls="bt-resume-menu"') && appSrc.includes('role="listbox" aria-labelledby="bt-resume-label"') && appSrc.includes('role="option" data-value="${v}" aria-selected="${sel}"'), 'v2.2.6 markup');
+  ok('app.js: 기존 4개 옵션 값·라벨 유지(resumeOpts → BT_RESUME_OPTS 재사용)', appSrc.includes("const BT_RESUME_OPTS = [[0, '재개 안 함 (기간 끝까지 정지)'], [5, '5거래일 냉각 후 재개'], [10, '10거래일 냉각 후 재개 (기본)'], [20, '20거래일 냉각 후 재개']];") && appSrc.includes('const resumeOpts = BT_RESUME_OPTS;'), 'resumeOpts reuse');
+  ok('app.js: 문서 리스너 1회 등록(btSelectDocBound)·Escape/바깥 클릭 닫기·키보드(ArrowUp/ArrowDown/Enter/Space/Escape)', appSrc.includes('function bindBtSelectGlobal()') && appSrc.includes('if (btSelectDocBound) return;') && appSrc.includes("document.addEventListener('pointerdown', closeIfOutside, true);") && appSrc.includes("if (ev.key !== 'Escape') return;") && appSrc.includes("k === 'ArrowDown' || k === 'ArrowUp' || k === 'Enter' || k === ' ' || k === 'Spacebar'") && appSrc.includes("k === 'Enter' || k === ' ' || k === 'Spacebar'"), 'v2.2.6 behavior');
+  ok('app.js: 옵션 선택 → 라벨/선택 상태 갱신·닫기·recompute, 기본값으로 → updateBtResumeSelect 동기화', appSrc.includes('function updateBtResumeSelect(value)') && appSrc.includes('updateBtResumeSelect(v);') && appSrc.includes('state.btParams.pause_resume_days = v;') && appSrc.includes('updateBtResumeSelect(state.btParams.pause_resume_days);'), 'v2.2.6 sync');
+  ok('styles.css: .gsd-select 트리거(44px·골드 포커스)·화살표 회전·메뉴(z-index 30)·선택 강조·체크 표시·다크 테마', cssSrc.includes('.gsd-select { position: relative; width: 100%; }') && cssSrc.includes('.gsd-select-trigger {') && cssSrc.includes('min-height: 44px;') && cssSrc.includes('.gsd-select.is-open .gsd-select-arrow { transform: rotate(180deg);') && cssSrc.includes('z-index: 30;') && cssSrc.includes('.gsd-select-option.is-selected { background: var(--gold-soft);') && cssSrc.includes('.gsd-select-option.is-selected .gsd-select-check { visibility: visible; }') && cssSrc.includes('[data-theme="dark"] .gsd-select-menu { border-color: var(--line-strong);'), 'v2.2.6 css');
 }
 
 console.log(`\n${passed} assertions passed${process.exitCode ? ' (with failures)' : ''}`);

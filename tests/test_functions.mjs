@@ -44,6 +44,7 @@ function makeEnv() {
   db.exec(readFileSync(join(root, 'db/migrations/0004_multi_user_auth.sql'), 'utf8'));
   db.exec(readFileSync(join(root, 'db/migrations/0005_morning_tp_target.sql'), 'utf8'));
   db.exec(readFileSync(join(root, 'db/migrations/0006_news_title_ko.sql'), 'utf8'));
+  db.exec(readFileSync(join(root, 'db/migrations/0007_pipeline_cron_catchup.sql'), 'utf8'));
   // 테스트용 거래일 2개 — KRX 실제 종가(155,900원 · 157,520원) + Yahoo 이론 환산가(155,510원 · 156,920원)
   db.exec(`INSERT INTO daily_prices (trade_date, gold_usd, usdkrw, gold_krw, gold_krw_krx, gold_krw_theory, premium_pct, price_source, is_trading_day, updated_at) VALUES
     ('2026-12-21', 3635.9, 1342.4, 157520, 157520, 156920, 0.3824, 'krx', 1, '2026-12-21T08:00:00+09:00'),
@@ -1285,9 +1286,9 @@ section('버전 · health');
 {
   const health = await import('../functions/api/health.js');
   const h = await jsonOf(await health.onRequestGet({ env: {} }));
-  ok('/api/health version 2.2.6', h.status === 200 && h.j.version === '2.2.6', JSON.stringify(h.j));
+  ok('/api/health version 2.3.0', h.status === 200 && h.j.version === '2.3.0', JSON.stringify(h.j));
   const idxHtml = readFileSync(join(root, 'public/index.html'), 'utf8');
-  ok('index.html 푸터·정적 자산 ?v=2.2.6', idxHtml.includes('GOLD SIGNAL DESK v2.2.6') && idxHtml.includes('/app.js?v=2.2.6') && idxHtml.includes('/styles.css?v=2.2.6') && !idxHtml.includes('?v=2.2.5') && !idxHtml.includes('GOLD SIGNAL DESK v2.2.5'), 'footer/version mismatch');
+  ok('index.html 푸터·정적 자산 ?v=2.3.0', idxHtml.includes('GOLD SIGNAL DESK v2.3.0') && idxHtml.includes('/app.js?v=2.3.0') && idxHtml.includes('/styles.css?v=2.3.0') && !idxHtml.includes('?v=2.2.6') && !idxHtml.includes('GOLD SIGNAL DESK v2.2.6'), 'footer/version mismatch');
 }
 
 // ---------------------------------------------------------------------------
@@ -1310,6 +1311,168 @@ section('v2.2.6 백테스트 재개 커스텀 드롭다운 — 네이티브 sele
   ok('app.js: 문서 리스너 1회 등록(btSelectDocBound)·Escape/바깥 클릭 닫기·키보드(ArrowUp/ArrowDown/Enter/Space/Escape)', appSrc.includes('function bindBtSelectGlobal()') && appSrc.includes('if (btSelectDocBound) return;') && appSrc.includes("document.addEventListener('pointerdown', closeIfOutside, true);") && appSrc.includes("if (ev.key !== 'Escape') return;") && appSrc.includes("k === 'ArrowDown' || k === 'ArrowUp' || k === 'Enter' || k === ' ' || k === 'Spacebar'") && appSrc.includes("k === 'Enter' || k === ' ' || k === 'Spacebar'"), 'v2.2.6 behavior');
   ok('app.js: 옵션 선택 → 라벨/선택 상태 갱신·닫기·recompute, 기본값으로 → updateBtResumeSelect 동기화', appSrc.includes('function updateBtResumeSelect(value)') && appSrc.includes('updateBtResumeSelect(v);') && appSrc.includes('state.btParams.pause_resume_days = v;') && appSrc.includes('updateBtResumeSelect(state.btParams.pause_resume_days);'), 'v2.2.6 sync');
   ok('styles.css: .gsd-select 트리거(44px·골드 포커스)·화살표 회전·메뉴(z-index 30)·선택 강조·체크 표시·다크 테마', cssSrc.includes('.gsd-select { position: relative; width: 100%; }') && cssSrc.includes('.gsd-select-trigger {') && cssSrc.includes('min-height: 44px;') && cssSrc.includes('.gsd-select.is-open .gsd-select-arrow { transform: rotate(180deg);') && cssSrc.includes('z-index: 30;') && cssSrc.includes('.gsd-select-option.is-selected { background: var(--gold-soft);') && cssSrc.includes('.gsd-select-option.is-selected .gsd-select-check { visibility: visible; }') && cssSrc.includes('[data-theme="dark"] .gsd-select-menu { border-color: var(--line-strong);'), 'v2.2.6 css');
+}
+
+
+// ---------------------------------------------------------------------------
+section('v2.3.0 접속 시 소급 보정(Catch-up) · 멱등 잠금 · 시세 기준 · Worker cron');
+{
+  const { runCatchUp, isTradingDate, tradingDatesBetween, fetchNaverClose } = await import('../functions/_lib/catchup.js');
+  const worker = await import('../workers/cron/src/index.js');
+
+  function makeCatchupEnv() {
+    const { env, db } = makeEnv();
+    db.exec(`INSERT OR REPLACE INTO daily_prices (trade_date, gold_usd, usdkrw, gold_krw, gold_krw_krx, gold_krw_theory, premium_pct, price_source, is_trading_day, updated_at) VALUES
+      ('2026-12-23', 3600, 1338, 155750, 155750, 155700, 0.03, 'krx', 1, '2026-12-23T15:45:00+09:00'),
+      ('2026-12-24', 3600, 1338, 157540, 157540, 157500, 0.03, 'krx', 1, '2026-12-24T15:45:00+09:00'),
+      ('2026-12-28', 3600, 1338, 155770, 155770, 155700, 0.04, 'krx', 1, '2026-12-28T15:45:00+09:00'),
+      ('2026-12-29', 3600, 1338, 155380, 155380, 155300, 0.05, 'krx', 1, '2026-12-29T15:45:00+09:00')`);
+    db.exec(`INSERT INTO forward_predictions (predict_date, generated_at, price_basis, price_basis_source, composite_score, quant_score, news_score, signal, signal_label, expected_move_pct, expected_signed_pct, expected_low_pct, expected_high_pct, fee_edge_pct, friction_pct, passes_fee, passes_friction, confidence, vol20_pct, reason1, reason2, reason3) VALUES
+      ('2026-12-28','2026-12-28T11:58:51+09:00',157540,'krx',-3.4756,-2.88,-4.59,'hold','관망',0.09,-0.09,-1.2,1.0,0,0,0,0,3.5,1.387,'r1','r2','r3'),
+      ('2026-12-29','2026-12-29T13:44:38+09:00',155770,'krx',-21.6147,-29.19,-7.54,'sell','매도',0.46,-0.46,-1.6,0.7,0.02,0.54,1,0,21.6,1.2024,'r1','r2','r3'),
+      ('2026-12-30','2026-12-30T12:35:01+09:00',155380,'krx',-18.5742,-24.04,-8.42,'sell','매도',0.4,-0.4,-1.5,0.7,0,0.54,0,0,18.6,1.1979,'r1','r2','r3')`);
+    db.exec(`INSERT INTO forward_open_checks (trade_date, checked_at, price_basis, check_price, gap_pct, threshold_pct, status, note) VALUES
+      ('2026-12-29','2026-12-29T16:40:24+09:00',155770,155380,-0.2504,1.5,'normal','test'),
+      ('2026-12-30','2026-12-30T16:17:15+09:00',155380,153790,-1.0233,1.5,'normal','test')`);
+    db.exec(`INSERT INTO pipeline_runs (job, trade_date, run_at, status, summary, trigger) VALUES ('trade','2026-12-29','2026-12-29T23:55:36+09:00','ok','{}','cron')`);
+    return { env, db };
+  }
+  const downFetch = async (url) => {
+    const u = String(url && url.url ? url.url : url);
+    if (u.includes('/prices?')) {
+      return new Response(JSON.stringify([{ localTradedAt: '2026-12-30T00:00:00+09:00', closePrice: '153,790' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response('down', { status: 503 });
+  };
+
+  // ---- 거래일 계산
+  ok('isTradingDate: 12-25 크리스마스·주말 false / 12-30 true', isTradingDate('2026-12-25') === false && isTradingDate('2026-12-26') === false && isTradingDate('2026-12-30') === true);
+  ok('tradingDatesBetween(12-22..12-30) = 22,23,24,28,29,30 (휴장·주말 제외)', JSON.stringify(tradingDatesBetween('2026-12-22', '2026-12-30')) === JSON.stringify(['2026-12-22', '2026-12-23', '2026-12-24', '2026-12-28', '2026-12-29', '2026-12-30']));
+  const nv = await fetchNaverClose(downFetch, '2026-12-30');
+  ok('fetchNaverClose: 네이버 이력에서 해당일 종가 파싱(153,790)', nv === 153790, String(nv));
+
+  // ---- 1) 장외 접속(22:40 KST): 지난 거래일 종가로 소급 보정
+  const { env, db } = makeCatchupEnv();
+  const nowLate = new Date('2026-12-30T22:40:00+09:00');
+  const c1 = await runCatchUp(env, { now: nowLate, fetchImpl: downFetch });
+  const ranKeys = c1.ran.map((x) => `${x.date}:${x.job}`);
+  ok('1차 보정: 12-28 개장체크·체결·정산 / 12-29 정산 / 12-30 체결·정산 6건', JSON.stringify(ranKeys) === JSON.stringify(['2026-12-28:open_check', '2026-12-28:trade', '2026-12-28:settle', '2026-12-29:settle', '2026-12-30:trade', '2026-12-30:settle']), JSON.stringify(ranKeys));
+  ok('장전 예측 없던 12-22·23·24 는 missed_premarket — 예측·거래를 지어내지 않음', JSON.stringify(c1.missed_premarket) === JSON.stringify(['2026-12-22', '2026-12-23', '2026-12-24']) && db.prepare("SELECT COUNT(*) n FROM forward_predictions WHERE predict_date IN ('2026-12-22','2026-12-23','2026-12-24')").get().n === 0 && db.prepare("SELECT COUNT(*) n FROM forward_trades WHERE trade_date IN ('2026-12-22','2026-12-23','2026-12-24','2026-12-29','2026-12-30')").get().n === 0, JSON.stringify(c1.missed_premarket));
+  const tr28List = db.prepare("SELECT strategy_id, side, timing, trade_date FROM forward_trades").all();
+  ok('거래는 조건을 충족한 기준선 buy_hold 12-28 첫 매수 1건뿐(테스트 계좌 0g 시작) · timing catchup', tr28List.length === 1 && tr28List[0].strategy_id === 'buy_hold' && tr28List[0].side === 'buy' && tr28List[0].timing === 'catchup' && tr28List[0].trade_date === '2026-12-28', JSON.stringify(tr28List));
+  ok('휴장일 12-25 는 어떤 파이프라인 기록도 만들지 않음', db.prepare("SELECT COUNT(*) n FROM pipeline_runs WHERE trade_date = '2026-12-25'").get().n === 0);
+
+  const oc28 = db.prepare("SELECT * FROM forward_open_checks WHERE trade_date = '2026-12-28'").get();
+  ok('12-28 개장체크 소급: 그날 종가 155,770 vs 기준 157,540 → -1.12% normal · note 소급 보정', oc28 && oc28.check_price === 155770 && oc28.status === 'normal' && Math.abs(oc28.gap_pct - (-1.1235)) < 0.001 && String(oc28.note).includes('소급 보정'), JSON.stringify(oc28));
+  const tr28 = db.prepare("SELECT * FROM pipeline_runs WHERE job='trade' AND trade_date='2026-12-28' AND status='ok'").get();
+  const tr28s = JSON.parse(tr28.summary);
+  ok('12-28 체결 소급: ref 155,770 · timing catchup · source daily_prices · buy_hold 첫 매수만(신호 -3.48 → 자동매매 봇 3종 매수 없음)', tr28 && tr28.trigger === 'catchup' && tr28s.ref_price === 155770 && tr28s.timing === 'catchup' && tr28s.price_source === 'daily_prices' && tr28s.actions.length === 1 && tr28s.actions[0].strategy === 'buy_hold', JSON.stringify(tr28s).slice(0, 300));
+  const p28 = db.prepare("SELECT evaluated_at, actual_close, actual_return_pct, hit FROM forward_predictions WHERE predict_date='2026-12-28'").get();
+  ok('12-28 예측 평가: 종가 155,770 · -1.12% · hold 적중 아님(hit 0)', p28 && p28.evaluated_at && p28.actual_close === 155770 && p28.hit === 0);
+  const p29 = db.prepare("SELECT evaluated_at, actual_close, actual_return_pct, hit FROM forward_predictions WHERE predict_date='2026-12-29'").get();
+  ok('12-29 예측 평가: 종가 155,380 · -0.25% · sell 하락 적중(hit 1) — 다음날 지연 정산으로 미평가였던 것 보정', p29 && p29.evaluated_at && p29.actual_close === 155380 && p29.hit === 1, JSON.stringify(p29));
+  const p30 = db.prepare("SELECT evaluated_at, actual_close, actual_return_pct, hit FROM forward_predictions WHERE predict_date='2026-12-30'").get();
+  ok('12-30 예측 평가: 종가 153,790(네이버 이력) · -1.02% · sell 적중(hit 1)', p30 && p30.evaluated_at && p30.actual_close === 153790 && p30.hit === 1, JSON.stringify(p30));
+  const tr30 = JSON.parse(db.prepare("SELECT summary FROM pipeline_runs WHERE job='trade' AND trade_date='2026-12-30' AND status='ok'").get().summary);
+  ok('12-30 체결 소급: 종가를 daily_prices 에 없어 네이버 이력(153,790)에서 가져옴', tr30.ref_price === 153790 && tr30.price_source === 'naver_krx_history' && tr30.timing === 'catchup', JSON.stringify(tr30).slice(0, 200));
+  const snaps = db.prepare("SELECT trade_date, COUNT(*) n, MIN(price_krw) px FROM forward_daily_snapshots GROUP BY trade_date ORDER BY trade_date").all();
+  ok('스냅샷: 12-28(155,770)·12-29(155,380)·12-30(153,790) 각 4봇', snaps.length === 3 && snaps.every((x) => x.n === 4) && snaps[0].px === 155770 && snaps[1].px === 155380 && snaps[2].px === 153790, JSON.stringify(snaps));
+  const trg = db.prepare("SELECT COUNT(*) n FROM pipeline_runs WHERE trigger='catchup' AND status='ok'").get().n;
+  ok('pipeline_runs trigger=catchup ok 6건 기록', trg === 6, String(trg));
+
+  // ---- 2) 멱등: 같은 날 다시 접속해도 아무것도 다시 실행하지 않음
+  const beforeRuns = db.prepare("SELECT COUNT(*) n FROM pipeline_runs").get().n;
+  const c2 = await runCatchUp(env, { now: new Date('2026-12-30T22:45:00+09:00'), fetchImpl: downFetch });
+  ok('재접속 멱등: ran 0건 · pipeline_runs 수 불변', c2.ran.length === 0 && db.prepare("SELECT COUNT(*) n FROM pipeline_runs").get().n === beforeRuns, JSON.stringify(c2.ran));
+
+  // ---- 3) 장중 접속(15:20 KST): 오늘 단계는 지금 실시간 KRX 시세로 (intraday), 정산(15:45)은 아직 안 함
+  {
+    const { env: e2, db: d2 } = makeEnv();
+    d2.exec(`INSERT INTO forward_predictions (predict_date, generated_at, price_basis, price_basis_source, composite_score, quant_score, news_score, signal, signal_label, expected_move_pct, expected_signed_pct, expected_low_pct, expected_high_pct, fee_edge_pct, friction_pct, passes_fee, passes_friction, confidence, vol20_pct, reason1, reason2, reason3) VALUES
+      ('2026-12-30','2026-12-30T08:24:00+09:00',155380,'krx',-18.5742,-24.04,-8.42,'sell','매도',0.4,-0.4,-1.5,0.7,0,0.54,0,0,18.6,1.1979,'r1','r2','r3')`);
+    const liveFetch = async (url) => {
+      const u = String(url && url.url ? url.url : url);
+      if (u === 'https://api.stock.naver.com/marketindex/metals/M04020000') {
+        return new Response(JSON.stringify({ closePrice: '153,800', marketStatus: 'OPEN', localTradedAt: '2026-12-30T15:20:00+09:00', fluctuations: '-1,580' }), { status: 200 });
+      }
+      if (u.includes('query1.finance.yahoo.com')) {
+        const px = u.includes('GC%3DF') ? 3600 : 1340;
+        return new Response(JSON.stringify({ chart: { result: [{ meta: { regularMarketPrice: px } }] } }), { status: 200 });
+      }
+      return new Response('down', { status: 503 });
+    };
+    const c3 = await runCatchUp(e2, { now: new Date('2026-12-30T15:20:00+09:00'), fetchImpl: liveFetch });
+    const keys3 = c3.ran.map((x) => `${x.date}:${x.job}:${x.source || ''}`);
+    ok('장중: 12-30 개장체크·체결만 실행(정산은 15:45 전이라 대기) · krx_live', JSON.stringify(keys3) === JSON.stringify(['2026-12-30:open_check:krx_live', '2026-12-30:trade:krx_live']), JSON.stringify(keys3));
+    const t3 = JSON.parse(d2.prepare("SELECT summary FROM pipeline_runs WHERE job='trade' AND trade_date='2026-12-30'").get().summary);
+    ok('장중 체결: timing intraday · ref 153,800 · buy_hold 기준선만 매수(매도 신호 -18.6 → 자동매매 봇 3종 0건)', t3.timing === 'intraday' && t3.ref_price === 153800 && t3.actions.length === 1 && t3.actions[0].strategy === 'buy_hold', JSON.stringify(t3).slice(0, 200));
+    ok('장중: 12-30 스냅샷은 아직 없음(정산 대기)', d2.prepare("SELECT COUNT(*) n FROM forward_daily_snapshots WHERE trade_date='2026-12-30'").get().n === 0);
+  }
+
+  // ---- 4) 잠금 경합: 다른 실행이 trade 를 잡고 있으면 그 날 trade·settle 를 건너뛴다
+  {
+    const { env: e4, db: d4 } = makeCatchupEnv();
+    const nowMs = new Date('2026-12-30T22:40:00+09:00').getTime();
+    d4.prepare('INSERT INTO pipeline_claims (job, trade_date, claimed_at, trigger) VALUES (?, ?, ?, ?)')
+      .run('trade', '2026-12-28', '2026-12-30T22:39:00+09:00|cron|abc123', 'cron');
+    const c4 = await runCatchUp(e4, { now: new Date(nowMs), fetchImpl: downFetch });
+    const keys4 = c4.ran.map((x) => `${x.date}:${x.job}`);
+    ok('잠금 경합: 12-28 trade·settle 보류, 나머지(12-28 open_check, 12-29 settle, 12-30 trade·settle) 진행', !keys4.includes('2026-12-28:trade') && !keys4.includes('2026-12-28:settle') && keys4.includes('2026-12-28:open_check') && keys4.includes('2026-12-29:settle') && keys4.includes('2026-12-30:settle'), JSON.stringify(keys4));
+    ok('잠금 경합: 12-28 trade ok 행 없음 · 스냅샷 없음', d4.prepare("SELECT COUNT(*) n FROM pipeline_runs WHERE job='trade' AND trade_date='2026-12-28' AND status='ok'").get().n === 0 && d4.prepare("SELECT COUNT(*) n FROM forward_daily_snapshots WHERE trade_date='2026-12-28'").get().n === 0);
+  }
+
+  // ---- 5) 접속 API 응답에 소급 보정 정보가 붙는다 (dashboard · forward)
+  {
+    const { env: e5, db: d5 } = makeCatchupEnv();
+    d5.exec("INSERT INTO latest_quote (id, price_krw, gold_usd, usdkrw, quote_time, source, source_label, fetched_at, updated_at) VALUES (1, 153790, 3600, 1338, '2026-12-30T15:30:00+09:00', 'close_snapshot', 'KRX 장마감 종가 스냅샷', '2026-12-30T15:45:00+09:00', '2026-12-30T15:45:00+09:00')");
+    globalThis.fetch = downFetch;
+    const dres = await jsonOf(await dashboard.onRequestGet({ env: e5, request: req('/api/dashboard', { method: 'GET' }) }));
+    ok('GET /api/dashboard 200 · version 2.3.0 · catchup 필드 존재', dres.status === 200 && dres.j.version === '2.3.0' && dres.j.catchup && Array.isArray(dres.j.catchup.ran), JSON.stringify(dres.j && dres.j.catchup).slice(0, 200));
+    ok('GET /api/dashboard 응답에 step_triggers · catchup_recent 포함', dres.j.forward && dres.j.forward.today && typeof dres.j.forward.today.step_triggers === 'object' && Array.isArray(dres.j.catchup_recent) && dres.j.catchup_recent.length > 0, JSON.stringify(dres.j.forward && dres.j.forward.today && dres.j.forward.today.step_triggers));
+    const fres = await jsonOf(await forward.onRequestGet({ env: e5, request: req('/api/forward', { method: 'GET' }) }));
+    ok('GET /api/forward 200 · catchup · catchup_recent · today.step_triggers', fres.status === 200 && fres.j.catchup && Array.isArray(fres.j.catchup_recent) && typeof fres.j.today.step_triggers === 'object', JSON.stringify(fres.j && fres.j.catchup_recent).slice(0, 120));
+    const anyCatch = Object.values(fres.j.today.step_triggers).includes('catchup');
+    ok('보정 후 오늘 phases: premarket done · open_check done · trade no_trade · settle done', fres.j.today.phases.open_check === 'done' && fres.j.today.phases.trade === 'no_trade' && fres.j.today.phases.settle === 'done' && anyCatch === true, JSON.stringify(fres.j.today.phases));
+    globalThis.fetch = async () => new Response('down', { status: 503 });
+  }
+
+  // ---- 6) Cloudflare Worker Cron Trigger → GitHub workflow_dispatch
+  ok('worker: cron → job 매핑 4종', worker.jobForCron('23 23 * * 0-4') === 'premarket' && worker.jobForCron('40 0 * * 1-5') === 'open_check' && worker.jobForCron('8 6 * * 1-5') === 'trade' && worker.jobForCron('43 6 * * 1-5') === 'settle' && worker.jobForCron('0 0 * * *') === null);
+  ok('worker: kstDateAt(23:23 UTC) = 다음 날 KST / 00:40 UTC = 같은 날 KST', worker.kstDateAt(Date.UTC(2026, 11, 29, 23, 23)) === '2026-12-30' && worker.kstDateAt(Date.UTC(2026, 11, 30, 0, 40)) === '2026-12-30');
+  {
+    const { env: e6, db: d6 } = makeEnv();
+    const calls = [];
+    const mockFetch = async (url, init) => { calls.push({ url, init }); return new Response(null, { status: 204 }); };
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch;
+    await worker.default.scheduled({ cron: '8 6 * * 1-5', scheduledTime: Date.UTC(2026, 11, 30, 6, 8) }, { ...e6, GITHUB_TOKEN: 'test-token' }, null);
+    globalThis.fetch = origFetch;
+    const body = JSON.parse(calls[0].init.body);
+    ok('worker scheduled: GitHub dispatch URL·ref main·inputs(job=trade,date=2026-12-30,trigger=worker)', calls.length === 1 && calls[0].url === 'https://api.github.com/repos/devsunset/gold-signal-desk/actions/workflows/daily-gold-pipeline.yml/dispatches' && body.ref === 'main' && body.inputs.job === 'trade' && body.inputs.date === '2026-12-30' && body.inputs.trigger === 'worker', JSON.stringify(body));
+    const logRow = d6.prepare("SELECT * FROM pipeline_runs WHERE job='dispatch'").get();
+    ok('worker scheduled: D1 pipeline_runs(job=dispatch, trigger=worker, status=ok) 기록', logRow && logRow.trigger === 'worker' && logRow.status === 'ok' && JSON.parse(logRow.summary).target_job === 'trade', JSON.stringify(logRow));
+    // 실패 시 재시도 2회 · error 기록
+    let failCalls = 0;
+    globalThis.fetch = async () => { failCalls += 1; return new Response('bad', { status: 500 }); };
+    await worker.default.scheduled({ cron: '43 6 * * 1-5', scheduledTime: Date.UTC(2026, 11, 30, 6, 43) }, { ...e6, GITHUB_TOKEN: 'test-token' }, null);
+    globalThis.fetch = origFetch;
+    const errRow = d6.prepare("SELECT * FROM pipeline_runs WHERE job='dispatch' AND status='error'").get();
+    ok('worker scheduled 실패: 2회 재시도 후 error 기록(http 500)', failCalls === 2 && errRow && JSON.parse(errRow.summary).http_status === 500, JSON.stringify(errRow));
+    // HTTP health · ping 만 허용
+    const hres = await jsonOf(await worker.default.fetch(new Request('https://x.workers.dev/'), { ...e6, GITHUB_TOKEN: 't' }));
+    ok('worker GET / : health JSON(ok, crons 4개)', hres.status === 200 && hres.j.ok === true && hres.j.crons.length === 4);
+    const bad = await jsonOf(await worker.default.fetch(new Request('https://x.workers.dev/?job=trade'), { ...e6, GITHUB_TOKEN: 't' }));
+    ok('worker GET /?job=trade : 400 거부(HTTP 로는 ping 만)', bad.status === 400 && bad.j.ok === false);
+    globalThis.fetch = async () => new Response(null, { status: 204 });
+    const ping = await jsonOf(await worker.default.fetch(new Request('https://x.workers.dev/?job=ping&date=2026-12-30'), { ...e6, GITHUB_TOKEN: 't' }));
+    globalThis.fetch = async () => new Response('down', { status: 503 });
+    ok('worker GET /?job=ping : dispatch 성공 시 200', ping.status === 200 && ping.j.ok === true);
+  }
+
+  // ---- 7) UI 정적 검사: 소급 보정 표기
+  const appSrc = readFileSync(join(root, 'public/app.js'), 'utf8');
+  ok('app.js: timingLabel(catchup → 소급 보정 · delayed → 지연 체결) · 타임라인 단계 detail 소급 보정 표시', appSrc.includes("if (timing === 'catchup') return '소급 보정';") && appSrc.includes("if (trig[k] === 'catchup' && detail[k]) detail[k] = `${detail[k]} · 소급 보정`;") && appSrc.includes("if (trig[k] === 'catchup' && details[k]) details[k] = `${details[k]} · 소급 보정`;"), 'v2.3.0 ui');
+  ok('app.js: todayObj 가 step_triggers 전달(데스크·자동매매 공통)', appSrc.includes('step_triggers: f.today.step_triggers || {}') && appSrc.includes('step_triggers: d.today.step_triggers || {}'));
 }
 
 console.log(`\n${passed} assertions passed${process.exitCode ? ' (with failures)' : ''}`);

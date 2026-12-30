@@ -818,6 +818,10 @@ function timelineHTML(t) {
     trade: phases.trade === 'done' ? `${tradesToday}건 체결` : phases.trade === 'no_trade' ? '매매 없음 (관망)' : '하루 최대 1회',
     settle: phases.settle === 'done' ? '스냅샷 · 적중 정산' : '종가 자산 스냅샷',
   };
+  const trig = t.step_triggers || {};
+  for (const k of Object.keys(trig)) {
+    if (trig[k] === 'catchup' && detail[k]) detail[k] = `${detail[k]} · 소급 보정`;
+  }
   const cd = timelineCountdownModel(new Date(), { date: t.date, phases });
   const steps = stepperItems(t).map((s) => {
     const cls = `${s.st}${s.isCur ? ' current' : ''}${s.isPast ? ' missed' : ''}`;
@@ -1018,7 +1022,7 @@ function historyTableHTML(entries, opts = {}) {
       ? `<span class="num">${fmtNum(e.ref_price)} → ${fmtNum(e.fill_price)}</span><div class="sub num">슬리피지 ${slip ? `${isBuy ? '+' : '−'}${fmtNum(slip)}원` : '0원'}</div>`
       : '<span class="faint">—</span>';
     return `<tr class="hk-row hk-${e.kind}">
-      <td class="num nowrap">${when}${!e.backtest && e.timing === 'delayed' ? '<div class="sub">지연 체결</div>' : ''}</td>
+      <td class="num nowrap">${when}${!e.backtest && timingLabel(e.timing) ? `<div class="sub">${timingLabel(e.timing)}</div>` : ''}</td>
       <td class="nowrap">${esc(e.strategy_name)}</td>
       <td class="nowrap"><span class="hk ${e.kind}">${esc(e.kind_label)}</span></td>
       <td class="r num">${hasTrade ? `${fmtNum(e.grams)}g` : '—'}</td>
@@ -1037,7 +1041,7 @@ function historyTableHTML(entries, opts = {}) {
       <div class="hist-card-top">
         <span class="hk ${e.kind}">${esc(e.kind_label)}</span>
         <span class="hist-bot">${esc(e.strategy_name)}</span>
-        <span class="hist-when num">${esc(when)}${!e.backtest && e.timing === 'delayed' ? ' · 지연 체결' : ''}</span>
+        <span class="hist-when num">${esc(when)}${!e.backtest && timingLabel(e.timing) ? ` · ${timingLabel(e.timing)}` : ''}</span>
       </div>
       ${hasTrade ? `<div class="hist-card-main"><span class="num"><b>${fmtNum(e.grams)}g</b> · ${fmtNum(e.ref_price)} → ${fmtNum(e.fill_price)}원</span>${e.realized_pnl_krw !== null ? `<span class="num hist-pnl ${retCls(e.realized_pnl_krw)}">${fmtSigned(e.realized_pnl_krw)}원</span>` : ''}</div>
       <div class="hist-card-sub num">수수료 ${fmtNum(e.fee_krw)}원 · 슬리피지 ${slip ? `${isBuy ? '+' : '−'}${fmtNum(slip)}원` : '0원'}</div>` : ''}
@@ -1086,6 +1090,17 @@ function wireHistoryFilters() {
   });
 }
 
+// v2.3.0 — 체결 실행 경로 라벨: 장외 지연(delayed) · 접속 시 소급 보정(catchup)
+function timingLabel(timing) {
+  if (timing === 'delayed') return '지연 체결';
+  if (timing === 'catchup') return '소급 보정';
+  return '';
+}
+function timingNote(timing) {
+  if (timing === 'catchup') return '지연·누락된 거래일의 확정 종가로 소급 보정한 체결입니다.';
+  return '장마감 이후 배치 실행';
+}
+
 function tradeTableHTML(trades, opts = {}) {
   if (!trades.length) return `<div class="tbl-empty">${opts.empty || '아직 체결 기록이 없습니다.'}</div>`;
   return `<div class="scroll-hint">← 표를 좌우로 밀어 전체 보기 →</div>
@@ -1095,10 +1110,10 @@ function tradeTableHTML(trades, opts = {}) {
       const isBuy = t.side === 'buy';
       const pnl = t.realized_pnl_krw;
       const when = opts.backtest ? esc(fmtDateFull(t.trade_date || t.date)) : `${esc(fmtDateFull(t.trade_date))} <span class="sub">${esc(fmtTimeHM(t.executed_at))}</span>`;
-      const delayed = !opts.backtest && t.timing === 'delayed';
+      const delayed = !opts.backtest && !!timingLabel(t.timing);
       const slip = Number(t.slippage_krw || 0);
       return `<tr>
-        <td class="num">${when}${delayed ? '<br><span class="sub" title="장마감 이후 배치 실행">지연 체결</span>' : ''}</td>
+        <td class="num">${when}${delayed ? `<br><span class="sub" title="${timingNote(t.timing)}">${timingLabel(t.timing)}</span>` : ''}</td>
         <td>${esc(t.strategy_name || (opts.nameBySid && opts.nameBySid[t.strategy_id]) || formatReasonKo(t.strategy_id, '공통'))}</td>
         <td class="c"><span class="num ${isBuy ? 'up' : 'down'}" style="font-weight:700">${isBuy ? '매수' : '매도'}</span></td>
         <td class="r num">${fmtNum(t.grams)}g</td>
@@ -1215,6 +1230,10 @@ function deskStepperHTML(t, compact = true) {
     trade: phases.trade === 'done' ? `${tradesToday}건 체결` : phases.trade === 'no_trade' ? '매매 없음 (관망)' : '하루 최대 1회',
     settle: phases.settle === 'done' ? '스냅샷 · 적중 정산' : '종가 자산 스냅샷',
   };
+  const trig = t.step_triggers || {};
+  for (const k of Object.keys(trig)) {
+    if (trig[k] === 'catchup' && details[k]) details[k] = `${details[k]} · 소급 보정`;
+  }
   return `<ol class="stepper" aria-label="오늘의 자동매매 4단계 타임라인">${stepperItems(t).map((s) => {
     const cls = `${s.st}${s.isCur ? ' current' : ''}${s.isPast ? ' missed' : ''}`;
     return `<li class="stp ${cls}" data-step-key="${s.key}" title="${esc(s.label)} — ${esc(s.desc)}">
@@ -1294,7 +1313,7 @@ function renderDesk(d) {
   </section>`;
 
   // ---------------------------------------------------------------- 2. 자동매매 판단 & 오늘 일정
-  const todayObj = { prediction: f.today.prediction, open_check: f.today.open_check, trades_today: f.today.trades_today, snapshot_today: f.snapshot_today, phases: f.today.phases, date: f.today.date };
+  const todayObj = { prediction: f.today.prediction, open_check: f.today.open_check, trades_today: f.today.trades_today, snapshot_today: f.snapshot_today, phases: f.today.phases, date: f.today.date, step_triggers: f.today.step_triggers || {} };
   const judgeHeadMeta = sig
     ? (sig.confirmed ? `장전 확정 ${fmtTimeHM(sig.generated_at)}` : `참고 신호 · ${fmtTimeHM(sig.generated_at)} 갱신`)
     : '신호 대기';
@@ -1950,7 +1969,7 @@ function renderForward(d) {
   const fwdHistAll = buildForwardHistory(d);
   const resultsById = {};
   d.accounts.forEach((a) => { resultsById[a.strategy_id] = { name: a.name, total_fees_krw: a.total_fees_krw, trade_count: a.trade_count }; });
-  const todayObj = { prediction: d.today.prediction, open_check: d.today.open_check, trades_today: d.today.trades_today_total, snapshot_today: d.today.snapshot_today, phases: d.today.phases, date: d.today.date };
+  const todayObj = { prediction: d.today.prediction, open_check: d.today.open_check, trades_today: d.today.trades_today_total, snapshot_today: d.today.snapshot_today, phases: d.today.phases, date: d.today.date, step_triggers: d.today.step_triggers || {} };
   const priceMeta = p.source_label ? `${p.source_label}${p.price_as_of_is_date ? ` · ${fmtDateFull(p.price_as_of)}` : ` · ${fmtTimeHM(p.price_as_of)}`}` : '';
   const nextPred = d.calendar?.next_prediction_date || nextPredictionDateStr();
   // v2.2.0 — 오늘 08:30 장전 예측이 이미 끝난 뒤에도 '첫 장전 신호'(내일)로 보이던 모순 수정.
@@ -2020,6 +2039,7 @@ function renderForward(d) {
       <div class="card-head hist-head"><h2 class="card-title">자동매매 이력</h2><span class="card-meta">체결 ${d.trades.length}건 · 관망·보류·정지 포함</span></div>
       <div id="auto-history-filters" class="filter-bar">${fwdHistAll.length ? historyFilterBarHTML(state.fwdFilter, fwdHistAll, 'fwd') : ''}</div>
       <div id="auto-history-body">${historyBodyHTML(fwdHistAll, state.fwdFilter, { ariaLabel: '자동매매 이력 표' })}</div>
+      ${d.trades.some((t) => t.timing === 'catchup') ? '<div class="inline-note">일부 체결에 <b>소급 보정</b> 표시 — 접속 시 누락된 거래일을 그날의 확정 종가로 보정한 체결입니다.</div>' : ''}
       ${d.trades.some((t) => t.timing === 'delayed') ? '<div class="inline-note">일부 체결에 <b>지연 체결</b> 표시 — 장마감 이후 체결된 경우입니다.</div>' : ''}
     </section>
   </section>`;

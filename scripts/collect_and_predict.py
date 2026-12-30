@@ -88,6 +88,38 @@ def kst_today_str() -> str:
     return now_kst().strftime("%Y-%m-%d")
 
 
+# v2.3.0 — GitHub Actions schedule 이 수 시간 지연돼도(실측 4~10시간) 실행 시점이 아니라
+# '예정된 크론 슬롯 시각'을 기준으로 KST 거래일을 되돌려 계산한다(자정을 넘겨 실행돼도 원래 거래일에 기록).
+CRON_SLOTS = {
+    "23 23 * * 0-4": (23, 23, {6, 0, 1, 2, 3}),   # UTC 일~목 23:23 → KST 월~금 08:23 (premarket) — weekday(): 일=6, 월=0
+    "40 0 * * 1-5": (0, 40, {0, 1, 2, 3, 4}),     # UTC 월~금 00:40 → KST 09:40 (open_check)
+    "8 6 * * 1-5": (6, 8, {0, 1, 2, 3, 4}),       # UTC 월~금 06:08 → KST 15:08 (trade)
+    "43 6 * * 1-5": (6, 43, {0, 1, 2, 3, 4}),     # UTC 월~금 06:43 → KST 15:43 (settle)
+}
+
+
+def resolve_scheduled_target(schedule: str, now_utc: dt.datetime | None = None) -> str:
+    """github.event.schedule(크론 문자열)이 지금까지 마지막으로 '예정돼 있던' 슬롯의 KST 날짜(YYYY-MM-DD).
+
+    예: '43 6 * * 1-5'(KST 15:43) 슬롯이 다음날 00:28 KST(전날 15:28 UTC)에 지연 실행돼도
+        거래일은 슬롯 예정일(전날)이다 — 실행 시점 날짜(KST)로 기록해 하루 밀리던 버그를 막는다.
+    """
+    now = (now_utc or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    key = " ".join(str(schedule or "").split())
+    slot = CRON_SLOTS.get(key)
+    if not slot:
+        return (now + dt.timedelta(hours=9)).strftime("%Y-%m-%d")
+    hh, mm, dows = slot
+    for back in range(0, 8):
+        day = (now - dt.timedelta(days=back)).date()
+        if day.weekday() not in dows:
+            continue
+        cand = dt.datetime(day.year, day.month, day.day, hh, mm, tzinfo=dt.timezone.utc)
+        if cand <= now + dt.timedelta(minutes=1):
+            return (cand + dt.timedelta(hours=9)).strftime("%Y-%m-%d")
+    return (now + dt.timedelta(hours=9)).strftime("%Y-%m-%d")
+
+
 def curl_json(url: str, retries: int = 3, timeout: int = 25, sleep_s: float = 2.0) -> dict:
     """Yahoo Finance 는 UA 'Mozilla/5.0' 인 curl 요청만 통과시키는 경우가 있어 curl 우선."""
     last_err = None
@@ -1165,19 +1197,93 @@ def log_risk_event(store: Store, strategy_id: str, event_type: str, code: str, m
          json.dumps(details or {}, ensure_ascii=False)))
 
 
-def log_pipeline_run(store: Store, job: str, trade_date: str, status: str, summary: dict) -> None:
+def log_pipeline_run(store: Store, job: str, trade_date: str, status: str, summary: dict,
+                     trigger: str = "cron") -> None:
+    if _has_column(store, "pipeline_runs", "trigger"):
+        store.execute(
+            "INSERT INTO pipeline_runs (job, trade_date, run_at, status, summary, trigger) VALUES (?, ?, ?, ?, ?, ?)",
+            (job, trade_date, now_iso(), status, json.dumps(summary, ensure_ascii=False), trigger))
+    else:
+        store.execute(
+            "INSERT INTO pipeline_runs (job, trade_date, run_at, status, summary) VALUES (?, ?, ?, ?, ?)",
+            (job, trade_date, now_iso(), status, json.dumps(summary, ensure_ascii=False)))
+
+
+def _has_column(store: Store, table: str, column: str) -> bool:
+    try:
+        return any(r.get("name") == column for r in store.query(f"PRAGMA table_info({table})"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def claim_job(store: Store, job: str, date: str, trigger: str = "cron", ttl_min: int = 15) -> str | None:
+    """(job, date) 실행 잠금 — Python(GitHub Actions)과 JS(Pages Functions 소급 보정)가 같은 테이블을 공유한다.
+
+    반환: 이 실행이 소유한 잠금 토큰(""). 0007 이전 DB(테이블 없음)는 잠금 없이 통과("").
+    이미 다른 실행이 잡고 있으면 None. 15분 넘은 잠금은 크래시로 보고 회수한다.
+    """
+    if not _table_exists(store, "pipeline_claims"):
+        return ""
+    rows = store.query("SELECT claimed_at FROM pipeline_claims WHERE job = ? AND trade_date = ?", (job, date))
+    if rows:
+        try:
+            claimed = dt.datetime.fromisoformat(str(rows[0]["claimed_at"]).split("|")[0])
+            if (now_kst() - claimed) <= dt.timedelta(minutes=ttl_min):
+                return None
+        except Exception:  # noqa: BLE001
+            pass
+        store.execute("DELETE FROM pipeline_claims WHERE job = ? AND trade_date = ?", (job, date))
+    tok = f"{now_iso()}|{trigger}|{os.urandom(6).hex()}"
     store.execute(
-        "INSERT INTO pipeline_runs (job, trade_date, run_at, status, summary) VALUES (?, ?, ?, ?, ?)",
-        (job, trade_date, now_iso(), status, json.dumps(summary, ensure_ascii=False)))
+        "INSERT OR IGNORE INTO pipeline_claims (job, trade_date, claimed_at, trigger) VALUES (?, ?, ?, ?)",
+        (job, date, tok, trigger))
+    got = store.query("SELECT claimed_at FROM pipeline_claims WHERE job = ? AND trade_date = ?", (job, date))
+    return tok if (got and str(got[0]["claimed_at"]) == tok) else None
 
 
-def holiday_skip_summary(store: Store, job: str, date: str) -> dict | None:
+def release_job(store: Store, job: str, date: str, tok: str | None) -> None:
+    if tok is None or not tok or not _table_exists(store, "pipeline_claims"):
+        return
+    store.execute("DELETE FROM pipeline_claims WHERE job = ? AND trade_date = ? AND claimed_at = ?", (job, date, tok))
+
+
+def job_completed(store: Store, job: str, date: str) -> bool:
+    """해당 거래일·단계가 이미 정상 완료(ok)됐는지 — 중복 체결·정산 방지 멱등 가드."""
+    rows = store.query(
+        "SELECT 1 AS x FROM pipeline_runs WHERE job = ? AND trade_date = ? AND status = 'ok' LIMIT 1", (job, date))
+    return bool(rows)
+
+
+def get_close_price_for_date(store: Store, date: str) -> tuple[int | None, str | None]:
+    """해당 거래일 KRX 종가(실제 체결가) — ① 저장된 daily_prices → ② 네이버 증권 금현물 일별 종가 이력.
+
+    소급 보정(catch-up)이 '지금 시세'가 아니라 그 거래일의 확정 종가로 체결·정산하도록 쓴다.
+    """
+    try:
+        rows = store.query(
+            "SELECT gold_krw, gold_krw_krx FROM daily_prices WHERE trade_date = ? AND is_trading_day = 1", (date,))
+    except Exception:  # noqa: BLE001 — 0003 이전 스키마
+        rows = store.query("SELECT gold_krw FROM daily_prices WHERE trade_date = ?", (date,))
+    if rows:
+        v = rows[0].get("gold_krw_krx") or rows[0].get("gold_krw")
+        if v:
+            return int(v), "daily_prices"
+    try:
+        hist = fetch_krx_gold_daily(max_pages=3)
+        if hist.get(date):
+            return int(hist[date]), "naver_krx_history"
+    except Exception as e:  # noqa: BLE001
+        print(f"[close] {date} 종가 이력 조회 실패: {e}", file=sys.stderr)
+    return None, None
+
+
+def holiday_skip_summary(store: Store, job: str, date: str, trigger: str = "cron") -> dict | None:
     """KRX 휴장일(주말·공휴일)이면 holiday 로그만 남기고 건너뛴다. 거래일이면 None."""
     reason = krx.closure_reason(date)
     if reason is None:
         return None
     summary = {"date": date, "status": "holiday", "holiday": reason, "skipped": True}
-    log_pipeline_run(store, job, date, "holiday", summary)
+    log_pipeline_run(store, job, date, "holiday", summary, trigger)
     return summary
 
 
@@ -1342,16 +1448,23 @@ def cmd_init(store: Store, date: str) -> dict:
 # ---------------------------------------------------------------------------
 # JOB: premarket (08:30 KST 장전 예측 확정)
 # ---------------------------------------------------------------------------
-def cmd_premarket(store: Store, date: str) -> dict:
-    skip = holiday_skip_summary(store, "premarket", date)
+def cmd_premarket(store: Store, date: str, trigger: str = "cron") -> dict:
+    skip = holiday_skip_summary(store, "premarket", date, trigger)
     if skip is not None:
         return skip
     ts = now_iso()
     now = now_kst()
-    is_late = (now.hour * 60 + now.minute) >= 9 * 60  # 09:00 KST 이후 = 장전 확정 시각 경과
+    today = now.strftime("%Y-%m-%d")
+    mins = now.hour * 60 + now.minute
+    is_late = (date == today) and mins >= 9 * 60  # 09:00 KST 이후 = 장전 확정 시각 경과
+    if date > today:
+        summary = {"date": date, "status": "skip", "reason": "미래 날짜 — 실행하지 않음"}
+        log_pipeline_run(store, "premarket", date, "skip", summary, trigger)
+        return summary
     existing = get_prediction(store, date)
     # v2.2.0 — GitHub Actions cron 이 09:00 KST 이후로 지연 실행돼도 이미 확정된 당일 예측·일봉을 덮어쓰지 않는다.
-    if existing and is_late:
+    # v2.3.0 — 자정을 넘겨 다음 날 실행된 지연 전제(premarket)는 어느 날짜로도 새로 만들지 않는다(룩어헤드 차단).
+    if (existing and is_late) or (existing and date < today):
         summary = {
             "date": date, "status": "late_skipped", "late": True,
             "reason": "09:00 KST 이후 지연 실행 — 이미 확정된 당일 장전 예측을 덮어쓰지 않고 스킵",
@@ -1360,133 +1473,168 @@ def cmd_premarket(store: Store, date: str) -> dict:
             "existing_signal": existing.get("signal"),
             "existing_composite": existing.get("composite_score"),
         }
-        log_pipeline_run(store, "premarket", date, "late_skipped", summary)
+        log_pipeline_run(store, "premarket", date, "late_skipped", summary, trigger)
         print(f"[premarket] {date} late_skipped — 09:00 KST 이후 지연 실행({now.strftime('%H:%M')}), 기존 예측 유지", file=sys.stderr)
+        return summary
+    if date < today and not existing:
+        summary = {"date": date, "status": "stale_skipped", "late": True,
+                   "reason": "지난 거래일의 장전 예측은 사후 생성하지 않음(룩어헤드 차단)"}
+        log_pipeline_run(store, "premarket", date, "late_skipped", summary, trigger)
         return summary
     if existing and existing.get("evaluated_at"):
         summary = {"date": date, "status": "already_evaluated_skip"}
-        log_pipeline_run(store, "premarket", date, "skip", summary)
+        log_pipeline_run(store, "premarket", date, "skip", summary, trigger)
         return summary
-    ensure_forward_accounts(store, date, now=ts)
-    ensure_risk_rules(store, now=ts)
-    # 09:00 KST 이후 지연 실행(기존 예측 없음)이면 과거 확정 일봉을 덮어쓰지 않고 누락 행만 채운다.
-    res = collect_and_store(store, protect_daily=is_late)
-    sig = res["signal"]
-    # 장전 기준가 저장: KRX 전일 종가(실제 체결가) 우선, 실패 시 이론가 대체 표시.
+    tok = claim_job(store, "premarket", date, trigger)
+    if tok is None:
+        return {"date": date, "status": "in_progress_skipped", "note": "다른 실행이 이 단계를 처리 중입니다"}
     try:
-        live = fetch_live_quote(store)
-        save_latest_quote(store, int(live["price"]), live.get("gold_usd"), live.get("usdkrw"),
-                          ts, "premarket", live.get("source_label") or "KRX 전일 종가 (실제 체결가)",
-                          krx_price=live.get("krx_price"), theory_price=live.get("theory_price"),
-                          premium_pct=live.get("premium_pct"), krx_traded_at=live.get("krx_traded_at"))
-    except Exception as e:  # noqa: BLE001
-        print(f"[quote] 장전 실시간 시세 실패 — 예측 기준가로 저장: {e}", file=sys.stderr)
-        save_latest_quote(store, int(sig["price_basis"]), res["latest"].get("gold_usd"),
-                          res["latest"].get("usdkrw"), ts, "premarket",
-                          "이론가 대체 표시 (장전)", theory_price=int(sig["price_basis"]))
-    prune_news(store)
-    store.execute(
-        """INSERT INTO forward_predictions
-           (predict_date, generated_at, price_basis, price_basis_source, composite_score, quant_score,
-            news_score, signal, signal_label, expected_move_pct, expected_signed_pct, expected_low_pct,
-            expected_high_pct, fee_edge_pct, friction_pct, passes_fee, passes_friction, confidence,
-            vol20_pct, reason1, reason2, reason3)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(predict_date) DO UPDATE SET
-             generated_at=excluded.generated_at, price_basis=excluded.price_basis,
-             price_basis_source=excluded.price_basis_source, composite_score=excluded.composite_score,
-             quant_score=excluded.quant_score, news_score=excluded.news_score, signal=excluded.signal,
-             signal_label=excluded.signal_label, expected_move_pct=excluded.expected_move_pct,
-             expected_signed_pct=excluded.expected_signed_pct, expected_low_pct=excluded.expected_low_pct,
-             expected_high_pct=excluded.expected_high_pct, fee_edge_pct=excluded.fee_edge_pct,
-             friction_pct=excluded.friction_pct, passes_fee=excluded.passes_fee,
-             passes_friction=excluded.passes_friction, confidence=excluded.confidence,
-             vol20_pct=excluded.vol20_pct, reason1=excluded.reason1, reason2=excluded.reason2,
-             reason3=excluded.reason3
-           WHERE forward_predictions.evaluated_at IS NULL""",
-        (date, ts, sig["price_basis"], sig["price_source"], sig["composite_score"], sig["quant_score"],
-         sig["news_score"], sig["signal"], sig["signal_label"], sig["expected_move_pct"],
-         sig["expected_signed_pct"], sig["expected_low_pct"], sig["expected_high_pct"],
-         sig["fee_edge_pct"], sig["friction_pct"], sig["passes_fee"], sig["passes_friction"],
-         sig["confidence"], sig["vol20_pct"], sig["reason1"], sig["reason2"], sig["reason3"]))
-    tstats = res.get("translate") or get_translate_stats()
-    summary = {"date": date, "signal": sig["signal"], "signal_label": sig["signal_label"],
-               "composite": sig["composite_score"], "quant": sig["quant_score"], "news": sig["news_score"],
-               "price_basis": sig["price_basis"], "expected_move_pct": sig["expected_move_pct"],
-               "generated_at": ts, "news_count": len(res["items"]),
-               "translate_api_calls": int(tstats.get("translate_api_calls", 0)),
-               "translate_items": int(tstats.get("translate_items", 0)),
-               "translate_chunks": int(tstats.get("translate_chunks", 0)),
-               "translate_failed": int(tstats.get("translate_failed", 0))}
-    if is_late:
-        summary["late"] = True
-        summary["late_mode"] = "created_without_existing_prediction"
-        summary["note"] = "09:00 KST 이후 지연 실행 — 기존 일봉 보호(누락 행만 적재), 기존 예측 없어 지연 생성"
-    log_pipeline_run(store, "premarket", date, "ok", summary)
-    return summary
+        ensure_forward_accounts(store, date, now=ts)
+        ensure_risk_rules(store, now=ts)
+        # 09:00 KST 이후 지연 실행(기존 예측 없음)이면 과거 확정 일봉을 덮어쓰지 않고 누락 행만 채운다.
+        res = collect_and_store(store, protect_daily=is_late)
+        sig = res["signal"]
+        # 장전 기준가 저장: KRX 전일 종가(실제 체결가) 우선, 실패 시 이론가 대체 표시.
+        try:
+            live = fetch_live_quote(store)
+            save_latest_quote(store, int(live["price"]), live.get("gold_usd"), live.get("usdkrw"),
+                              ts, "premarket", live.get("source_label") or "KRX 전일 종가 (실제 체결가)",
+                              krx_price=live.get("krx_price"), theory_price=live.get("theory_price"),
+                              premium_pct=live.get("premium_pct"), krx_traded_at=live.get("krx_traded_at"))
+        except Exception as e:  # noqa: BLE001
+            print(f"[quote] 장전 실시간 시세 실패 — 예측 기준가로 저장: {e}", file=sys.stderr)
+            save_latest_quote(store, int(sig["price_basis"]), res["latest"].get("gold_usd"),
+                              res["latest"].get("usdkrw"), ts, "premarket",
+                              "이론가 대체 표시 (장전)", theory_price=int(sig["price_basis"]))
+        prune_news(store)
+        store.execute(
+            """INSERT INTO forward_predictions
+               (predict_date, generated_at, price_basis, price_basis_source, composite_score, quant_score,
+                news_score, signal, signal_label, expected_move_pct, expected_signed_pct, expected_low_pct,
+                expected_high_pct, fee_edge_pct, friction_pct, passes_fee, passes_friction, confidence,
+                vol20_pct, reason1, reason2, reason3)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(predict_date) DO UPDATE SET
+                 generated_at=excluded.generated_at, price_basis=excluded.price_basis,
+                 price_basis_source=excluded.price_basis_source, composite_score=excluded.composite_score,
+                 quant_score=excluded.quant_score, news_score=excluded.news_score, signal=excluded.signal,
+                 signal_label=excluded.signal_label, expected_move_pct=excluded.expected_move_pct,
+                 expected_signed_pct=excluded.expected_signed_pct, expected_low_pct=excluded.expected_low_pct,
+                 expected_high_pct=excluded.expected_high_pct, fee_edge_pct=excluded.fee_edge_pct,
+                 friction_pct=excluded.friction_pct, passes_fee=excluded.passes_fee,
+                 passes_friction=excluded.passes_friction, confidence=excluded.confidence,
+                 vol20_pct=excluded.vol20_pct, reason1=excluded.reason1, reason2=excluded.reason2,
+                 reason3=excluded.reason3
+               WHERE forward_predictions.evaluated_at IS NULL""",
+            (date, ts, sig["price_basis"], sig["price_source"], sig["composite_score"], sig["quant_score"],
+             sig["news_score"], sig["signal"], sig["signal_label"], sig["expected_move_pct"],
+             sig["expected_signed_pct"], sig["expected_low_pct"], sig["expected_high_pct"],
+             sig["fee_edge_pct"], sig["friction_pct"], sig["passes_fee"], sig["passes_friction"],
+             sig["confidence"], sig["vol20_pct"], sig["reason1"], sig["reason2"], sig["reason3"]))
+        tstats = res.get("translate") or get_translate_stats()
+        summary = {"date": date, "signal": sig["signal"], "signal_label": sig["signal_label"],
+                   "composite": sig["composite_score"], "quant": sig["quant_score"], "news": sig["news_score"],
+                   "price_basis": sig["price_basis"], "expected_move_pct": sig["expected_move_pct"],
+                   "generated_at": ts, "news_count": len(res["items"]),
+                   "translate_api_calls": int(tstats.get("translate_api_calls", 0)),
+                   "translate_items": int(tstats.get("translate_items", 0)),
+                   "translate_chunks": int(tstats.get("translate_chunks", 0)),
+                   "translate_failed": int(tstats.get("translate_failed", 0))}
+        if is_late:
+            summary["late"] = True
+            summary["late_mode"] = "created_without_existing_prediction"
+            summary["note"] = "09:00 KST 이후 지연 실행 — 기존 일봉 보호(누락 행만 적재), 기존 예측 없어 지연 생성"
+        log_pipeline_run(store, "premarket", date, "ok", summary, trigger)
+        return summary
+    finally:
+        release_job(store, "premarket", date, tok)
 
 
 # ---------------------------------------------------------------------------
 # JOB: open_check (09:40 KST 개장 40분 후 진정 체크)
 # ---------------------------------------------------------------------------
-def cmd_open_check(store: Store, date: str) -> dict:
-    skip = holiday_skip_summary(store, "open_check", date)
+def cmd_open_check(store: Store, date: str, trigger: str = "cron") -> dict:
+    skip = holiday_skip_summary(store, "open_check", date, trigger)
     if skip is not None:
         return skip
     ts = now_iso()
+    now = now_kst()
+    today = now.strftime("%Y-%m-%d")
+    mins = now.hour * 60 + now.minute
     # 당일 첫 체크만 인정(09:40 결과를 뒤늦은 수동 실행이 덮어쓰지 않음). no_prediction 은 예측 생성 후 재실행 허용.
     prev_oc = store.query("SELECT status, checked_at FROM forward_open_checks WHERE trade_date = ?", (date,))
     if prev_oc and prev_oc[0]["status"] in ("normal", "overheated"):
         summary = {"date": date, "status": "already_checked", "existing_status": prev_oc[0]["status"],
                    "checked_at": prev_oc[0]["checked_at"]}
-        log_pipeline_run(store, "open_check", date, "skip", summary)
+        log_pipeline_run(store, "open_check", date, "skip", summary, trigger)
         return summary
-    live = None
-    try:
-        live = fetch_live_quote(store)
-    except Exception as e:  # noqa: BLE001 — 시세 소스 실패 시 상태 기록 후 실패 종료(계좌·체크 테이블 무변경)
-        summary = {"date": date, "status": "error", "error": f"시세 조회 실패: {e}"}
-        log_pipeline_run(store, "open_check", date, "error", summary)
-        return summary
-    price = int(live["price"])
-    save_live_quote_for_step(store, live, "open_check")
-    settings = get_settings(store)
-    threshold = float(settings["open_check_gap_pct"])
+    # v2.3.0 — 09:40 개장 체크 시간대(장중)를 벗어난 지연 실행은 기록하지 않는다(장마감 후 종가로 09:40 체크를 오기하지 않도록).
+    #           15:10 체결 가드가 현재가로 재평가하므로 거래 안전에는 영향이 없다.
     pred = get_prediction(store, date)
-    # v2.1.0 — 아침 급등 목표 익절: ±1.5% 과열 가드와 별개로, 보유 중인 관리 봇이 평단 대비 +목표%에 닿으면 익절 신호 기록
-    mtp = effective_morning_tp(store)
-    mtp_hits = evaluate_morning_tp(store, date, price, ts, mtp)
-    mtp_note = f" · 아침 급등 목표 익절 {len(mtp_hits)}건" if mtp_hits else ""
-    mtp_summary = {"enabled": bool(mtp["enabled"]), "pct": mtp["pct"], "source": mtp["source"],
-                   "hits": [{"strategy_id": h["strategy_id"], "rise_pct": h["rise_pct"]} for h in mtp_hits]}
-    if pred:
-        basis = int(pred["price_basis"])
-        gap = round((price - basis) / basis * 100, 4) if basis else 0.0
-        if abs(gap) >= threshold:
-            status = "overheated"
-            side = "급등" if gap > 0 else "급락"
-            note = (f"개장 40분 경과 시세 {price:,}원이 08:30 기준가 {basis:,}원 대비 {gap:+.2f}% {side} "
-                    f"(기준 ±{threshold:.1f}%) → 변동성 과열로 오늘 추격매수 보류(관망)")
+    if date != today or mins > 15 * 60 + 30:
+        if pred:
+            summary = {"date": date, "status": "late_skipped", "late": True,
+                       "reason": "개장 체크(09:40) 시간대를 벗어난 지연 실행 — 15:10 재평가 가드가 대신합니다",
+                       "kst_now": now.isoformat(timespec="seconds")}
+            log_pipeline_run(store, "open_check", date, "late_skipped", summary, trigger)
+            return summary
+        if date != today:
+            summary = {"date": date, "status": "no_prediction", "late": True,
+                       "reason": "지난 거래일에 장전 예측이 없어 개장 체크를 사후 기록하지 않음"}
+            log_pipeline_run(store, "open_check", date, "skip", summary, trigger)
+            return summary
+    tok = claim_job(store, "open_check", date, trigger)
+    if tok is None:
+        return {"date": date, "status": "in_progress_skipped"}
+    try:
+        live = None
+        try:
+            live = fetch_live_quote(store)
+        except Exception as e:  # noqa: BLE001 — 시세 소스 실패 시 상태 기록 후 실패 종료(계좌·체크 테이블 무변경)
+            summary = {"date": date, "status": "error", "error": f"시세 조회 실패: {e}"}
+            log_pipeline_run(store, "open_check", date, "error", summary, trigger)
+            return summary
+        price = int(live["price"])
+        save_live_quote_for_step(store, live, "open_check")
+        settings = get_settings(store)
+        threshold = float(settings["open_check_gap_pct"])
+        pred = get_prediction(store, date)
+        # v2.1.0 — 아침 급등 목표 익절: ±1.5% 과열 가드와 별개로, 보유 중인 관리 봇이 평단 대비 +목표%에 닿으면 익절 신호 기록
+        mtp = effective_morning_tp(store)
+        mtp_hits = evaluate_morning_tp(store, date, price, ts, mtp)
+        mtp_note = f" · 아침 급등 목표 익절 {len(mtp_hits)}건" if mtp_hits else ""
+        mtp_summary = {"enabled": bool(mtp["enabled"]), "pct": mtp["pct"], "source": mtp["source"],
+                       "hits": [{"strategy_id": h["strategy_id"], "rise_pct": h["rise_pct"]} for h in mtp_hits]}
+        if pred:
+            basis = int(pred["price_basis"])
+            gap = round((price - basis) / basis * 100, 4) if basis else 0.0
+            if abs(gap) >= threshold:
+                status = "overheated"
+                side = "급등" if gap > 0 else "급락"
+                note = (f"개장 40분 경과 시세 {price:,}원이 08:30 기준가 {basis:,}원 대비 {gap:+.2f}% {side} "
+                        f"(기준 ±{threshold:.1f}%) → 변동성 과열로 오늘 추격매수 보류(관망)")
+            else:
+                status = "normal"
+                note = (f"개장 40분 경과 시세 {price:,}원 · 08:30 기준가 대비 {gap:+.2f}% "
+                        f"(기준 ±{threshold:.1f}% 이내) → 변동성 진정 확인")
+            store.execute(
+                """INSERT OR REPLACE INTO forward_open_checks
+                   (trade_date, checked_at, price_basis, check_price, gap_pct, threshold_pct, status, note)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (date, ts, basis, price, gap, threshold, status, note + mtp_note))
+            summary = {"date": date, "status": status, "gap_pct": gap, "check_price": price, "basis": basis,
+                       "morning_tp": mtp_summary}
         else:
-            status = "normal"
-            note = (f"개장 40분 경과 시세 {price:,}원 · 08:30 기준가 대비 {gap:+.2f}% "
-                    f"(기준 ±{threshold:.1f}% 이내) → 변동성 진정 확인")
-        store.execute(
-            """INSERT OR REPLACE INTO forward_open_checks
-               (trade_date, checked_at, price_basis, check_price, gap_pct, threshold_pct, status, note)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (date, ts, basis, price, gap, threshold, status, note + mtp_note))
-        summary = {"date": date, "status": status, "gap_pct": gap, "check_price": price, "basis": basis,
-                   "morning_tp": mtp_summary}
-    else:
-        store.execute(
-            """INSERT OR REPLACE INTO forward_open_checks
-               (trade_date, checked_at, price_basis, check_price, gap_pct, threshold_pct, status, note)
-               VALUES (?, ?, NULL, ?, NULL, ?, 'no_prediction', ?)""",
-            (date, ts, price, threshold, "08:30 장전 예측이 없어 개장 진정 체크를 건너뜁니다." + mtp_note))
-        summary = {"date": date, "status": "no_prediction", "check_price": price, "morning_tp": mtp_summary}
-    log_pipeline_run(store, "open_check", date, "ok", summary)
-    return summary
+            store.execute(
+                """INSERT OR REPLACE INTO forward_open_checks
+                   (trade_date, checked_at, price_basis, check_price, gap_pct, threshold_pct, status, note)
+                   VALUES (?, ?, NULL, ?, NULL, ?, 'no_prediction', ?)""",
+                (date, ts, price, threshold, "08:30 장전 예측이 없어 개장 진정 체크를 건너뜁니다." + mtp_note))
+            summary = {"date": date, "status": "no_prediction", "check_price": price, "morning_tp": mtp_summary}
+        log_pipeline_run(store, "open_check", date, "ok", summary, trigger)
+        return summary
+    finally:
+        release_job(store, "open_check", date, tok)
 
 
 # ---------------------------------------------------------------------------
@@ -1523,37 +1671,72 @@ def _sma_context(store: Store, ref_price: int) -> tuple[float | None, float]:
     return sma20, round(day_ret, 4)
 
 
-def cmd_trade(store: Store, date: str) -> dict:
-    skip = holiday_skip_summary(store, "trade", date)
+def cmd_trade(store: Store, date: str, trigger: str = "cron") -> dict:
+    skip = holiday_skip_summary(store, "trade", date, trigger)
     if skip is not None:
         return skip
     ts = now_iso()
     settings = get_settings(store)
-    # 같은 날 trade 단계가 이미 성공한 뒤 다시 실행(중복 실행)되면 쿨다운 일수를 두 번 차감하지 않는다.
-    prior_ok = store.query(
-        "SELECT 1 AS x FROM pipeline_runs WHERE job = 'trade' AND trade_date = ? AND status = 'ok' LIMIT 1", (date,))
-    already_ran_today = bool(prior_ok)
-    try:
-        live = fetch_live_quote(store)
-    except Exception as e:  # noqa: BLE001
-        summary = {"date": date, "status": "error", "error": f"시세 조회 실패: {e}"}
-        log_pipeline_run(store, "trade", date, "error", summary)
-        return summary
-    ref_price = int(live["price"])
-    save_live_quote_for_step(store, live, "trade")
     kst_now = now_kst()
-    in_session = (kst_now.weekday() < 5) and (dt.time(9, 0) <= kst_now.time() <= dt.time(15, 30))
-    timing = "intraday" if in_session else "delayed"
-    timing_note = (
-        f"장중 체결 ({kst_now.strftime('%H:%M')} KST · 기준가 {ref_price:,}원)" if in_session else
-        f"지연 체결(장외) — 배치 실행 시각 {kst_now.strftime('%H:%M')} KST, 장마감(15:30) 이후 시세 기준"
-    )
+    today = kst_now.strftime("%Y-%m-%d")
+    mins = kst_now.hour * 60 + kst_now.minute
+    if date > today:
+        summary = {"date": date, "status": "skip", "reason": "미래 날짜 — 실행하지 않음"}
+        log_pipeline_run(store, "trade", date, "skip", summary, trigger)
+        return summary
     pred = get_prediction(store, date)
     if not pred:
-        summary = {"date": date, "status": "skipped_no_prediction", "ref_price": ref_price}
-        log_pipeline_run(store, "trade", date, "skip", summary)
+        # 예측이 없으면 체결 단계는 건너뛴다(기존 동작 유지 — 참고용 현재가만 기록).
+        ref_now = None
+        try:
+            ref_now = int(fetch_live_quote(store)["price"])
+        except Exception:  # noqa: BLE001
+            ref_now = None
+        summary = {"date": date, "status": "skipped_no_prediction", "ref_price": ref_now}
+        log_pipeline_run(store, "trade", date, "skip", summary, trigger)
         return summary
-
+    # v2.3.0 — 같은 거래일 trade 단계가 이미 정상 완료됐으면 다시 체결하지 않는다(멱등 — GitHub 지연 실행·소급 보정 경합 방지).
+    if job_completed(store, "trade", date):
+        summary = {"date": date, "status": "already_ran", "actions": [],
+                   "note": "이 거래일 체결 단계는 이미 완료됐습니다"}
+        log_pipeline_run(store, "trade", date, "skip", summary, trigger)
+        return summary
+    # v2.3.0 — 장중(09:00~15:30 KST, 당일)일 때만 실시간 시세로 체결한다.
+    #           장외·지연 실행은 그 거래일의 확정 종가로 소급 보정(catchup) 하거나, 종가가 없으면 체결하지 않는다.
+    in_session = (date == today) and (kst_now.weekday() < 5) and (dt.time(9, 0) <= kst_now.time() <= dt.time(15, 30))
+    if in_session:
+        try:
+            live = fetch_live_quote(store)
+        except Exception as e:  # noqa: BLE001
+            summary = {"date": date, "status": "error", "error": f"시세 조회 실패: {e}"}
+            log_pipeline_run(store, "trade", date, "error", summary, trigger)
+            return summary
+        ref_price = int(live["price"])
+        price_source = live["source"]
+        save_live_quote_for_step(store, live, "trade")
+        timing = "intraday"
+        timing_note = f"장중 체결 ({kst_now.strftime('%H:%M')} KST · 기준가 {ref_price:,}원)"
+    elif date == today and mins < 9 * 60:
+        summary = {"date": date, "status": "skip", "reason": "장 시작 전 — 체결 단계는 15:10 이후에 실행"}
+        log_pipeline_run(store, "trade", date, "skip", summary, trigger)
+        return summary
+    else:
+        close_px, close_src = get_close_price_for_date(store, date)
+        if not close_px:
+            summary = {"date": date, "status": "no_reference_price",
+                       "reason": f"{date} 거일 종가를 찾지 못해 지연 체결을 보류했습니다"}
+            log_pipeline_run(store, "trade", date, "skip", summary, trigger)
+            return summary
+        ref_price = int(close_px)
+        price_source = close_src or "daily_close"
+        timing = "catchup"
+        timing_note = (f"소급 보정 — {date} KRX 종가 {ref_price:,}원 기준 "
+                       f"(실행 {kst_now.strftime('%m-%d %H:%M')} KST, 소스 {price_source})")
+        live = {"source": price_source}
+    tok = claim_job(store, "trade", date, trigger)
+    if tok is None:
+        return {"date": date, "status": "in_progress_skipped", "note": "다른 실행이 이 거래일 체결을 처리 중입니다"}
+    already_ran_today = False
     # 09:40 open_check 상태를 맹신하지 않고, 15:10 현재 시세와 08:30 기준가를 다시 비교한다.
     # (오전 정상 → 오후 급변 시 보류 / 오전 과열 → 오후 진정 시 허용 / open_check 가 없거나 no_prediction 이어도 가드 동작)
     oc = store.query("SELECT status FROM forward_open_checks WHERE trade_date = ?", (date,))
@@ -1679,27 +1862,50 @@ def cmd_trade(store: Store, date: str) -> dict:
                "guard": guard, "actions": actions_summary,
                "morning_tp": {"enabled": bool(mtp["enabled"]), "pct": mtp["pct"], "source": mtp["source"],
                               "signals": sorted(mtp_signal_sids)}}
-    log_pipeline_run(store, "trade", date, "ok", summary)
+    log_pipeline_run(store, "trade", date, "ok", summary, trigger)
+    release_job(store, "trade", date, tok)
     return summary
 
 
 # ---------------------------------------------------------------------------
 # JOB: settle (15:45 KST 장마감 종가 정산)
 # ---------------------------------------------------------------------------
-def cmd_settle(store: Store, date: str) -> dict:
-    skip = holiday_skip_summary(store, "settle", date)
+def cmd_settle(store: Store, date: str, trigger: str = "cron") -> dict:
+    skip = holiday_skip_summary(store, "settle", date, trigger)
     if skip is not None:
         return skip
     ts = now_iso()
-    try:
-        live = fetch_live_quote(store)
-        close_price = int(live["price"])
-        close_source = live["source"]
-        save_live_quote_for_step(store, live, "settle")
-    except Exception as e:  # noqa: BLE001
-        summary = {"date": date, "status": "error", "error": f"종가 시세 실패: {e}"}
-        log_pipeline_run(store, "settle", date, "error", summary)
+    kst_now = now_kst()
+    today = kst_now.strftime("%Y-%m-%d")
+    if date > today:
+        summary = {"date": date, "status": "skip", "reason": "미래 날짜 — 실행하지 않음"}
+        log_pipeline_run(store, "settle", date, "skip", summary, trigger)
         return summary
+    tok = claim_job(store, "settle", date, trigger)
+    if tok is None:
+        return {"date": date, "status": "in_progress_skipped", "note": "다른 실행이 이 거래일 정산을 처리 중입니다"}
+    # v2.3.0 — 당일이면 실시간 시세(장마감 후에는 당일 종가), 지난 거래일이면 그날의 확정 종가로 소급 정산한다.
+    if date == today:
+        try:
+            live = fetch_live_quote(store)
+            close_price = int(live["price"])
+            close_source = live["source"]
+            save_live_quote_for_step(store, live, "settle")
+        except Exception as e:  # noqa: BLE001
+            summary = {"date": date, "status": "error", "error": f"종가 시세 실패: {e}"}
+            log_pipeline_run(store, "settle", date, "error", summary, trigger)
+            release_job(store, "settle", date, tok)
+            return summary
+    else:
+        close_px, close_src = get_close_price_for_date(store, date)
+        if not close_px:
+            summary = {"date": date, "status": "no_reference_price",
+                       "reason": f"{date} 거래일 종가를 찾지 못해 소급 정산을 보류했습니다"}
+            log_pipeline_run(store, "settle", date, "skip", summary, trigger)
+            release_job(store, "settle", date, tok)
+            return summary
+        close_price = int(close_px)
+        close_source = close_src or "daily_close"
     prune_news(store)
 
     eval_summary = None
@@ -1746,7 +1952,8 @@ def cmd_settle(store: Store, date: str) -> dict:
 
     summary = {"date": date, "close_price": close_price, "close_source": close_source,
                "evaluation": eval_summary, "snapshots": snap_summary}
-    log_pipeline_run(store, "settle", date, "ok", summary)
+    log_pipeline_run(store, "settle", date, "ok", summary, trigger)
+    release_job(store, "settle", date, tok)
     return summary
 
 
@@ -1768,14 +1975,24 @@ def pick_auto_job() -> str:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="gold-signal-desk pipeline")
     ap.add_argument("--job", default="auto",
-                    choices=["auto", "init", "premarket", "open_check", "trade", "settle"])
+                    choices=["auto", "init", "premarket", "open_check", "trade", "settle", "ping"])
     ap.add_argument("--date", default=None, help="KST 거래일 YYYY-MM-DD (기본: 오늘)")
+    ap.add_argument("--trigger", default="cron", choices=["cron", "worker", "dispatch", "catchup", "manual"],
+                    help="실행 경로 — cron(GitHub schedule) / worker(Cloudflare Worker cron) / dispatch / catchup / manual")
     ap.add_argument("--dry-run", action="store_true", help="저장소에 쓰지 않고 수집·계산 결과만 출력")
     ap.add_argument("--local-db", default=None, help="로컬 SQLite 파일 경로 (D1 대신)")
     args = ap.parse_args(argv)
 
     date = args.date or kst_today_str()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(date)):
+        print(f"[pipeline] --date 형식 오류: {date!r} (YYYY-MM-DD)", file=sys.stderr)
+        return 2
+    trigger = args.trigger or "cron"
     job = pick_auto_job() if args.job == "auto" else args.job
+    if job == "ping":
+        print(json.dumps({"job": "ping", "kst_now": now_kst().isoformat(timespec="seconds"), "date": date,
+                          "trigger": trigger, "ok": True}, ensure_ascii=False))
+        return 0
     if args.dry_run:
         # 네트워크 수집만 검증
         rows = build_daily_rows()
@@ -1794,13 +2011,13 @@ def main(argv=None) -> int:
         if job == "init":
             out = cmd_init(store, date)
         elif job == "premarket":
-            out = cmd_premarket(store, date)
+            out = cmd_premarket(store, date, trigger)
         elif job == "open_check":
-            out = cmd_open_check(store, date)
+            out = cmd_open_check(store, date, trigger)
         elif job == "trade":
-            out = cmd_trade(store, date)
+            out = cmd_trade(store, date, trigger)
         elif job == "settle":
-            out = cmd_settle(store, date)
+            out = cmd_settle(store, date, trigger)
         else:
             raise SystemExit(f"unknown job {job}")
         print(json.dumps({"job": job, "date": date, "result": out}, ensure_ascii=False, indent=1))

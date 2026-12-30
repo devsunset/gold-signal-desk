@@ -462,6 +462,17 @@ export async function buildForwardPayload(env, user = null) {
     }, sc);
   });
   const ms = marketStatus();
+  // v2.3.0 — 오늘 단계별 실행 경로(cron/worker/dispatch/catchup) + 최근 소급 보정 이력 — UI 표기용(없으면 빈 값)
+  let stepTriggers = {};
+  let catchupRecent = [];
+  try {
+    const [runRows, cRows] = await bq(env, [
+      ["SELECT job, trigger FROM pipeline_runs WHERE trade_date = ? AND status = 'ok' AND job IN ('premarket','open_check','trade','settle') ORDER BY id ASC", [preds.today.date]],
+      ["SELECT job, trade_date, run_at FROM pipeline_runs WHERE trigger = 'catchup' AND status = 'ok' ORDER BY id DESC LIMIT 10", []],
+    ]);
+    for (const r of runRows) stepTriggers[r.job] = r.trigger || 'cron';
+    catchupRecent = cRows.map((r) => ({ job: r.job, trade_date: r.trade_date, run_at: r.run_at }));
+  } catch (e) { stepTriggers = {}; catchupRecent = []; }
   // 오늘 4단계 진행 상태 (trade 단계는 성공한 trade 실행이 있을 때만 'no_trade')
   const todayPred = preds.today.prediction;
   const todayCheck = preds.today.open_check;
@@ -509,7 +520,10 @@ export async function buildForwardPayload(env, user = null) {
     trades,
     user: user ? { id: user.id, username: user.username, display_name: user.display_name } : null,
     my_bot_states: core.my_bot_states,
-    today: { ...preds.today, snapshot_today: snapshotToday, phases },
+    today: { ...preds.today, snapshot_today: snapshotToday, phases,
+      step_triggers: stepTriggers,
+      catchup_used: Object.values(stepTriggers).includes('catchup') },
+    catchup_recent: catchupRecent,
     risk: {
       rules: core.rules,
       settings: core.settings,

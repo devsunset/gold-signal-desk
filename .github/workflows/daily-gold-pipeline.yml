@@ -5,13 +5,17 @@ name: gold-signal-desk daily pipeline
 #   09:40 KST (00:40 UTC)       open_check — 개장 40분 후 진정 체크 (±1.5% 급변 시 추격매수 보류)
 #   15:08 KST (06:08 UTC)       trade      — 15:10 마감 20분 전 최종 판단·체결 (마감 15:30 전, 슬리피지 반영)
 #   15:43 KST (06:43 UTC)       settle     — 15:45 장마감 종가 정산 · 예측 적중 정산
-# cron 은 Best-effort 로 수 분 지연될 수 있어 앞 단계들을 몇 분 앞당겨 둡니다.
-# 지연이 길어져 premarket 이 09:00 KST 이후에 실행되면 안전 가드가 작동합니다(v2.2.0):
-#   - 당일 forward_predictions 가 이미 있으면 덮어쓰지 않고 pipeline_runs 에 late_skipped 로 기록 후 종료
-#   - 기존 예측이 없어 지연 생성할 때도 과거 확정 daily_prices 행은 덮어쓰지 않고 누락 행만 적재
-# 09:40 open_check 가 미집계여도 15:10 trade 가 현재가(±1.5%) 재평가로 안전 진행하고 guard 에 open_check_missing 을 남깁니다.
-# KRX 휴장일·주말에는 파이프라인이 holiday 로그만 남기고 정상 종료(exit 0)합니다.
-# 치명 오류(시세 조회 실패 등)는 collect_and_predict.py 가 exit 1 로 끝나 이 워크플로가 빨간불(실패)로 표합니다 — 조용한 초록불 금지.
+#
+# v2.3.0 — 이중 스케줄러:
+#   1차: Cloudflare Worker Cron Trigger(workers/cron) → 이 워크플로를 workflow_dispatch(job·date·trigger=worker)로 호출(정각 실행).
+#   2차: 아래 GitHub schedule — 무료 러너 cron 은 실측 4~10시간씩 지연되므로 '백업'이다.
+#        지연 실행이어도 하루가 밀리지 않도록, schedule 트리거는 실행 시점이 아니라
+#        '크론 슬롯 예정 시각'으로 거래일(KST)을 역산한다(resolve_scheduled_target).
+#        이미 완료된 단계는 파이프라인 멱등 가드(pipeline_claims · pipeline_runs.ok · late_skipped)가 건너뛴다.
+#   - 장중(09:00~15:30 KST)이 아니면 trade 는 실시간 시세 대신 그 거래일 확정 종가로 소급 보정(catchup)한다.
+#   - 09:40 시간대를 벗어난 open_check 는 기록하지 않는다(late_skipped, 15:10 재평가 가드가 대신).
+#   - KRX 휴장일·주말에는 파이프라인이 holiday 로그만 남기고 정상 종료(exit 0)합니다.
+#   - 치명 오류(시세 조회 실패 등)는 collect_and_predict.py 가 exit 1 로 끝나 이 워크플로가 빨간불(실패)로 표시한다 — 조용한 초록불 금지.
 on:
   schedule:
     - cron: '23 23 * * 0-4'   # 월~금 08:23 KST (장전 예측)
@@ -21,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       job:
-        description: '실행 단계 (auto 는 현재 KST 시각으로 자동 선택)'
+        description: '실행 단계 (auto 는 현재 KST 시각으로 자동 선택 · ping 은 연결 확인용)'
         type: choice
         default: auto
         options:
@@ -30,6 +34,15 @@ on:
           - open_check
           - trade
           - settle
+          - ping
+      date:
+        description: '거래일 YYYY-MM-DD (비우면 KST 오늘 · schedule 은 슬롯 예정일로 자동 계산)'
+        type: string
+        default: ''
+      trigger:
+        description: '실행 경로 라벨 (worker = Cloudflare Worker cron → dispatch)'
+        type: string
+        default: 'dispatch'
 
 permissions:
   contents: read
@@ -61,17 +74,32 @@ jobs:
           D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          IN_JOB: ${{ github.event.inputs.job }}
+          IN_DATE: ${{ github.event.inputs.date }}
+          IN_TRIGGER: ${{ github.event.inputs.trigger }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
-          JOB="${{ github.event.inputs.job }}"
-          case "${{ github.event.schedule }}" in
-            "23 23 * * 0-4") JOB="premarket" ;;
-            "40 0 * * 1-5")  JOB="open_check" ;;
-            "8 6 * * 1-5")   JOB="trade" ;;
-            "43 6 * * 1-5")  JOB="settle" ;;
-          esac
+          JOB="${IN_JOB:-}"
+          TRIGGER="${IN_TRIGGER:-dispatch}"
+          TARGET_DATE="${IN_DATE:-}"
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            TRIGGER="cron"
+            TARGET_DATE=""
+            case "$EVENT_SCHEDULE" in
+              "23 23 * * 0-4") JOB="premarket" ;;
+              "40 0 * * 1-5")  JOB="open_check" ;;
+              "8 6 * * 1-5")   JOB="trade" ;;
+              "43 6 * * 1-5")  JOB="settle" ;;
+            esac
+            TARGET_DATE=$(python3 -c "import sys; sys.path.insert(0,'scripts'); import collect_and_predict as m; print(m.resolve_scheduled_target(sys.argv[1]))" "$EVENT_SCHEDULE")
+          fi
           if [ -z "$JOB" ] || [ "$JOB" = "auto" ]; then
             JOB=$(python3 -c "import sys; sys.path.insert(0,'scripts'); import collect_and_predict as m; print(m.pick_auto_job())")
           fi
-          echo "KST now: $(TZ=Asia/Seoul date '+%Y-%m-%d %H:%M:%S') / JOB=$JOB"
-          python3 scripts/collect_and_predict.py --job "$JOB"
+          if [ -z "$TARGET_DATE" ]; then
+            TARGET_DATE=$(TZ=Asia/Seoul date '+%Y-%m-%d')
+          fi
+          echo "KST now: $(TZ=Asia/Seoul date '+%Y-%m-%d %H:%M:%S') / JOB=$JOB / DATE=$TARGET_DATE / TRIGGER=$TRIGGER"
+          python3 scripts/collect_and_predict.py --job "$JOB" --date "$TARGET_DATE" --trigger "$TRIGGER"

@@ -8,6 +8,7 @@ import {
 } from '../_lib/domain.js';
 import { loadReferencePrice, prevCloseFor, changeFromPrevClose } from '../_lib/price.js';
 import { getSessionUser } from '../_lib/auth.js';
+import { runCatchUp } from '../_lib/catchup.js';
 
 function pctChange(v, prev) {
   if (v === null || v === undefined || !prev) return null;
@@ -19,6 +20,12 @@ function safeParse(s, fb) { try { return s ? JSON.parse(s) : fb; } catch (e) { r
 export async function onRequestGet(context) {
   const { env, request } = context;
   try {
+    // v2.3.0 — 접속 시 미처리 거래일 단계를 소급 보정(멱등·실패해도 화면은 정상 응답)
+    let catchup = null;
+    try { catchup = await runCatchUp(env); } catch (e) {
+      catchup = null;
+      try { console.error('[CATCHUP_SKIPPED]', e && e.message ? e.message : e); } catch (_) { /* ignore */ }
+    }
     const today = kstDateStr();
     const ms = marketStatus();
     const settings = await readSettings(env);
@@ -124,6 +131,15 @@ export async function onRequestGet(context) {
     ];
 
     const goldKrw = ref ? Number(ref.price) : Number(latest.gold_krw);
+    // v2.3.0 — 오늘 단계별 실행 경로(cron/worker/dispatch/catchup) + 최근 소급 보정 이력
+    let stepTriggers = {};
+    let catchupRecent = [];
+    try {
+      const runRes = await env.DB.prepare("SELECT job, trigger FROM pipeline_runs WHERE trade_date = ? AND status = 'ok' AND job IN ('premarket','open_check','trade','settle') ORDER BY id ASC").bind(today).all();
+      for (const rr of runRes.results || []) stepTriggers[rr.job] = rr.trigger || 'cron';
+      const cRes = await env.DB.prepare("SELECT job, trade_date, run_at FROM pipeline_runs WHERE trigger = 'catchup' AND status = 'ok' ORDER BY id DESC LIMIT 10").all();
+      catchupRecent = (cRes.results || []).map((r) => ({ job: r.job, trade_date: r.trade_date, run_at: r.run_at }));
+    } catch (e) { stepTriggers = {}; catchupRecent = []; }
     // v2.2.4 — 전일 종가·등락은 price.js 공용 헬퍼로 계산한다(수동매매 /api/portfolio 와 같은 규칙·같은 값).
     // 실시간/장중 기준가(latest_quote)가 최신 일봉(전일 종가)보다 뒤 날짜의 "장중·장후" 시세면 직전 종가는 최신 일봉이다.
     // (장전 스냅샷 source_kind='premarket' 은 최신 일봉 종가 자체가 기준가이므로 그 전일 일봉이 전일 종가다.)
@@ -241,6 +257,8 @@ export async function onRequestGet(context) {
 
     const payload = {
       ok: true, version: VERSION, kstNow: ms.kstNow, market_status: ms,
+      catchup,
+      catchup_recent: catchupRecent,
       seed_scale: globalScale,
       display_seed: seedInfo.displaySeed,
       base_seed: seedInfo.baseSeed,
@@ -332,6 +350,8 @@ export async function onRequestGet(context) {
           open_check: todayCheckOut, trades_today: tradesToday,
           trade_run_status: tradeRun ? tradeRun.status : null,
           phases,
+          step_triggers: stepTriggers,
+          catchup_used: Object.values(stepTriggers).includes('catchup'),
         },
         recent_predictions: recentPreds.slice(-4).reverse().map((p) => ({
           predict_date: p.predict_date, generated_at: p.generated_at, signal: p.signal, signal_label: p.signal_label,

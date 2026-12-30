@@ -66,6 +66,7 @@ def make_store(tmpdir: str) -> Store:
     store.conn.executescript((ROOT / "db/migrations/0002_qa_hardening.sql").read_text(encoding="utf-8"))
     store.conn.executescript((ROOT / "db/migrations/0003_krx_price.sql").read_text(encoding="utf-8"))
     store.conn.executescript((ROOT / "db/migrations/0006_news_title_ko.sql").read_text(encoding="utf-8"))
+    store.conn.executescript((ROOT / "db/migrations/0007_pipeline_cron_catchup.sql").read_text(encoding="utf-8"))
     store.conn.execute("DELETE FROM forward_accounts")
     store.conn.execute("DELETE FROM risk_rules")
     store.conn.commit()
@@ -1229,6 +1230,205 @@ class TestV220LateGuardAndNews(unittest.TestCase):
         rows = self.store.query("SELECT title, title_ko FROM news")
         self.assertEqual(len(rows), 5)
         self.assertTrue(all(r["title_ko"] is None for r in rows))
+
+
+
+class TestV230CronTargetDateAndCatchup(unittest.TestCase):
+    """v2.3.0 — 지연 cron 거래일 역산(resolve_scheduled_target) · 장외 소급 체결(catchup) · 멱등 잠금."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._orig = {
+            "build_daily_rows": cp.build_daily_rows,
+            "collect_news": cp.collect_news,
+            "fetch_live_quote": cp.fetch_live_quote,
+            "fetch_krx_gold_daily": cp.fetch_krx_gold_daily,
+            "now_kst": cp.now_kst,
+            "DATA_DIR": cp.DATA_DIR,
+        }
+        self.store = make_store(self.tmp.name)
+        self.now = [kst_at("2026-12-28", 8, 30)]
+        self.live = {"price": 157000, "fail": False}
+        self.naver_hist = {"2026-12-28": 155770, "2026-12-29": 155380}
+        cp.DATA_DIR = Path(self.tmp.name) / "data"
+        cp.now_kst = lambda: self.now[0]
+        cp.build_daily_rows = self._fake_rows
+        cp.collect_news = lambda: [{
+            "url_hash": "v230-news-1", "title": "Gold holds steady", "link": "https://example.com/n/1",
+            "source": "TestWire", "published_at": "2026-12-27T00:00:00+00:00", "query": "gold", "lang": "en",
+            "summary": "테스트", "sentiment_score": 0.0, "sentiment_label": "중립", "keywords": "[]",
+            "collected_at": "2026-12-28T08:00:00+09:00",
+        }]
+        cp.fetch_live_quote = self._fake_quote
+        cp.fetch_krx_gold_daily = self._fake_krx_daily
+
+    def tearDown(self):
+        for k, v in self._orig.items():
+            setattr(cp, k, v)
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _fake_rows(self):
+        today = self.now[0].date().isoformat()
+        out, d = [], dt.date(2026, 10, 1)
+        while d < dt.date.fromisoformat(today):
+            ds = d.isoformat()
+            if krx.is_trading_day(ds):
+                out.append({
+                    "trade_date": ds, "gold_usd": 3600.0, "usdkrw": 1338.0, "dxy": 104.0,
+                    "us10y": 4.2, "vix": 16.0, "gold_krw": 150000, "gold_krw_krx": 150000,
+                    "gold_krw_theory": 150000, "premium_pct": None, "price_source": "krx",
+                    "mom5_pct": 0.5, "mom20_pct": 1.0, "fx10_pct": 0.1, "dxy10_pct": -0.1,
+                    "us10y_bp": -1.0, "vol20_pct": 3.0, "quant_score": 0, "is_trading_day": 1,
+                })
+            d += dt.timedelta(days=1)
+        return out
+
+    def _fake_quote(self, store=None):
+        if self.live["fail"]:
+            raise RuntimeError("시세 소스 응답 없음 (테스트)")
+        return {
+            "price": int(self.live["price"]), "gold_usd": 3600.0, "usdkrw": 1338.0,
+            "quote_time": self.now[0].isoformat(timespec="seconds"), "quote_hm": self.now[0].strftime("%H:%M"),
+            "source": "krx_live", "source_label": "KRX 금시장 실시간 체결가 (테스트)",
+            "fetched_at": self.now[0].isoformat(timespec="seconds"),
+        }
+
+    def _fake_krx_daily(self, max_pages=3):
+        return dict(self.naver_hist)
+
+    # ------------------------------------------------------------------ resolve_scheduled_target
+    def test_resolve_scheduled_target_uses_slot_time_not_run_time(self):
+        utc = dt.timezone.utc
+        # 12-29 15:43 KST settle 슬롯이 12-30 00:28 KST(=12-29 15:28 UTC)에 지연 실행 → 거래일은 12-29
+        self.assertEqual(cp.resolve_scheduled_target("43 6 * * 1-5", dt.datetime(2026, 12, 29, 15, 28, tzinfo=utc)), "2026-12-29")
+        # 12-28 15:08 KST trade 슬롯이 12-29 01:25 KST(=12-28 16:25 UTC)에 지연 실행 → 거래일은 12-28
+        self.assertEqual(cp.resolve_scheduled_target("8 6 * * 1-5", dt.datetime(2026, 12, 28, 16, 25, tzinfo=utc)), "2026-12-28")
+        # 12-23 08:23 KST premarket 슬롯(12-22 23:23 UTC)이 12-23 12:26 KST(=03:26 UTC)에 지연 실행 → 12-23
+        self.assertEqual(cp.resolve_scheduled_target("23 23 * * 0-4", dt.datetime(2026, 12, 23, 3, 26, tzinfo=utc)), "2026-12-23")
+        # 12-23 09:40 KST open_check 가 15:33 KST(=06:33 UTC)에 지연 실행 → 12-23
+        self.assertEqual(cp.resolve_scheduled_target("40 0 * * 1-5", dt.datetime(2026, 12, 23, 6, 33, tzinfo=utc)), "2026-12-23")
+        # 정시 실행은 그날 슬롯 → 같은 KST 날짜
+        self.assertEqual(cp.resolve_scheduled_target("8 6 * * 1-5", dt.datetime(2026, 12, 30, 6, 8, tzinfo=utc)), "2026-12-30")
+        self.assertEqual(cp.resolve_scheduled_target("23 23 * * 0-4", dt.datetime(2026, 12, 30, 23, 23, tzinfo=utc)), "2026-12-31")
+        # 월요일 이른 UTC(일요일 슬롯: premarket 은 UTC 일~목) → 일요일 23:23 UTC → 월요일 KST
+        self.assertEqual(cp.resolve_scheduled_target("23 23 * * 0-4", dt.datetime(2026, 12, 28, 1, 0, tzinfo=utc)), "2026-12-28")
+        # 알 수 없는 schedule 문자열은 KST 오늘로 폴백
+        self.assertEqual(cp.resolve_scheduled_target("0 0 * * *", dt.datetime(2026, 12, 30, 15, 0, tzinfo=utc)), "2026-12-31")
+
+    # ------------------------------------------------------------------ 장외 소급 체결(catchup)
+    def _seed_prediction(self, date: str, signal: str = "buy", score: float = 39.0):
+        self.now[0] = kst_at(date, 8, 30)
+        pm = cp.cmd_premarket(self.store, date)
+        # quant_score 0 → hold 로 만들어지므로, 매수 신호 케이스는 예측 행을 직접 갱신(체결 로직 검증용)
+        self.store.execute(
+            "UPDATE forward_predictions SET signal = ?, signal_label = ?, composite_score = ?, expected_move_pct = 1.6, price_basis = 155700 WHERE predict_date = ?",
+            (signal, {"buy": "매수", "hold": "관망", "sell": "매도"}.get(signal, signal), score, date))
+        return pm
+
+    def test_late_trade_after_close_uses_that_day_close_and_is_idempotent(self):
+        d = "2026-12-28"  # prediction exists; daily_prices 에 12-28 종가(155,770) 저장
+        self._seed_prediction(d, "buy", 39.0)
+        self.store.execute(
+            "INSERT OR REPLACE INTO daily_prices (trade_date, gold_usd, usdkrw, gold_krw, gold_krw_krx, gold_krw_theory, price_source, is_trading_day, updated_at) VALUES (?, 3600, 1338, 155770, 155770, 155770, 'krx', 1, ?)",
+            (d, "2026-12-28T15:45:00+09:00"))
+        # 장외(22:37 KST) 지연 실행 — 현재가(157,000)가 아니라 그 거래일 KRX 종가 155,770 으로 체결
+        self.now[0] = kst_at(d, 22, 37)
+        self.live["price"] = 157000
+        out = cp.cmd_trade(self.store, d, trigger="dispatch")
+        self.assertEqual(out["timing"], "catchup")
+        self.assertEqual(out["ref_price"], 155770)
+        self.assertEqual(out["price_source"], "daily_prices")
+        self.assertIn("소급 보정", out["timing_note"])
+        sides = {a["strategy"]: a["side"] for a in out["actions"]}
+        self.assertEqual(sides.get("ai_signal"), "buy")
+        self.assertEqual(sides.get("fee_guard"), "buy")
+        self.assertEqual(sides.get("momentum_dca"), "buy")
+        n_trades = len(self.store.query("SELECT 1 AS x FROM forward_trades"))
+        # 같은 날 두 번째 실행 → already_ran, 추가 체결 0
+        again = cp.cmd_trade(self.store, d, trigger="cron")
+        self.assertEqual(again["status"], "already_ran")
+        self.assertEqual(len(self.store.query("SELECT 1 AS x FROM forward_trades")), n_trades)
+        # pipeline_runs 에 trigger 기록
+        row = self.store.query("SELECT trigger FROM pipeline_runs WHERE job='trade' AND trade_date=? AND status='ok'", (d,))[0]
+        self.assertEqual(row["trigger"], "dispatch")
+
+    def test_trade_catchup_falls_back_to_naver_history_when_no_daily_row(self):
+        d = "2026-12-29"
+        self._seed_prediction(d, "buy", 39.0)
+        self.store.execute("DELETE FROM daily_prices WHERE trade_date >= ?", (d,))
+        self.now[0] = kst_at("2026-12-30", 0, 30)  # 자정 넘어 지연 실행
+        out = cp.cmd_trade(self.store, d, trigger="cron")
+        self.assertEqual(out["timing"], "catchup")
+        self.assertEqual(out["ref_price"], 155380)   # 12-29 종가(네이버 이력)
+        self.assertEqual(out["price_source"], "naver_krx_history")
+
+    def test_trade_in_session_still_uses_live_quote(self):
+        d = "2026-12-28"
+        self._seed_prediction(d, "hold", -3.0)
+        self.now[0] = kst_at(d, 15, 10)
+        self.live["price"] = 155900
+        out = cp.cmd_trade(self.store, d, trigger="worker")
+        self.assertEqual(out["timing"], "intraday")
+        self.assertEqual(out["ref_price"], 155900)
+        self.assertEqual(out["price_source"], "krx_live")
+
+    def test_open_check_late_after_close_is_skipped_not_recorded_with_close(self):
+        d = "2026-12-28"
+        self._seed_prediction(d, "hold", 0.0)
+        self.now[0] = kst_at(d, 15, 33)  # 장마감 후 지연 실행
+        oc = cp.cmd_open_check(self.store, d, trigger="cron")
+        self.assertEqual(oc["status"], "late_skipped")
+        self.assertEqual(self.store.query("SELECT 1 AS x FROM forward_open_checks WHERE trade_date = ?", (d,)), [])
+        # 시간대 안(09:40)이면 정상 기록
+        self.now[0] = kst_at(d, 9, 40)
+        self.live["price"] = 155800
+        oc2 = cp.cmd_open_check(self.store, d, trigger="worker")
+        self.assertEqual(oc2["status"], "normal")
+        self.assertEqual(oc2["check_price"], 155800)
+
+    def test_settle_past_date_uses_that_day_close_not_todays_quote(self):
+        d = "2026-12-28"
+        self._seed_prediction(d, "sell", -30.0)
+        self.store.execute("UPDATE forward_predictions SET price_basis = 157540 WHERE predict_date = ?", (d,))
+        self.store.execute(
+            "INSERT OR REPLACE INTO daily_prices (trade_date, gold_usd, usdkrw, gold_krw, gold_krw_krx, gold_krw_theory, price_source, is_trading_day, updated_at) VALUES (?, 3600, 1338, 155770, 155770, 155770, 'krx', 1, ?)",
+            (d, "2026-12-28T15:45:00+09:00"))
+        self.now[0] = kst_at("2026-12-30", 0, 28)   # 이틀 뒤 지연 정산
+        self.live["price"] = 153790                  # 지금 시세 — 쓰면 안 된다
+        out = cp.cmd_settle(self.store, d, trigger="cron")
+        self.assertEqual(out["close_price"], 155770)
+        self.assertEqual(out["close_source"], "daily_prices")
+        self.assertEqual(out["evaluation"]["hit"], True)   # sell + 하락(-1.12%) → 적중
+        snap = self.store.query("SELECT price_krw FROM forward_daily_snapshots WHERE trade_date = ? LIMIT 1", (d,))[0]
+        self.assertEqual(snap["price_krw"], 155770)
+
+    def test_premarket_for_past_date_is_never_fabricated(self):
+        d = "2026-12-28"
+        self.now[0] = kst_at("2026-12-29", 9, 0)
+        out = cp.cmd_premarket(self.store, d, trigger="cron")
+        self.assertEqual(out["status"], "stale_skipped")
+        self.assertIsNone(cp.get_prediction(self.store, d))
+        # 미래 날짜도 스킵
+        fut = cp.cmd_trade(self.store, "2027-01-04", trigger="cron")
+        self.assertEqual(fut["status"], "skip")
+
+    def test_claim_blocks_concurrent_run_and_stale_claim_is_reclaimed(self):
+        d = "2026-12-28"
+        self._seed_prediction(d, "hold", 0.0)
+        self.now[0] = kst_at(d, 15, 10)
+        # 다른 실행이 잡고 있는 상황 (방금 잠금)
+        self.store.execute("INSERT INTO pipeline_claims (job, trade_date, claimed_at, trigger) VALUES ('trade', ?, ?, 'catchup')",
+                           (d, f"{self.now[0].isoformat(timespec='seconds')}|catchup|abcdef"))
+        out = cp.cmd_trade(self.store, d, trigger="worker")
+        self.assertEqual(out["status"], "in_progress_skipped")
+        self.assertEqual(self.store.query("SELECT 1 AS x FROM forward_trades WHERE trade_date = ?", (d,)), [])
+        # 15분 넘은 잠금은 크래시로 보고 회수 후 진행
+        self.store.execute("UPDATE pipeline_claims SET claimed_at = ? WHERE job = 'trade' AND trade_date = ?",
+                           (f"{kst_at(d, 14, 40).isoformat(timespec='seconds')}|catchup|abcdef", d))
+        out2 = cp.cmd_trade(self.store, d, trigger="worker")
+        self.assertEqual(out2["status"], "ok") if "status" in out2 else self.assertIn("actions", out2)
+        self.assertEqual(self.store.query("SELECT 1 AS x FROM pipeline_claims WHERE job = 'trade' AND trade_date = ?", (d,)), [])
 
 
 if __name__ == "__main__":

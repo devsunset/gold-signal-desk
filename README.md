@@ -1,7 +1,7 @@
 # GOLD SIGNAL DESK
 
 케이뱅크(NH투자증권 제휴) **KRX 금시장 1g 현물 투자**를 위한 가상 모의투자 · **실전 포워드 테스트** · 거시/뉴스 리서치 데스크.
-Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v2.2.6** (백테스트 '서킷 발동 후 자동 재개' 커스텀 드롭다운 — OS 네이티브 select 팝업 교체)
+Cloudflare Pages + Pages Functions + D1 + Cloudflare Worker Cron Trigger + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v2.3.0** (정각 실행 Cloudflare Worker Cron + 지연 거래일 역산 + 접속 시 소급 보정(Catch-up) — 파이프라인 멱등 잠금·소급 보정 표기)
 
 > ⚠️ 실제 케이뱅크·NH투자증권 계좌 자동 주문 기능은 없습니다. 가상 모의투자·전략 검증용이며 투자 조언이 아닙니다.
 
@@ -51,7 +51,9 @@ Cloudflare Pages + Pages Functions + D1 + GitHub Actions 만으로 동작하는 
 | 3. 최종 판단·체결 | **15:10** (마감 20분 전) | `8 6 * * 1-5` (15:08 KST) | 하루 최대 1회 · 애매하면 매매 없음. **슬리피지 반영 체결가**로 4대 봇 가상 체결 (`forward_trades`). cron 지연으로 15:30 이후 실행되면 `timing='delayed'` + **"지연 체결(장외)"** 배지 |
 | 4. 장마감 종가 정산 | **15:45** | `43 6 * * 1-5` (15:43 KST) | 종가 기준 일별 자산 스냅샷(`forward_daily_snapshots`), 08:30 예측의 적중 여부 정산(`actual_close`, `actual_return_pct`, `hit`) |
 
-- GitHub Actions cron 은 Best-effort 로 수 분 지연될 수 있어 각 단계를 몇 분 앞당겨 실행합니다. 실행 시각은 `executed_at` 에 그대로 기록됩니다.
+- **스케줄러 이중화(v2.3.0)**: 1차는 **Cloudflare Worker Cron Trigger**(`workers/cron`)로 KST 08:23 · 09:40 · 15:08 · 15:43 정각에 깨어나 GitHub Actions `workflow_dispatch`(job · date · trigger=`worker`)를 호출합니다(dispatch 는 즉시 시작). GitHub `schedule` 은 백업으로 남기며, 실측 4~10시간 지연 실행돼도 **실행 시점이 아니라 크론 슬롯 예정 시각으로 KST 거래일을 역산**합니다(`resolve_scheduled_target` — 자정을 넘겨 실행돼도 원래 거래일에 기록).
+- **접속 시 소급 보정(Catch-up, v2.3.0)**: 데스크/자동매매 API(GET `/api/dashboard` · `/api/forward`)를 열 때 미처리 거래일 단계(개장 체크 · 체결 · 정산)를 감지해 `functions/_lib/catchup.js` 가 즉시 보정합니다. 지금 시세가 아니라 **그 거래일의 확정 가격**(장중 접속은 실시간 KRX 체결가, 장외·지난 거래일은 `daily_prices` → 네이버 증권 금현물 일별 종가)을 쓰고, `pipeline_claims(job, trade_date)` 잠금 + `pipeline_runs.ok` 확인으로 **같은 날 두 번 체결·정산하지 않습니다**(Python 파이프라인과 같은 잠금 공유). 보정한 단계는 `pipeline_runs.trigger='catchup'` · `forward_trades.timing='catchup'`(UI **소급 보정** 표시)으로 남습니다. 장전 예측이 없던 거래일은 사후에 예측을 만들지 않으며(거래 없음), 휴장일·주말·미래 날짜는 건너뜁니다.
+- **장외 체결 방지(v2.3.0)**: `trade` 는 당일 09:00~15:30 KST 장중에만 실시간 시세로 체결(`intraday`)하고, 시간대를 벗어나면 그 거래일 확정 종가로 소급 보정(`catchup`)하거나 종가가 없으면 체결하지 않습니다. 09:40 시간대를 벗어난 `open_check` 는 종가로 오기하지 않고 `late_skipped` 로 기록합니다(15:10 재평가 가드가 대신).
 - **cron 지연 시 안전 가드(v2.2.0)**: 09:00 KST 이후에 실행된 `premarket` 은 이미 확정된 당일 `forward_predictions` 를 덮어쓰지 않고 `pipeline_runs` 에 `late_skipped` 로 기록합니다. 기존 예측이 없는 지연 실행도 과거 확정 `daily_prices` 행은 보존(누락 행만 적재)합니다. 09:40 `open_check` 가 미집계여도 15:10 `trade` 는 현재가와 08:30 기준가를 다시 비교(±1.5%)해 안전 진행하며 `guard.open_check_missing=true` 로 남깁니다.
 - 적중 기준: 매수(강력 매수) 신호 = 실제 종가 상승 · 매도(강력 매도) 신호 = 하락 · 관망 = |수익률| ≤ 0.44%(수수료 왕복 미만 변동).
 - 과거 1년 시세는 **데스크 지표(5/20일 모멘텀, 변동성 등) 계산**과 **과거 참고 백테스트 탭**에만 쓰입니다.
@@ -238,6 +240,7 @@ wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0002_qa_ha
 wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0004_multi_user_auth.sql  # v2.0.0 자체 로그인·사용자별 분리
 wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0005_morning_tp_target.sql  # v2.1.0 아침 급등 목표가 익절
 wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0006_news_title_ko.sql  # v2.2.0 뉴스 한글 제목
+wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0007_pipeline_cron_catchup.sql  # v2.3.0 트리거 구분·소급 보정 잠금
 wrangler pages deploy public --project-name gold-signal-desk --branch main
 ```
 
@@ -249,9 +252,14 @@ wrangler pages deploy public --project-name gold-signal-desk --branch main
 
 ---
 
-## 7. GitHub Actions 자동 배치 설정 (선택 Secrets)
+## 7. 자동 배치 설정 — Cloudflare Worker Cron(1차) + GitHub Actions(백업)
 
-워크플로 `.github/workflows/daily-gold-pipeline.yml` 이 매 평일 4회 실행됩니다. 저장소 **Settings → Secrets and variables → Actions** 에 아래를 등록하면 매일 자동으로 예측→체결→정산이 누적됩니다.
+**1차 스케줄러**: `workers/cron` (Cloudflare Worker `gold-signal-desk-cron`)이 평일 KST 08:23 · 09:40 · 15:08 · 15:43 에 깨어나 GitHub REST API 로 `daily-gold-pipeline.yml` 을 `workflow_dispatch` 합니다. Worker Secret `GITHUB_TOKEN`(fine-grained: Actions Read and write) 이 필요하고, 실행 결과는 같은 D1 의 `pipeline_runs(job='dispatch', trigger='worker')` 에 남습니다.
+```bash
+npx wrangler@4 deploy --config workers/cron/wrangler.toml
+printf '%s' "$GITHUB_PAT" | npx wrangler@4 secret put GITHUB_TOKEN --config workers/cron/wrangler.toml
+```
+**백업**: `.github/workflows/daily-gold-pipeline.yml` 의 GitHub `schedule` 4종(지연 실행돼도 거래일 역산 + 멱등 가드로 안전). 저장소 **Settings → Secrets and variables → Actions** 에 아래를 등록하면 매일 자동으로 예측→체결→정산이 누적됩니다.
 
 | Secret | 필수 | 설명 |
 | --- | --- | --- |
@@ -261,7 +269,7 @@ wrangler pages deploy public --project-name gold-signal-desk --branch main
 | `GEMINI_API_KEY` | 선택 | 있으면 뉴스 요약·감성을 Gemini 로 보강 |
 | `GROQ_API_KEY` | 선택 | Gemini 없을 때 Groq 으로 보강 |
 
-수동 실행: 저장소 **Actions → gold-signal-desk daily pipeline → Run workflow** 에서 `premarket` / `open_check` / `trade` / `settle` / `auto` 선택.
+수동 실행: 저장소 **Actions → gold-signal-desk daily pipeline → Run workflow** 에서 `premarket` / `open_check` / `trade` / `settle` / `ping` / `auto` + `date`(YYYY-MM-DD, 비우면 KST 오늘) 선택. Worker 연결 확인: `GET https://gold-signal-desk-cron.devsunset.workers.dev/?job=ping`.
 
 ---
 

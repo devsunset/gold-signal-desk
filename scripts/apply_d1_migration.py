@@ -83,6 +83,12 @@ def is_news_title_ko_applied(store: Store) -> bool:
     return "title_ko" in cols
 
 
+def is_pipeline_cron_catchup_applied(store: Store) -> bool:
+    cols = {r.get("name") for r in store.query("PRAGMA table_info(pipeline_runs)")}
+    tables = {r.get("name") for r in store.query("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    return "trigger" in cols and "pipeline_claims" in tables
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("sql_file", nargs="?", default=str(ROOT / "db" / "migrations" / "0002_qa_hardening.sql"))
@@ -109,6 +115,9 @@ def main(argv=None) -> int:
             return 0
         if path.name.startswith("0006") and is_news_title_ko_applied(store):
             print("[migrate] 0006_news_title_ko 는 이미 적용되어 있습니다 — 건너뜀")
+            return 0
+        if path.name.startswith("0007") and is_pipeline_cron_catchup_applied(store):
+            print("[migrate] 0007_pipeline_cron_catchup 은 이미 적용되어 있습니다 — 건너뜀")
             return 0
         stmts = split_statements(sql)
         print(f"[migrate] {path.name}: {len(stmts)}개 문장 적용 시작")

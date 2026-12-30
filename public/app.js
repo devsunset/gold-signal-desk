@@ -970,17 +970,24 @@ function histFromRiskEvent(ev) {
 }
 function buildForwardHistory(d) {
   const entries = [];
+  // v2.4.0 — 내 자동매매 계좌: 내 시작 거래일(progress.start_date) 이전 날짜의 공용 예측·개장체크 '관망' 행은 내 이력이 아니므로 뺐다
+  const isUserScope = d.account_scope === 'user';
+  const startDate = isUserScope ? String((d.progress && d.progress.start_date) || '') : '';
+  const inScope = (date) => !isUserScope || !startDate || String(date || '') >= startDate;
   (d.trades || []).forEach((t) => entries.push(histFromTrade(t, { prefix: 'ft' })));
-  (d.predictions || []).forEach((p) => { const e = histFromPrediction(p); if (e) entries.push(e); });
-  (d.open_checks || []).forEach((o) => { const e = histFromOpenCheck(o); if (e) entries.push(e); });
+  (d.predictions || []).forEach((p) => { if (!inScope(p.predict_date)) return; const e = histFromPrediction(p); if (e) entries.push(e); });
+  (d.open_checks || []).forEach((o) => { if (!inScope(o.trade_date)) return; const e = histFromOpenCheck(o); if (e) entries.push(e); });
   ((d.risk && d.risk.events) || []).forEach((ev) => { const e = histFromRiskEvent(ev); if (e) entries.push(e); });
   entries.sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
   return entries;
 }
 function buildDeskHistory(d) {
   const entries = [];
+  const isUserScope = d.account_scope === 'user';
+  const startDate = isUserScope ? String((d.forward && d.forward.start_date) || '') : '';
+  const inScope = (date) => !isUserScope || !startDate || String(date || '') >= startDate;
   ((d.forward && d.forward.recent_trades) || []).forEach((t) => entries.push(histFromTrade(t, { prefix: 'dt' })));
-  ((d.forward && d.forward.recent_predictions) || []).forEach((p) => { const e = histFromPrediction(p); if (e) entries.push(e); });
+  ((d.forward && d.forward.recent_predictions) || []).forEach((p) => { if (!inScope(p.predict_date)) return; const e = histFromPrediction(p); if (e) entries.push(e); });
   ((d.risk_summary && d.risk_summary.recent_events) || []).forEach((ev) => { const e = histFromRiskEvent(ev); if (e) entries.push(e); });
   entries.sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
   return entries;

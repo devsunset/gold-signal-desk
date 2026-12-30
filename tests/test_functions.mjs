@@ -1688,6 +1688,7 @@ section('v2.4.0 사용자별 실제 자동매매 계좌 — 소급 보정 처리
   ok('app.js: 성향/매수기준 카드(profileCriteriaHTML) · 벤치마크 비교(benchmarkCompareHTML) · 성향 와이어링(wireProfilePanel → set_risk_profile)', appSrc.includes('function profileCriteriaHTML(d)') && appSrc.includes('function benchmarkCompareHTML(d)') && appSrc.includes('function wireProfilePanel(root = document)') && appSrc.includes("data-risk-profile=\"${esc(o.id)}\"") && appSrc.includes("action: 'set_risk_profile', risk_profile: profile") && appSrc.includes('wireProfilePanel(view);'));
   ok('app.js: 로그인=내 자동매매 계좌 표기(내 자동매매 현황 · 내 시드 · 내 4대 봇 현재 성과) / 비로그인=기존', appSrc.includes("isUserScope ? '내 자동매매 현황' : '자동매매 현황'") && appSrc.includes("isUserScope ? '내 시드' : '봇 시드'") && appSrc.includes("isUserScope ? '내 4대 봇 현재 성과' : '4대 봇 현재 성과'") && appSrc.includes('${profileCriteriaHTML(d)}') && appSrc.includes('${benchmarkCompareHTML(d)}'));
   ok('app.js: 백테스트도 내 매매 성향으로 재계산(btRun → profile)', appSrc.includes("profile: (data.defaults && data.defaults.profile) || 'balanced'"));
+  ok('app.js: 내 계좌 이력은 시작 거래일 이전 공용 예측·개장체크 관망 행을 뺀다(inScope 필터)', appSrc.includes('const inScope = (date) => !isUserScope || !startDate || String(date || \'\') >= startDate;') && appSrc.includes('if (!inScope(p.predict_date)) return;'));
   ok('styles.css: 매매 성향 카드(.pf-opt / .pc-bot / .pc-check) · 모바일 1열', cssSrc.includes('#profile-criteria .pf-opts') && cssSrc.includes('.pf-opt.is-selected') && cssSrc.includes('.pc-bots') && cssSrc.includes('.pc-check.is-ok') && cssSrc.includes('@media (max-width: 900px)'));
 }
 

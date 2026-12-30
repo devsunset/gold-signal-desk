@@ -1,4 +1,4 @@
-// gold-signal-desk v2.3.0 — Cloudflare Worker Cron Trigger → GitHub Actions workflow_dispatch
+// gold-signal-desk v2.4.0 — Cloudflare Worker Cron Trigger → GitHub Actions workflow_dispatch
 //
 // - 4개 cron(KST 08:23 premarket · 09:40 open_check · 15:08 trade · 15:43 settle)에 깨어나
 //   GitHub REST API 로 daily-gold-pipeline.yml 을 workflow_dispatch 한다(inputs: job · date · trigger='worker').
@@ -7,7 +7,7 @@
 // - GET /health(/?job 없음) : 상태 JSON · GET /?job=ping : 연결 확인용 ping dispatch(다른 job 은 HTTP 로 허용하지 않음)
 //
 // 시크릿: GITHUB_TOKEN (Workers Secret) — repo actions:write (fine-grained: Actions Read and write)
-export const WORKER_VERSION = '2.3.0';
+export const WORKER_VERSION = '2.4.0';
 const REPO = 'devsunset/gold-signal-desk';
 const WORKFLOW_FILE = 'daily-gold-pipeline.yml';
 const KST_OFFSET_MS = 9 * 3600 * 1000;

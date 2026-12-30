@@ -355,7 +355,7 @@ class TestRiskGuard(unittest.TestCase):
             {"date": "2026-01-03", "price": 138000, "quant_score": 40, "vol20_pct": 2.0},
             {"date": "2026-01-04", "price": 145000, "quant_score": 40, "vol20_pct": 2.0},
         ]
-        bt = gc.run_backtest(days, initial_capital=10_000_000, slippage_enabled=False, pause_resume_days=0)
+        bt = gc.run_backtest(days, initial_capital=10_000_000, slippage_enabled=False, pause_resume_days=0, profile="aggressive")  # v2.4.0: 레거시 v2.3.0 임계값으로 리스크 기제 검증
         ai = bt["results"]["ai_signal"]
         self.assertTrue(ai["paused_during_test"])
         self.assertIn(ai["pause_meta"]["code"], ("CIRCUIT_LOSS", "CIRCUIT_BOTH"))
@@ -843,7 +843,7 @@ class TestTradingEdgeCases(unittest.TestCase):
         scores = [30, 30, 30, 30, 30, 30, 30]
         for i, (p, q) in enumerate(zip(prices, scores)):
             days.append({"date": f"2026-01-0{i + 1}", "price": p, "quant_score": q, "vol20_pct": 1.0})
-        bt = gc.run_backtest(days, slippage_enabled=False, pause_resume_days=0, stop_loss_pct=1.0, take_profit_pct=50.0)
+        bt = gc.run_backtest(days, slippage_enabled=False, pause_resume_days=0, stop_loss_pct=1.0, take_profit_pct=50.0, profile="aggressive")  # v2.4.0: 레거시 v2.3.0 임계값
         dca = bt["trades"]["momentum_dca"]
         sells = [t for t in dca if t["side"] == "sell"]
         self.assertTrue(sells, "손절 매도가 있어야 테스트가 성립")
@@ -1146,6 +1146,98 @@ class TestMorningGapTakeProfit(unittest.TestCase):
         self.assertTrue(hits)
         self.assertTrue(all(t["side"] == "sell" for t in hits))
         self.assertTrue(bt1["params"]["morning_tp_enabled"] is True and bt1["params"]["morning_tp_pct"] == 3.0)
+
+
+
+class TestRiskProfiles(unittest.TestCase):
+    """v2.4.0 — 매매 성향(conservative / balanced / aggressive) 임계값 · 기본값 · 백테스트 프로필 병합."""
+
+    def test_profile_constants_and_thresholds(self):
+        self.assertEqual(gc.RISK_PROFILES, ("conservative", "balanced", "aggressive"))
+        self.assertEqual(gc.DEFAULT_RISK_PROFILE, "balanced")
+        c, b, a = (gc.risk_profile_thresholds(p) for p in gc.RISK_PROFILES)
+        self.assertEqual((c["ai_buy_score"], c["fee_guard_score"], c["fee_guard_margin_pct"], c["dca_min_score"], c["dca_strong_score"]), (35, 35, 1.0, 10, 35))
+        self.assertEqual((b["ai_buy_score"], b["fee_guard_score"], b["fee_guard_margin_pct"], b["dca_min_score"], b["dca_strong_score"]), (30, 30, 0.9, 5, 35))
+        self.assertEqual((a["ai_buy_score"], a["fee_guard_score"], a["fee_guard_margin_pct"], a["dca_min_score"], a["dca_strong_score"]), (15, 25, 1.0, 0, 25))
+        for p in gc.RISK_PROFILES:
+            self.assertEqual(gc.risk_profile_thresholds(p)["ai_sell_score"], 15)
+        self.assertEqual(gc.normalize_risk_profile("nope"), "balanced")
+        self.assertEqual(gc.normalize_risk_profile(" Conservative "), "conservative")
+        self.assertEqual(gc.normalize_risk_profile(None), "balanced")
+
+    def test_decide_action_profile_boundaries(self):
+        def acct():
+            return gc.new_account(10_000_000)
+        risk = {"paused": False, "blocked_buy": False, "defensive": False, "fee_brake": False, "liquidate": False, "cooldown_active": False}
+        rules = gc.merge_risk_rules()
+        def ai(profile, score):
+            return gc.decide_action("ai_signal", acct(), {"score": score, "expected_move_pct": 1, "price": 150000},
+                                    gc.risk_profile_params(profile), rules, risk)
+        self.assertIsNotNone(ai("balanced", 30.1))
+        self.assertIsNone(ai("balanced", 30.0))
+        self.assertIsNotNone(ai("conservative", 35.1))
+        self.assertIsNone(ai("conservative", 35.0))
+        self.assertIsNotNone(ai("aggressive", 15.1))
+        self.assertIsNone(ai("aggressive", 15.0))
+        def fg(profile, score, em):
+            return gc.decide_action("fee_guard", acct(), {"score": score, "expected_move_pct": em, "price": 150000},
+                                    gc.risk_profile_params(profile), rules, risk)
+        self.assertIsNotNone(fg("balanced", 30, 1.34))
+        self.assertIsNone(fg("balanced", 30, 1.33))
+        self.assertIsNotNone(fg("conservative", 35, 1.44))
+        self.assertIsNone(fg("conservative", 35, 1.43))
+        self.assertIsNotNone(fg("aggressive", 25, 1.44))
+        self.assertIsNone(fg("aggressive", 25, 1.43))
+        def dca(profile, score, day_ret):
+            return gc.decide_action("momentum_dca", acct(), {"score": score, "expected_move_pct": 1, "price": 150000,
+                                                             "day_ret_pct": day_ret, "sma20": None},
+                                    gc.risk_profile_params(profile), rules, risk)
+        self.assertIsNotNone(dca("balanced", 5, -1.2))
+        self.assertIsNone(dca("balanced", 5, 0))
+        self.assertIsNotNone(dca("balanced", 35, 0))
+        self.assertIsNone(dca("balanced", 34.9, 0))
+        self.assertIsNotNone(dca("conservative", 10, -1.2))
+        self.assertIsNone(dca("conservative", 9.9, -1.2))
+        self.assertIsNotNone(dca("conservative", 35, 0))
+        self.assertIsNone(dca("conservative", 34.9, 0))
+        self.assertIsNotNone(dca("aggressive", 0, -1.2))
+        self.assertIsNotNone(dca("aggressive", 25, 0))
+        self.assertIsNone(dca("aggressive", 24.9, 0))
+
+    def test_legacy_params_still_use_v230_thresholds(self):
+        # params={} 는 레거시 v2.3.0 임계값(>+15 / +25·마진 1.0 / 0·25) — 공용 벤치마크 실전 체결이 그대로 유지된다
+        risk = {"paused": False, "blocked_buy": False, "defensive": False, "fee_brake": False, "liquidate": False, "cooldown_active": False}
+        rules = gc.merge_risk_rules()
+        act = gc.decide_action("ai_signal", gc.new_account(10_000_000), {"score": 15.1, "expected_move_pct": 1, "price": 150000}, {}, rules, risk)
+        self.assertIsNotNone(act)
+        act2 = gc.decide_action("fee_guard", gc.new_account(10_000_000), {"score": 25, "expected_move_pct": 1.44, "price": 150000}, {}, rules, risk)
+        self.assertIsNotNone(act2)
+        act3 = gc.decide_action("fee_guard", gc.new_account(10_000_000), {"score": 25, "expected_move_pct": 1.43, "price": 150000}, {}, rules, risk)
+        self.assertIsNone(act3)
+
+    def test_run_backtest_profile_merge_and_default(self):
+        import json
+        fx = json.loads((ROOT / "tests/fixtures/backtest_days.json").read_text(encoding="utf-8"))
+        o = fx["opts"]
+        kw = dict(take_profit_pct=o["take_profit_pct"], stop_loss_pct=o["stop_loss_pct"],
+                  slippage_enabled=o["slippage_enabled"], slippage_pct=o["slippage_pct"],
+                  slippage_min_krw=o["slippage_min_krw"], rules=o.get("rules"), pause_resume_days=o["pause_resume_days"])
+        default = gc.run_backtest(fx["days"], o["initial_capital"], **kw)
+        bal = gc.run_backtest(fx["days"], o["initial_capital"], fee_guard_margin_pct=None, profile="balanced", **kw)
+        self.assertEqual(default["params"]["profile"], "balanced")
+        self.assertEqual(default["params"]["fee_guard_margin_pct"], 0.9)
+        self.assertEqual(default["params"]["ai_buy_score"], 30)
+        for sid in gc.STRATEGY_IDS:
+            self.assertEqual(default["results"][sid]["final_value"], bal["results"][sid]["final_value"])
+        cons = gc.run_backtest(fx["days"], o["initial_capital"], fee_guard_margin_pct=None, profile="conservative", **kw)
+        self.assertEqual((cons["params"]["ai_buy_score"], cons["params"]["fee_guard_margin_pct"]), (35, 1.0))
+        agg = gc.run_backtest(fx["days"], o["initial_capital"], fee_guard_margin_pct=None, profile="aggressive", **kw)
+        self.assertEqual((agg["params"]["ai_buy_score"], agg["params"]["fee_guard_margin_pct"]), (15, 1.0))
+        # 명시적 margin 은 성향 마진보다 우선한다 (기존 백테스트 슬라이더 동작 보존)
+        explicit = gc.run_backtest(fx["days"], o["initial_capital"], fee_guard_margin_pct=1.0, profile="balanced", **kw)
+        self.assertEqual(explicit["params"]["fee_guard_margin_pct"], 1.0)
+        # params_json 에 프로필·임계값 메타가 포함된다
+        self.assertEqual(agg["params"]["profile"], "aggressive")
 
 
 if __name__ == "__main__":

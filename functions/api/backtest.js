@@ -5,6 +5,7 @@ import {
   computeSeedScale, loadUserInitialSeed,
   BT_INITIAL_CAPITAL_MIN, BT_INITIAL_CAPITAL_DEFAULT_MAX,
   BT_TAKE_PROFIT_MIN_PCT, BT_TAKE_PROFIT_MAX_PCT, BT_STOP_LOSS_MIN_PCT, BT_STOP_LOSS_MAX_PCT,
+  normalizeRiskProfile,
 } from '../_lib/domain.js';
 import { getSessionUser } from '../_lib/auth.js';
 // v2.2.0 — UI(btRun)와 같은 엔진으로 서버에서도 재계산해 API results·equity·trades 와 화면이 100% 일치하게 한다.
@@ -78,6 +79,14 @@ export async function onRequestGet(context) {
     // v2.1.3 — 로그인 사용자의 초기 시드(user_manual_accounts.initial_seed)를 백테스트 기본 초기 시드로 사용. 미로그인 시 10,000,000원.
     const user = await getSessionUser(env, request);
     const userSeed = await loadUserInitialSeed(env, user);
+    // v2.4.0 — 백테스트도 내 매매 성향(로그인 사용자 설정, 미로그인·미설정은 균형) 기준으로 계산한다.
+    let profileId = 'balanced';
+    if (user) {
+      try {
+        const pr = await env.DB.prepare('SELECT risk_profile FROM user_auto_settings WHERE user_id = ?').bind(user.id).first();
+        if (pr && pr.risk_profile) profileId = normalizeRiskProfile(pr.risk_profile);
+      } catch (e) { /* 0008 이전 스키마 */ }
+    }
     const baseSeed = runRow ? Number(runRow.initial_capital) : DEFAULT_INITIAL_CAPITAL;
     const seedInfo = computeSeedScale(userSeed, baseSeed);
     const takeProfitPct = clampPct(runRow ? runRow.take_profit_pct : 5.0, BT_TAKE_PROFIT_MIN_PCT, BT_TAKE_PROFIT_MAX_PCT, 5.0);
@@ -95,6 +104,7 @@ export async function onRequestGet(context) {
       const engineDays = prices.map((p) => ({ date: p.d, price: p.p, quant_score: p.q, vol20_pct: p.v }));
       const engineOut = runEngineBacktest(engineDays, {
         initial_capital: seedInfo.displaySeed,
+        profile: profileId,
         fee_guard_margin_pct: marginPct,
         take_profit_pct: takeProfitPct,
         stop_loss_pct: stopLossPct,
@@ -178,6 +188,7 @@ export async function onRequestGet(context) {
       equity, trades, prices,
       defaults: {
         initial_capital: seedInfo.displaySeed,
+        profile: profileId,
         fee_guard_margin_pct: marginPct,
         take_profit_pct: takeProfitPct,
         stop_loss_pct: stopLossPct,

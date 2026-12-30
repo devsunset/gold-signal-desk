@@ -7,6 +7,7 @@ import {
   DEFAULT_INITIAL_CAPITAL, computeSeedScale, scaleKrw, scaleGrams, loadUserInitialSeed, scaleTradeRow,
 } from './domain.js';
 import { loadReferencePrice } from './price.js';
+import { buildUserAutoCore, buildBuyCriteria, profileOptions } from './user_auto.js';
 
 async function bq(env, items) {
   const stmts = items.map(([sql, params = []]) => env.DB.prepare(sql).bind(...params));
@@ -283,6 +284,43 @@ export async function loadCore(env, user = null) {
   }
   const morningTp = buildMorningTp(myBotStates, settings, price, user);
 
+  // v2.4.0 — 로그인 사용자: 공용 1,000만 원 벤치마크 ×배율 환산 대신 '내 실제 자동매매 계좌'(user_auto_*)를 기본으로 돌려준다.
+  //          공용 벤치마크는 비교용 요약(benchmark)으로만 남긴다(읽기 전용·원값 그대로, 환산 없음).
+  if (user) {
+    const ua = await buildUserAutoCore(env, user, {
+      now: new Date(), today, price, latestDailyPrice, ref, settings,
+      ruleBySid, commonRules, myBotStates, morningTp, schedule: SCHEDULE,
+      nextPredictionDate: nextPredictionDate(),
+    });
+    const benchAccounts = STRATEGY_IDS.map((sid) => {
+      const a = acctBySid[sid];
+      if (!a) return null;
+      const meta = STRATEGY_META[sid] || {};
+      const initial = Number(a.initial_capital) || 1;
+      const cash = Number(a.cash_krw);
+      const grams = Number(a.grams || 0);
+      const equity = price ? cash + grams * price : initial;
+      const sell = sellBySid[sid] || { n: 0, w: 0 };
+      return {
+        strategy_id: sid, name: a.name || meta.name || sid, badge: meta.badge || '',
+        risk_managed: !!meta.riskManaged,
+        initial_capital: initial, cash_krw: cash, grams, equity,
+        cum_return_pct: round2((equity / initial - 1) * 100),
+        trade_count: Number(a.trade_count || 0),
+        win_rate_pct: Number(sell.n) > 0 ? round2((Number(sell.w) / Number(sell.n)) * 100) : null,
+        mdd_pct: mddPct(seriesBySid[sid].map((p) => p.equity)),
+        last_trade_date: a.last_trade_date || null,
+      };
+    }).filter(Boolean);
+    return {
+      ...ua,
+      benchmark: {
+        base_seed: baseSeed, start_date: startDate, trading_days_completed: tradingDaysCompleted,
+        day_label: `D+${tradingDaysCompleted}`, accounts: benchAccounts,
+      },
+    };
+  }
+
   // 리스크 상태 (자동매매 봇 3종)
   const riskStates = [];
   for (const sid of MANAGED_IDS) {
@@ -443,24 +481,58 @@ export async function loadPredictions(env) {
   };
 }
 
+async function todayCriteriaContext(env, today, price) {
+  // 오늘 매수 기준 판정용 — 개장 체크·체결 단계(_sma_context / smaContext)와 같은 20일선·전일 대비 계산
+  let sma20 = null, dayRet = 0;
+  try {
+    const res = await env.DB.prepare('SELECT gold_krw FROM daily_prices WHERE is_trading_day = 1 AND trade_date < ? ORDER BY trade_date DESC LIMIT 20').bind(today).all();
+    const closes = (res.results || []).map((r) => Number(r.gold_krw)).filter((n) => Number.isFinite(n) && n > 0).reverse();
+    const prevClose = closes.length ? closes[closes.length - 1] : price;
+    const series = closes.length ? [...closes.slice(-19), price] : [price];
+    sma20 = series.length >= 10 ? series.reduce((a, b) => a + b, 0) / series.length : null;
+    dayRet = prevClose ? Math.round((price / prevClose - 1) * 100 * 10000) / 10000 : 0;
+  } catch (e) { sma20 = null; dayRet = 0; }
+  return { sma20, dayRet };
+}
+
 export async function buildForwardPayload(env, user = null) {
   const [core, preds] = await Promise.all([loadCore(env, user), loadPredictions(env)]);
-  const [tradesRows] = await bq(env, [[`SELECT * FROM forward_trades ORDER BY id DESC LIMIT 300`, []]]);
-  const trades = tradesRows.map((t) => {
-    const sc = (core.seed_scales && core.seed_scales[t.strategy_id]) || core.seed_scale || 1;
-    // 금액·수량만 환산 — ref_price·fill_price·slippage_krw 는 원/g 단가이므로 그대로
-    return scaleTradeRow({
-      id: t.id, strategy_id: t.strategy_id,
-      strategy_name: (STRATEGY_META[t.strategy_id] || {}).name || t.strategy_id,
+  const isUserScope = core.account_scope === 'user';
+  let trades = [];
+  if (isUserScope) {
+    // v2.4.0 — 내 실제 체결 이력(user_auto_trades) 원값 그대로(환산 없음)
+    const all = (core.user_auto_trades_all || []).slice().sort((a, b) => Number(b.id) - Number(a.id)).slice(0, 300);
+    trades = all.map((t) => ({
+      id: t.id, strategy_id: t.bot_id,
+      strategy_name: (STRATEGY_META[t.bot_id] || {}).name || t.bot_id,
       trade_date: t.trade_date, executed_at: t.executed_at, timing: t.timing, timing_note: t.timing_note,
       side: t.side, grams: Number(t.grams), ref_price: Number(t.ref_price), fill_price: Number(t.fill_price),
       slippage_krw: Number(t.slippage_krw || 0), gross_krw: Number(t.gross_krw), fee_krw: Number(t.fee_krw),
-      net_krw: Number(t.net_krw), realized_pnl_krw: t.realized_pnl_krw === null ? null : Number(t.realized_pnl_krw),
+      net_krw: Number(t.net_krw),
+      realized_pnl_krw: t.realized_pnl_krw === null || t.realized_pnl_krw === undefined ? null : Number(t.realized_pnl_krw),
       cash_after: Number(t.cash_after), grams_after: Number(t.grams_after),
       reason: t.reason, note: t.note, signal: t.signal,
-      composite_score: t.composite_score === null ? null : Number(t.composite_score), price_source: t.price_source,
-    }, sc);
-  });
+      composite_score: t.composite_score === null || t.composite_score === undefined ? null : Number(t.composite_score),
+      price_source: t.price_source, risk_profile: t.risk_profile || null,
+    }));
+  } else {
+    const [tradesRows] = await bq(env, [[`SELECT * FROM forward_trades ORDER BY id DESC LIMIT 300`, []]]);
+    trades = tradesRows.map((t) => {
+      const sc = (core.seed_scales && core.seed_scales[t.strategy_id]) || core.seed_scale || 1;
+      // 금액·수량만 환산 — ref_price·fill_price·slippage_krw 는 원/g 단가이므로 그대로
+      return scaleTradeRow({
+        id: t.id, strategy_id: t.strategy_id,
+        strategy_name: (STRATEGY_META[t.strategy_id] || {}).name || t.strategy_id,
+        trade_date: t.trade_date, executed_at: t.executed_at, timing: t.timing, timing_note: t.timing_note,
+        side: t.side, grams: Number(t.grams), ref_price: Number(t.ref_price), fill_price: Number(t.fill_price),
+        slippage_krw: Number(t.slippage_krw || 0), gross_krw: Number(t.gross_krw), fee_krw: Number(t.fee_krw),
+        net_krw: Number(t.net_krw), realized_pnl_krw: t.realized_pnl_krw === null ? null : Number(t.realized_pnl_krw),
+        cash_after: Number(t.cash_after), grams_after: Number(t.grams_after),
+        reason: t.reason, note: t.note, signal: t.signal,
+        composite_score: t.composite_score === null ? null : Number(t.composite_score), price_source: t.price_source,
+      }, sc);
+    });
+  }
   const ms = marketStatus();
   // v2.3.0 — 오늘 단계별 실행 경로(cron/worker/dispatch/catchup) + 최근 소급 보정 이력 — UI 표기용(없으면 빈 값)
   let stepTriggers = {};
@@ -478,14 +550,45 @@ export async function buildForwardPayload(env, user = null) {
   const todayCheck = preds.today.open_check;
   const snapshotToday = core.equity_series.find((r) => r.date === preds.today.date) || null;
   const tradeRunOk = preds.today.trade_run_status === 'ok';
+  const scopeTradeOk = isUserScope ? !!(core.user_auto_runs_today && core.user_auto_runs_today.trade_ok) : tradeRunOk;
+  const scopeTradesToday = isUserScope ? Number(core.user_auto_trades_today || 0) : preds.today.trades_today_total;
   const phases = {
     premarket: todayPred ? 'done' : 'pending',
     open_check: todayCheck ? (todayCheck.status === 'overheated' ? 'overheated' : 'done') : 'pending',
-    trade: preds.today.trades_today_total > 0 ? 'done' : (tradeRunOk && todayPred ? 'no_trade' : 'pending'),
+    trade: scopeTradesToday > 0 ? 'done' : (scopeTradeOk && todayPred ? 'no_trade' : 'pending'),
     settle: snapshotToday ? 'done' : 'pending',
   };
+  // 오늘 매수 기준 · '왜 오늘은 안 샀는지' (로그인=내 계좌 기준 / 비로그인=공용 벤치마크 기준)
+  const critCtx = await todayCriteriaContext(env, preds.today.date, core.price);
+  const activeProfile = isUserScope && core.auto_settings ? core.auto_settings.risk_profile : 'balanced';
+  let buyCriteria = null;
+  try {
+    buyCriteria = buildBuyCriteria({
+      accountsById: core.accountsById, riskStates: core.risk_states,
+      prediction: todayPred, openCheck: todayCheck, price: core.price,
+      dayRet: critCtx.dayRet, sma20: critCtx.sma20, profile: activeProfile,
+      settings: core.settings, commonRules: core.rules,
+    });
+  } catch (e) { buyCriteria = null; }
+  const todayBlock = {
+    ...preds.today,
+    trades_today_by_strategy: isUserScope
+      ? (core.user_auto_trades_all || []).reduce((acc, t) => { if (t.trade_date === preds.today.date) acc[t.bot_id] = (acc[t.bot_id] || 0) + 1; return acc; }, {})
+      : preds.today.trades_today_by_strategy,
+    trades_today_total: scopeTradesToday,
+    snapshot_today: snapshotToday,
+    phases,
+    step_triggers: stepTriggers,
+    catchup_used: Object.values(stepTriggers).includes('catchup'),
+  };
+  void todayCheck;
   return {
     ok: true, version: VERSION, kstNow: ms.kstNow, market_status: ms,
+    account_scope: core.account_scope || 'benchmark',
+    benchmark: core.benchmark || null,
+    auto_settings: core.auto_settings || null,
+    profile_options: profileOptions(),
+    buy_criteria: buyCriteria,
     seed_scale: core.seed_scale,
     display_seed: core.display_seed,
     base_seed: core.base_seed,
@@ -520,9 +623,7 @@ export async function buildForwardPayload(env, user = null) {
     trades,
     user: user ? { id: user.id, username: user.username, display_name: user.display_name } : null,
     my_bot_states: core.my_bot_states,
-    today: { ...preds.today, snapshot_today: snapshotToday, phases,
-      step_triggers: stepTriggers,
-      catchup_used: Object.values(stepTriggers).includes('catchup') },
+    today: todayBlock,
     catchup_recent: catchupRecent,
     risk: {
       rules: core.rules,

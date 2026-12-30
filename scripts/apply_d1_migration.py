@@ -89,6 +89,11 @@ def is_pipeline_cron_catchup_applied(store: Store) -> bool:
     return "trigger" in cols and "pipeline_claims" in tables
 
 
+def is_user_auto_trading_applied(store: Store) -> bool:
+    tables = {r.get("name") for r in store.query("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    return {"user_auto_settings", "user_auto_accounts", "user_auto_trades", "user_auto_snapshots", "user_auto_runs"} <= tables
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("sql_file", nargs="?", default=str(ROOT / "db" / "migrations" / "0002_qa_hardening.sql"))
@@ -118,6 +123,9 @@ def main(argv=None) -> int:
             return 0
         if path.name.startswith("0007") and is_pipeline_cron_catchup_applied(store):
             print("[migrate] 0007_pipeline_cron_catchup 은 이미 적용되어 있습니다 — 건너뜀")
+            return 0
+        if path.name.startswith("0008") and is_user_auto_trading_applied(store):
+            print("[migrate] 0008_user_auto_trading 은 이미 적용되어 있습니다 — 건너뜀")
             return 0
         stmts = split_statements(sql)
         print(f"[migrate] {path.name}: {len(stmts)}개 문장 적용 시작")

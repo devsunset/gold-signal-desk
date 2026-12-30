@@ -1,9 +1,9 @@
 // gold-signal-desk — Pages Functions 공용 도메인 규칙 (Cloudflare Pages Functions)
 // 1g 정수 · 10원 호가 · 수수료 0.22%/0.22% · 슬리피지 0.05%(최소 10원) · 하루 최대 1회
-import { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay } from './krx-calendar.js';
+import { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay, isKrxTradingDay } from './krx-calendar.js';
 
-export const VERSION = '2.3.0';
-export { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay };
+export const VERSION = '2.4.0';
+export { KRX_HOLIDAYS, krxHolidayName, nextKrxTradingDay, isKrxTradingDay };
 
 export const TICK = 10;
 export const FEE_RATE = 0.0022;
@@ -30,6 +30,49 @@ export const BT_TAKE_PROFIT_MIN_PCT = 0.5;
 export const BT_TAKE_PROFIT_MAX_PCT = 30.0;
 export const BT_STOP_LOSS_MIN_PCT = 0.5;
 export const BT_STOP_LOSS_MAX_PCT = 20.0;
+
+// ---------------------------------------------------------------------------
+// v2.4.0 — 사용자별 매매 성향(risk profile): 오버나이트 갭 컨셉에 맞춘 매수 기준선
+//   public/engine.js · scripts/gold_core.py 와 같은 값(엔진 패리티 테스트). 기본값 balanced.
+// ---------------------------------------------------------------------------
+export const RISK_PROFILES = ['conservative', 'balanced', 'aggressive'];
+export const DEFAULT_RISK_PROFILE = 'balanced';
+export const RISK_PROFILE_LABELS = { conservative: '보수적', balanced: '균형', aggressive: '적극적' };
+export const RISK_PROFILE_THRESHOLDS = {
+  conservative: { ai_buy_score: 35, ai_sell_score: 15, fee_guard_score: 35, fee_guard_margin_pct: 1.0, dca_min_score: 10, dca_strong_score: 35 },
+  balanced: { ai_buy_score: 30, ai_sell_score: 15, fee_guard_score: 30, fee_guard_margin_pct: 0.9, dca_min_score: 5, dca_strong_score: 35 },
+  aggressive: { ai_buy_score: 15, ai_sell_score: 15, fee_guard_score: 25, fee_guard_margin_pct: 1.0, dca_min_score: 0, dca_strong_score: 25 },
+};
+// 과거 1년 KRX 금 1g 일별 데이터(2025-12-30~2026-12-29, 238거래일 · 1,000만 원 · 아침 목표 익절 +3.0% · 슬리피지 0.05%) 백테스트 요약
+//  — UI 성향 선택 카드에 표시. scripts/backtest_profiles.py 가 같은 값으로 재현한다. (단순 보유 기준선 -24.66% · MDD 43.34%)
+export const RISK_PROFILE_BACKTEST = {
+  conservative: { buys: 21, trades: 39, avg_return_pct: 4.26, avg_mdd_pct: 8.75, total_fees_krw: 488366 },
+  balanced: { buys: 25, trades: 47, avg_return_pct: -0.53, avg_mdd_pct: 13.44, total_fees_krw: 677779 },
+  aggressive: { buys: 32, trades: 57, avg_return_pct: -8.86, avg_mdd_pct: 17.23, total_fees_krw: 595981 },
+};
+export function normalizeRiskProfile(v) {
+  const s = String(v === null || v === undefined ? '' : v).trim().toLowerCase();
+  return RISK_PROFILES.includes(s) ? s : DEFAULT_RISK_PROFILE;
+}
+export function riskProfileThresholds(profile) {
+  return { ...RISK_PROFILE_THRESHOLDS[normalizeRiskProfile(profile)] };
+}
+export function riskProfileParams(profile) {
+  const p = riskProfileThresholds(profile);
+  return { ...p, take_profit_pct: 5.0, stop_loss_pct: 3.0, profile: normalizeRiskProfile(profile) };
+}
+
+// v2.4.0 — 사용자 자동매매 계좌의 첫 운용 거래일(JS computeAutoStartDate ↔ Python compute_auto_start_date)
+//   오늘이 KRX 거래일이고 15:30 KST 이전이면 오늘부터, 아니면 다음 거래일부터 운용한다.
+export function computeAutoStartDate(now = new Date()) {
+  const p = kstParts(now);
+  const ds = kstDateStr(now);
+  const mins = p.hh * 60 + p.mm;
+  if (isKrxTradingDay(ds) && mins <= 15 * 60 + 30) return ds;
+  return nextKrxTradingDay(ds, false);
+}
+export const AUTO_BOTS = ['buy_hold', 'ai_signal', 'fee_guard', 'momentum_dca'];
+export const AUTO_MANAGED = ['ai_signal', 'fee_guard', 'momentum_dca'];
 
 // ---------------------------------------------------------------------------
 // v2.1.2 — 로그인 사용자 초기 시드 기준 환산 표시

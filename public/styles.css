@@ -1237,6 +1237,59 @@ details.fold .fold-body { margin-top: 8px; font-size: 14px; color: var(--muted);
 .gsd-select-option.is-selected:hover, .gsd-select-option.is-selected.is-active { background: var(--gold-soft); }
 .gsd-select-option.is-selected .gsd-select-check { visibility: visible; }
 
+/* v2.4.0 — 매매 성향 · 오늘 매수 기준 카드 · 공용 벤치마크 비교 */
+#profile-criteria .pf-opts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+.pf-opt {
+  display: flex; flex-direction: column; align-items: stretch; gap: 4px; text-align: left;
+  min-height: 66px; padding: 12px 14px; border-radius: 12px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--card); color: var(--ink); font-family: inherit;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.pf-opt:hover { border-color: var(--line-strong); background: var(--bg-sub); }
+.pf-opt:focus-visible { outline: 2px solid var(--gold-ink); outline-offset: 2px; }
+.pf-opt:disabled { opacity: 0.55; cursor: default; }
+.pf-opt.is-selected { border-color: var(--gold); background: var(--gold-soft); }
+[data-theme="dark"] .pf-opt.is-selected { border-color: var(--gold); }
+.pf-opt-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.pf-opt-name { font-size: 16px; font-weight: 800; }
+.pf-opt-now { font-size: 13px; font-weight: 700; color: var(--gold-ink); }
+[data-theme="dark"] .pf-opt-now { color: var(--gold); }
+.pf-opt-desc { font-size: 13px; color: var(--muted); line-height: 1.45; }
+.pc-signal { font-size: 14px; color: var(--ink-2); margin: 4px 0 12px; line-height: 1.55; }
+.pc-warn { color: var(--warn-ink); font-weight: 700; }
+[data-theme="dark"] .pc-warn { color: var(--warn-ink); }
+.pc-bots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.pc-bot { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; background: var(--bg-sub); min-width: 0; }
+[data-theme="dark"] .pc-bot { background: #1a212b; }
+.pc-bot.pc-buy { border-color: var(--ok); }
+.pc-bot.pc-sell { border-color: var(--gold); }
+.pc-bot-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.pc-bot-name { font-size: 15px; font-weight: 800; color: var(--ink); }
+.pc-state { font-size: 13px; font-weight: 700; color: var(--muted); white-space: nowrap; }
+.pc-buy .pc-state { color: var(--ok-ink); }
+[data-theme="dark"] .pc-buy .pc-state { color: var(--ok); }
+.pc-sell .pc-state { color: var(--gold-ink); }
+[data-theme="dark"] .pc-sell .pc-state { color: var(--gold); }
+.pc-blocked .pc-state { color: var(--warn-ink); }
+.pc-cond { font-size: 13px; color: var(--muted); margin: 4px 0 8px; line-height: 1.5; }
+.pc-checks { display: flex; flex-direction: column; gap: 5px; }
+.pc-check { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; font-size: 13px; line-height: 1.45; }
+.pc-check-l { color: var(--ink-2); font-weight: 600; }
+.pc-check-v { font-weight: 800; }
+.pc-check.is-ok .pc-check-m { color: var(--ok-ink); font-weight: 800; }
+.pc-check.is-no .pc-check-m { color: var(--up-ink); font-weight: 800; }
+[data-theme="dark"] .pc-check.is-ok .pc-check-m { color: var(--ok); }
+[data-theme="dark"] .pc-check.is-no .pc-check-m { color: var(--up-ink); }
+.pc-holding { margin-top: 8px; font-size: 13px; color: var(--ink-2); line-height: 1.5; }
+.pc-summary { margin-top: 12px; font-size: 14px; font-weight: 700; color: var(--ink); line-height: 1.5; }
+#benchmark-compare .tbl td, #benchmark-compare .tbl th { font-size: 14px; }
+@media (max-width: 900px) {
+  .pc-bots { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  #profile-criteria .pf-opts { grid-template-columns: 1fr; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }

@@ -268,6 +268,109 @@ if (pyBound[2].params.take_profit_pct !== 30 || pyBound[2].params.stop_loss_pct 
   failures += 1; console.error(`BT BOUNDS CLAMP EXPECT failed: ${JSON.stringify(pyBound.map((x) => [x.params.take_profit_pct, x.params.stop_loss_pct]))}`);
 }
 
+// ---- v2.4.0: 매매 성향(risk profile) — 임계값·기본값·백테스트 결과 Python ↔ JS 동일 ----
+const profileCases = ['conservative', 'balanced', 'aggressive'];
+const pyProfScript = `
+import json, sys
+sys.path.insert(0, 'scripts')
+import gold_core as gc
+fx = json.loads(open('tests/fixtures/backtest_days.json', encoding='utf-8').read())
+o = fx['opts']
+out = {'thresholds': {p: gc.risk_profile_thresholds(p) for p in gc.RISK_PROFILES}, 'default': gc.DEFAULT_RISK_PROFILE, 'runs': {}}
+for p in gc.RISK_PROFILES:
+    bt = gc.run_backtest(fx['days'], o['initial_capital'], fee_guard_margin_pct=None, take_profit_pct=o['take_profit_pct'], stop_loss_pct=o['stop_loss_pct'],
+                         slippage_enabled=o['slippage_enabled'], slippage_pct=o['slippage_pct'], slippage_min_krw=o['slippage_min_krw'], rules=o.get('rules'),
+                         pause_resume_days=o.get('pause_resume_days', 10), profile=p)
+    out['runs'][p] = {'params': {k: bt['params'].get(k) for k in ('ai_buy_score','ai_sell_score','fee_guard_score','fee_guard_margin_pct','dca_min_score','dca_strong_score','profile')},
+                      'results': {sid: {k: bt['results'][sid][k] for k in ('final_value','return_pct','trade_count','total_fees_krw','mdd_pct')} for sid in bt['results']},
+                      'trades': {sid: [{k: t[k] for k in ('date','side','grams','ref_price','fill_price','fee_krw','reason')} for t in bt['trades'][sid]] for sid in bt['trades']}}
+print(json.dumps(out, ensure_ascii=False))
+`;
+const pyProf = JSON.parse(execFileSync('python3', ['-c', pyProfScript], { cwd: root, maxBuffer: 64 * 1024 * 1024 }).toString());
+if (pyProf.default !== 'balanced' || domain.DEFAULT_RISK_PROFILE !== 'balanced') { failures += 1; console.error(`PROFILE DEFAULT MISMATCH: py=${pyProf.default} js=${domain.DEFAULT_RISK_PROFILE}`); }
+for (const p of profileCases) {
+  if (JSON.stringify(pyProf.thresholds[p]) !== JSON.stringify(domain.riskProfileThresholds(p))) {
+    failures += 1; console.error(`PROFILE THRESHOLDS MISMATCH ${p}: py=${JSON.stringify(pyProf.thresholds[p])} js=${JSON.stringify(domain.riskProfileThresholds(p))}`);
+  }
+  const jsBt = runBacktest(fx.days, {
+    initial_capital: o.initial_capital, take_profit_pct: o.take_profit_pct, stop_loss_pct: o.stop_loss_pct,
+    slippage_enabled: o.slippage_enabled, slippage_pct: o.slippage_pct, slippage_min_krw: o.slippage_min_krw,
+    pause_resume_days: o.pause_resume_days, rules: o.rules, profile: p,
+  });
+  const pp = pyProf.runs[p];
+  for (const k of ['ai_buy_score', 'ai_sell_score', 'fee_guard_score', 'fee_guard_margin_pct', 'dca_min_score', 'dca_strong_score', 'profile']) {
+    if ((pp.params[k] ?? null) !== (jsBt.params[k] ?? null)) { failures += 1; console.error(`PROFILE PARAM MISMATCH ${p}.${k}: py=${pp.params[k]} js=${jsBt.params[k]}`); }
+  }
+  for (const sid of STRATEGY_IDS) {
+    for (const k of ['final_value', 'return_pct', 'trade_count', 'total_fees_krw', 'mdd_pct']) {
+      if (pp.results[sid][k] !== jsBt.results[sid][k]) { failures += 1; console.error(`PROFILE RESULT MISMATCH ${p} ${sid}.${k}: py=${pp.results[sid][k]} js=${jsBt.results[sid][k]}`); }
+    }
+    const ta = pp.trades[sid], tb = jsBt.trades[sid];
+    if (ta.length !== tb.length) { failures += 1; console.error(`PROFILE TRADE COUNT MISMATCH ${p} ${sid}: py=${ta.length} js=${tb.length}`); }
+    for (let j = 0; j < Math.min(ta.length, tb.length); j += 1) {
+      for (const k of ['date', 'side', 'grams', 'ref_price', 'fill_price', 'fee_krw', 'reason']) {
+        if ((ta[j][k] ?? null) !== (tb[j][k] ?? null)) { failures += 1; console.error(`PROFILE TRADE MISMATCH ${p} ${sid}[${j}].${k}: py=${ta[j][k]} js=${tb[j][k]}`); }
+      }
+    }
+  }
+}
+// 기본값(balanced) = 명시 balanced 와 동일 · 세 성향이 실제로 서로 다른 매매 결과를 낸다(픽스처 커버리지)
+const jsDefault = runBacktest(fx.days, {
+  initial_capital: o.initial_capital, take_profit_pct: o.take_profit_pct, stop_loss_pct: o.stop_loss_pct,
+  slippage_enabled: o.slippage_enabled, slippage_pct: o.slippage_pct, slippage_min_krw: o.slippage_min_krw,
+  pause_resume_days: o.pause_resume_days, rules: o.rules,
+});
+for (const sid of STRATEGY_IDS) {
+  if (jsDefault.results[sid].final_value !== pyProf.runs.balanced.results[sid].final_value) { failures += 1; console.error(`PROFILE DEFAULT!=BALANCED ${sid}`); }
+}
+// decide_action 프로필별 판정 Python ↔ JS 동일 (임계값 경계 케이스 — 성향 차이가 실제 판정에 반영되는지 확인)
+const profCtxCases = [
+  { sid: 'ai_signal', profile: 'conservative', score: 34.9, em: 2.0 }, { sid: 'ai_signal', profile: 'conservative', score: 35.1, em: 2.0 },
+  { sid: 'ai_signal', profile: 'balanced', score: 30.1, em: 2.0 }, { sid: 'ai_signal', profile: 'balanced', score: 30.0, em: 2.0 },
+  { sid: 'ai_signal', profile: 'aggressive', score: 15.1, em: 2.0 },
+  { sid: 'fee_guard', profile: 'balanced', score: 30, em: 1.34 }, { sid: 'fee_guard', profile: 'balanced', score: 30, em: 1.33 },
+  { sid: 'fee_guard', profile: 'conservative', score: 35, em: 1.44 }, { sid: 'fee_guard', profile: 'conservative', score: 35, em: 1.43 },
+  { sid: 'fee_guard', profile: 'aggressive', score: 25, em: 1.44 }, { sid: 'fee_guard', profile: 'aggressive', score: 25, em: 1.43 },
+  { sid: 'momentum_dca', profile: 'balanced', score: 5, em: 1, day_ret: -1.2 }, { sid: 'momentum_dca', profile: 'balanced', score: 35, em: 1, day_ret: 0 },
+  { sid: 'momentum_dca', profile: 'balanced', score: 34.9, em: 1, day_ret: 0 },
+  { sid: 'momentum_dca', profile: 'conservative', score: 10, em: 1, day_ret: -1.2 }, { sid: 'momentum_dca', profile: 'conservative', score: 35, em: 1, day_ret: 0 },
+  { sid: 'momentum_dca', profile: 'aggressive', score: 0, em: 1, day_ret: -1.2 }, { sid: 'momentum_dca', profile: 'aggressive', score: 25, em: 1, day_ret: 0 },
+  { sid: 'momentum_dca', profile: 'aggressive', score: 24.9, em: 1, day_ret: 1.5 },
+  // 같은 스코어라도 성향에 따라 갈리는 교차 케이스
+  { sid: 'ai_signal', profile: 'conservative', score: 30.5, em: 2.0 }, { sid: 'ai_signal', profile: 'balanced', score: 30.5, em: 2.0 },
+  { sid: 'fee_guard', profile: 'conservative', score: 30, em: 2.0 }, { sid: 'fee_guard', profile: 'balanced', score: 30, em: 2.0 },
+  { sid: 'momentum_dca', profile: 'balanced', score: 25, em: 1, day_ret: 0 }, { sid: 'momentum_dca', profile: 'aggressive', score: 25, em: 1, day_ret: 0 },
+];
+const pyProfDecideScript = `
+import json, sys
+sys.path.insert(0, 'scripts')
+import gold_core as gc
+cases = json.loads(${JSON.stringify(JSON.stringify(profCtxCases))})
+out = []
+for c in cases:
+    acct = gc.new_account(10000000)
+    ctx = {'score': c['score'], 'expected_move_pct': c['em'], 'price': 150000, 'day_ret_pct': c.get('day_ret', 0), 'sma20': None, 'open_overheat': False}
+    risk = {'paused': False, 'blocked_buy': False, 'defensive': False, 'fee_brake': False, 'liquidate': False, 'cooldown_active': False}
+    act = gc.decide_action(c['sid'], acct, ctx, gc.risk_profile_params(c['profile']), gc.merge_risk_rules(), risk)
+    out.append(None if act is None else {'side': act['side'], 'reason': act['reason']})
+print(json.dumps(out, ensure_ascii=False))
+`;
+const pyProfDecide = JSON.parse(execFileSync('python3', ['-c', pyProfDecideScript], { cwd: root }).toString());
+const jsProfDecide = profCtxCases.map((c) => {
+  const acct = newAccount(10000000);
+  const ctx = { score: c.score, expected_move_pct: c.em, price: 150000, day_ret_pct: c.day_ret || 0, sma20: null, open_overheat: false };
+  const risk = { paused: false, blocked_buy: false, defensive: false, fee_brake: false, liquidate: false, cooldown_active: false };
+  const act = decideAction(c.sid, acct, ctx, domain.riskProfileParams(c.profile), mergeRiskRules(), risk);
+  return act === null ? null : { side: act.side, reason: act.reason || null };
+});
+pyProfDecide.forEach((pv, i) => {
+  if (JSON.stringify(pv) !== JSON.stringify(jsProfDecide[i])) {
+    failures += 1; console.error(`PROFILE DECIDE MISMATCH case ${i} ${JSON.stringify(profCtxCases[i])}: py=${JSON.stringify(pv)} js=${JSON.stringify(jsProfDecide[i])}`);
+  }
+});
+const profBuyCounts = profileCases.map((p) => profCtxCases.filter((c, i) => c.profile === p && jsProfDecide[i] && jsProfDecide[i].side === 'buy').length);
+if (new Set(profBuyCounts).size < 2) { failures += 1; console.error(`PROFILE DECIDE COVERAGE: no difference across profiles ${JSON.stringify(profBuyCounts)}`); }
+
 if (failures) {
   console.error(`FAILED: ${failures} mismatches`);
   process.exit(1);

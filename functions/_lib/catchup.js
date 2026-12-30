@@ -22,6 +22,7 @@ import {
   currentStatus, decideAction, executeAction,
 } from '../../public/engine.js';
 import { buildQuote } from '../api/quote.js';
+import { runUserAutoCatchup } from './user_auto.js';
 
 const NAVER_KRX_PRICES_URL = 'https://api.stock.naver.com/marketindex/metals/M04020000/prices';
 const UP_SIGNALS = new Set(['buy', 'strong_buy']);
@@ -517,13 +518,28 @@ export async function runCatchUp(env, opts = {}) {
       pending.push({ date: d, job: 'settle', requiresTrade: !tradeDone });
     }
   }
-  if (!pending.length) return out;
-
   // 3) 실행에 필요한 상태 로드
   const settings = await readSettings(env);
   const ruleRows = (await env.DB.prepare('SELECT * FROM risk_rules').all()).results || [];
   const ruleBySid = {}; ruleRows.forEach((r) => { ruleBySid[r.strategy_id] = normalizeRules(r); });
   const commonRules = normalizeRules(ruleRows.find((r) => r.strategy_id === 'fee_guard') || ruleRows[0] || {});
+
+  // v2.4.0 — 로그인 사용자의 '내 자동매매 계좌'(user_auto_*) 미처리 거래일도 같은 접속에서 멱등 보정한다.
+  //          (공용 벤치마크에 처리할 단계가 없어도 사용자 계좌만 뒤처졌으면 여기서 보정)
+  if (opts.userId) {
+    try {
+      out.user = await runUserAutoCatchup(env, opts.userId, {
+        now, settings, ruleBySid, commonRules,
+        resolvePrice: (d) => resolvePriceForStep(env, d, ctx, fetchImpl),
+        smaContext: (d, refPrice) => smaContext(env, d, refPrice),
+      });
+    } catch (e) {
+      out.user = { ran: [], deferred: [], error: true };
+      try { console.error('[USER_CATCHUP_SKIPPED]', e && e.stack ? e.stack : e); } catch (_) { /* ignore */ }
+    }
+  }
+  if (!pending.length) return out;
+
   const accounts = {}; accountsRows.forEach((a) => { accounts[a.strategy_id] = normalizeAccountRow(a); });
   let mtpRows = [];
   let mtpSignalRows = [];

@@ -390,7 +390,7 @@ def stress_report() -> dict:
     rows = []
     all_issues: list[str] = []
     for name, days in sets.items():
-        bt = gc.run_backtest(days, trace=True)
+        bt = gc.run_backtest(days, trace=True, profile="aggressive")  # v2.4.0: 리스크 기제 시나리오는 레거시 v2.3.0 임계값 기준
         bts[name] = bt
         issues = validate_backtest(bt, name)
         all_issues.extend(issues)
@@ -409,7 +409,7 @@ def stress_report() -> dict:
                 "issues": [x for x in issues if x.startswith(f"{name}/{sid}")],
             })
     mech_sets = mechanism_scenarios()
-    mech_bts = {name: gc.run_backtest(days, trace=True) for name, days in mech_sets.items()}
+    mech_bts = {name: gc.run_backtest(days, trace=True, profile="aggressive") for name, days in mech_sets.items()}
     for name, bt in mech_bts.items():
         all_issues.extend(validate_backtest(bt, name))
     mech = check_mechanisms(mech_bts, bts)
@@ -530,7 +530,7 @@ def run_variant(days: list[dict], variant: dict) -> dict:
 
     gc.decide_action = wrapped
     try:
-        return gc.run_backtest(days, rules=variant.get("rules"), pause_resume_days=variant.get("pause_resume_days", 10))
+        return gc.run_backtest(days, rules=variant.get("rules"), pause_resume_days=variant.get("pause_resume_days", 10), profile="aggressive")
     finally:
         gc.decide_action = ORIG_DECIDE
 

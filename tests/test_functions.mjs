@@ -45,6 +45,7 @@ function makeEnv() {
   db.exec(readFileSync(join(root, 'db/migrations/0005_morning_tp_target.sql'), 'utf8'));
   db.exec(readFileSync(join(root, 'db/migrations/0006_news_title_ko.sql'), 'utf8'));
   db.exec(readFileSync(join(root, 'db/migrations/0007_pipeline_cron_catchup.sql'), 'utf8'));
+  db.exec(readFileSync(join(root, 'db/migrations/0008_user_auto_trading.sql'), 'utf8'));
   // 테스트용 거래일 2개 — KRX 실제 종가(155,900원 · 157,520원) + Yahoo 이론 환산가(155,510원 · 156,920원)
   db.exec(`INSERT INTO daily_prices (trade_date, gold_usd, usdkrw, gold_krw, gold_krw_krx, gold_krw_theory, premium_pct, price_source, is_trading_day, updated_at) VALUES
     ('2026-12-21', 3635.9, 1342.4, 157520, 157520, 156920, 0.3824, 'krx', 1, '2026-12-21T08:00:00+09:00'),
@@ -922,10 +923,12 @@ section('v2.1: 아침 급등 목표가 익절 — 사용자별 설정·격리·�
 }
 
 // ---------------------------------------------------------------------------
-section('v2.1.2 시드 기준 환산 — 데스크·자동매매(50M · 20M · 미로그인 10M) 및 교차 격리');
+section('v2.4.0 사용자별 실제 자동매매 계좌 — 공용 ×배율 환산 제거 · 내 시드/목표가로 실제 운용 · 공용 벤치마크 보존');
 {
   const { env, db } = makeEnv();
-  // 벤치마크에 보유·수수료·거래·스냅샷을 넣어 환산이 의미 있게 보이도록 한다(기준 시드 10,000,000원 불변).
+  const { computeAutoStartDate, RISK_PROFILES } = await import('../functions/_lib/domain.js');
+  const todayStart = computeAutoStartDate(new Date());
+  // 벤치마크에 보유·수수료·거래·스냅샷을 넣어 공용 벤치마크 요약이 의미 있게 보이도록 한다(공용 시드 10,000,000원 불변).
   //  fee_guard: 현금 5,309,704 + 30g × 155,900 = 9,986,704 (수수료 10,296 · 평단 150,000원/g)
   db.exec("UPDATE forward_accounts SET cash_krw=5309704, grams=30, avg_cost=150000, total_fees_krw=10296, realized_pnl_krw=0, trade_count=1, peak_equity=10000000, risk_baseline_equity=9800000 WHERE strategy_id='fee_guard'");
   db.exec("INSERT INTO forward_daily_snapshots (strategy_id, trade_date, equity_krw, cash_krw, grams, price_krw, created_at) VALUES ('fee_guard','2026-12-22',9986704,5309704,30,155900,'2026-12-22T15:45:00+09:00')");
@@ -945,73 +948,60 @@ section('v2.1.2 시드 기준 환산 — 데스크·자동매매(50M · 20M · �
   const botOf = (j, sid) => j.bots.find((b) => b.strategy_id === sid);
   const riskOf = (j, sid) => j.risk.states.find((x) => x.strategy_id === sid);
 
-  // 1) 미로그인 — 공용 벤치마크 10,000,000원 그대로
+  // 1) 미로그인 — 공용 벤치마크 10,000,000원 그대로 (환산 없음)
   const d0 = await getDash(null), f0 = await getFwd(null);
-  ok('미로그인 dashboard seed_scale 1 · display_seed 10,000,000', d0.status === 200 && d0.j.seed_scale === 1 && d0.j.display_seed === 10000000 && d0.j.base_seed === 10000000, JSON.stringify({ s: d0.j.seed_scale, d: d0.j.display_seed }));
+  ok('미로그인 dashboard account_scope benchmark · seed_scale 1 · display_seed 10,000,000', d0.status === 200 && d0.j.account_scope === 'benchmark' && d0.j.seed_scale === 1 && d0.j.display_seed === 10000000 && d0.j.base_seed === 10000000, JSON.stringify({ s: d0.j.seed_scale, d: d0.j.display_seed }));
   ok('미로그인 dashboard fee_guard equity 9,986,704 · grams 30 (벤치마크 원값)', botOf(d0.j, 'fee_guard').equity === 9986704 && botOf(d0.j, 'fee_guard').grams === 30 && botOf(d0.j, 'fee_guard').initial_capital === 10000000, JSON.stringify(botOf(d0.j, 'fee_guard')));
-  ok('미로그인 forward seed_scale 1 · display_seed 10,000,000 · 계좌 원값', f0.status === 200 && f0.j.seed_scale === 1 && f0.j.display_seed === 10000000 && acctOf(f0.j, 'fee_guard').equity === 9986704 && acctOf(f0.j, 'fee_guard').initial_capital === 10000000 && acctOf(f0.j, 'fee_guard').grams === 30 && acctOf(f0.j, 'fee_guard').avg_cost === 150000, JSON.stringify({ s: f0.j.seed_scale, a: acctOf(f0.j, 'fee_guard') }));
+  ok('미로그인 forward scope benchmark · seed_scale 1 · display_seed 10,000,000 · 계좌 원값', f0.status === 200 && f0.j.account_scope === 'benchmark' && f0.j.seed_scale === 1 && f0.j.display_seed === 10000000 && acctOf(f0.j, 'fee_guard').equity === 9986704 && acctOf(f0.j, 'fee_guard').initial_capital === 10000000 && acctOf(f0.j, 'fee_guard').grams === 30 && acctOf(f0.j, 'fee_guard').avg_cost === 150000, JSON.stringify({ s: f0.j.seed_scale, a: acctOf(f0.j, 'fee_guard') }));
   ok('미로그인 forward trade 원값 (grams 30 · gross 4,680,000 · fee 10,296 · 단가 원/g)', f0.j.trades[0].grams === 30 && f0.j.trades[0].gross_krw === 4680000 && f0.j.trades[0].fee_krw === 10296 && f0.j.trades[0].net_krw === 4690296 && f0.j.trades[0].ref_price === 155900 && f0.j.trades[0].fill_price === 156000 && f0.j.trades[0].slippage_krw === 100, JSON.stringify(f0.j.trades[0]));
   ok('미로그인 forward equity_series · risk state 원값', f0.j.equity_series[0].fee_guard === 9986704 && riskOf(f0.j, 'fee_guard').equity === 9986704 && riskOf(f0.j, 'fee_guard').fees_last_window === 10296 && riskOf(f0.j, 'fee_guard').fee_threshold === 150000, JSON.stringify({ eq: f0.j.equity_series[0], st: riskOf(f0.j, 'fee_guard') }));
   const baseFeeReturn = acctOf(f0.j, 'fee_guard').cum_return_pct;
-  const baseFeeMdd = acctOf(f0.j, 'fee_guard').mdd_pct;
-  const baseFeeAlpha = acctOf(f0.j, 'fee_guard').alpha_pct;
-  const baseFeeFeeRatio = riskOf(f0.j, 'fee_guard').fee_brake_ratio_pct;
-  const baseFeeRiskPp = riskOf(f0.j, 'fee_guard').to_circuit_loss_pp;
   ok('미로그인 fee_guard 수익률 -0.13% · 건수 1', baseFeeReturn === -0.13 && acctOf(f0.j, 'fee_guard').trade_count === 1, String(baseFeeReturn));
+  ok('미로그인 buy_criteria · profile_options 3종(보수적/균형/적극적) · balanced 기본', Array.isArray(f0.j.profile_options) && f0.j.profile_options.map((o) => o.id).join(',') === RISK_PROFILES.join(',') && f0.j.buy_criteria && f0.j.buy_criteria.profile === 'balanced' && f0.j.buy_criteria.bots.length === 3 && f0.j.benchmark === null && f0.j.auto_settings === null, JSON.stringify({ p: f0.j.profile_options && f0.j.profile_options.map((o) => o.id), c: f0.j.buy_criteria && f0.j.buy_criteria.profile }));
 
-  // 2) 계정 A — 초기 시드 50,000,000원 (scale 5)
+  // 2) 계정 A — 초기 시드 50,000,000원: 로그인 사용자는 '내 실제 자동매매 계좌'(새 시작 · 50M)를 기본으로 보고 공용 벤치마크는 비교용
   const A = await regSeed('qa_scale_a', 50000000);
   ok('A 가입 initial_seed 50,000,000', A.status === 200 && A.j.initial_seed === 50000000 && !!A.cookie, JSON.stringify(A.j && A.j.message));
-  const dA = await getDash(A.cookie), fA = await getFwd(A.cookie);
-  ok('A dashboard seed_scale 5 · display_seed 50,000,000 · user qa_scale_a', dA.status === 200 && dA.j.seed_scale === 5 && dA.j.display_seed === 50000000 && dA.j.base_seed === 10000000 && dA.j.user_seed === 50000000 && dA.j.user && dA.j.user.username === 'qa_scale_a', JSON.stringify({ s: dA.j.seed_scale, d: dA.j.display_seed, u: dA.j.user }));
-  ok('A dashboard 4대 봇 시드 각 50,000,000 · fee_guard equity 49,933,520 · grams 150', dA.j.bots.length === 4 && dA.j.bots.every((b) => b.initial_capital === 50000000) && botOf(dA.j, 'fee_guard').equity === 49933520 && botOf(dA.j, 'fee_guard').grams === 150, JSON.stringify(dA.j.bots.map((b) => [b.strategy_id, b.initial_capital, b.equity, b.grams])));
-  ok('A dashboard 최근 자동매매 환산 (grams 150 · gross 23,400,000 · fee 51,480 · 단가 155,900 그대로)', dA.j.forward.recent_trades[0].grams === 150 && dA.j.forward.recent_trades[0].gross_krw === 23400000 && dA.j.forward.recent_trades[0].fee_krw === 51480 && dA.j.forward.recent_trades[0].net_krw === 23451480 && dA.j.forward.recent_trades[0].ref_price === 155900 && dA.j.forward.recent_trades[0].slippage_krw === 100, JSON.stringify(dA.j.forward.recent_trades[0]));
-  ok('A dashboard 비금액 지표 불변 (수익률 -0.13% · 시세 155,900 · 손익분기 156,750)', botOf(dA.j, 'fee_guard').cum_return_pct === baseFeeReturn && dA.j.price.gold_krw === d0.j.price.gold_krw && dA.j.fee.break_even_price === d0.j.fee.break_even_price && dA.j.fee.break_even_rise_pct === d0.j.fee.break_even_rise_pct, JSON.stringify({ r: botOf(dA.j, 'fee_guard').cum_return_pct, p: dA.j.price.gold_krw, be: dA.j.fee.break_even_price }));
-  ok('A forward seed_scale 5 · display_seed 50,000,000', fA.status === 200 && fA.j.seed_scale === 5 && fA.j.display_seed === 50000000 && fA.j.base_seed === 10000000 && fA.j.user_seed === 50000000, JSON.stringify({ s: fA.j.seed_scale, d: fA.j.display_seed }));
-  const aFg = acctOf(fA.j, 'fee_guard'), aBh = acctOf(fA.j, 'buy_hold');
-  ok('A forward 계좌 환산: initial 50,000,000 · cash 26,548,520 · grams 150 · market 23,385,000 · equity 49,933,520 · net -66,480', aFg.initial_capital === 50000000 && aFg.cash_krw === 26548520 && aFg.grams === 150 && aFg.market_value === 23385000 && aFg.equity === 49933520 && aFg.net_profit_krw === -66480, JSON.stringify(aFg));
-  ok('A forward 평단 150,000원/g 불변 · 수수료 51,480 · 4봇 초기 시드 각 50,000,000', aFg.avg_cost === 150000 && aFg.total_fees_krw === 51480 && fA.j.accounts.every((x) => x.initial_capital === 50000000), JSON.stringify({ avg: aFg.avg_cost, fee: aFg.total_fees_krw }));
-  ok('A forward 비율·건수 불변 (수익률 -0.13% · MDD 0 · Alpha 0 · 거래 1건)', aFg.cum_return_pct === baseFeeReturn && aFg.mdd_pct === baseFeeMdd && aFg.alpha_pct === baseFeeAlpha && aFg.trade_count === 1 && aFg.win_rate_pct === null, JSON.stringify({ r: aFg.cum_return_pct, m: aFg.mdd_pct, a: aFg.alpha_pct }));
-  ok('A forward 0g 봇은 0g 유지 (ai_signal)', acctOf(fA.j, 'ai_signal').grams === 0 && acctOf(fA.j, 'ai_signal').equity === 50000000, JSON.stringify(acctOf(fA.j, 'ai_signal')));
-  ok('A forward 체결 이력 환산 (grams 150 · gross 23,400,000 · fee 51,480 · net 23,451,480 · cash_after 26,548,520 · grams_after 150 · 단가 불변)', fA.j.trades[0].grams === 150 && fA.j.trades[0].gross_krw === 23400000 && fA.j.trades[0].fee_krw === 51480 && fA.j.trades[0].net_krw === 23451480 && fA.j.trades[0].cash_after === 26548520 && fA.j.trades[0].grams_after === 150 && fA.j.trades[0].ref_price === 155900 && fA.j.trades[0].fill_price === 156000 && fA.j.trades[0].slippage_krw === 100, JSON.stringify(fA.j.trades[0]));
-  ok('A forward equity_series 환산 (fee_guard 49,933,520 · 스냅샷 없는 봇은 null)', fA.j.equity_series[0].fee_guard === 49933520 && fA.j.equity_series[0].ai_signal === null, JSON.stringify(fA.j.equity_series[0]));
-  const aRisk = riskOf(fA.j, 'fee_guard');
-  ok('A forward risk state 환산: equity 49,933,520 · baseline 49,000,000 · peak 50,000,000 · fees 51,480 / 750,000 · 비율 불변', aRisk.equity === 49933520 && aRisk.risk_baseline_equity === 49000000 && aRisk.peak_equity === 50000000 && aRisk.fees_last_window === 51480 && aRisk.fee_threshold === 750000 && aRisk.fee_brake_ratio_pct === baseFeeFeeRatio && aRisk.to_circuit_loss_pp === baseFeeRiskPp && aRisk.cum_return_pct === baseFeeReturn, JSON.stringify(aRisk));
+  const fA = await getFwd(A.cookie);
+  ok('A forward account_scope user · seed_scale 1(환산 없음) · display_seed 50,000,000 · base_seed 10,000,000 · user_seed 50,000,000', fA.status === 200 && fA.j.account_scope === 'user' && fA.j.seed_scale === 1 && fA.j.display_seed === 50000000 && fA.j.base_seed === 10000000 && fA.j.user_seed === 50000000 && fA.j.user && fA.j.user.username === 'qa_scale_a', JSON.stringify({ scope: fA.j.account_scope, s: fA.j.seed_scale, d: fA.j.display_seed }));
+  ok('A auto_settings: seed 50,000,000 · risk_profile balanced · start_date = 첫 운용 거래일 · target_gain 기본 +3.0% ON', fA.j.auto_settings && fA.j.auto_settings.seed_krw === 50000000 && fA.j.auto_settings.risk_profile === 'balanced' && fA.j.auto_settings.risk_profile_label === '균형' && fA.j.auto_settings.start_date === todayStart && fA.j.auto_settings.target_gain_pct === 3 && fA.j.auto_settings.target_gain_enabled === true, JSON.stringify(fA.j.auto_settings));
+  ok('A 내 계좌 4봇: initial 50,000,000 · cash 50,000,000 · grams 0 · equity 50,000,000 · 수익률 0% · 거래 0건 · start_date', fA.j.accounts.length === 4 && fA.j.accounts.every((a) => a.initial_capital === 50000000 && a.cash_krw === 50000000 && a.grams === 0 && a.equity === 50000000 && a.cum_return_pct === 0 && a.trade_count === 0 && a.start_date === todayStart), JSON.stringify(fA.j.accounts.map((a) => [a.strategy_id, a.initial_capital, a.equity, a.cum_return_pct])));
+  ok('A 내 계좌는 공용 벤치마크 스냅샷·체결을 물려받지 않는다 (trades 0 · equity_series 0 · progress D+0)', fA.j.trades.length === 0 && fA.j.equity_series.length === 0 && fA.j.progress.trading_days_completed === 0 && fA.j.progress.day_label === 'D+0' && fA.j.progress.start_date === todayStart, JSON.stringify(fA.j.progress));
+  const aBench = fA.j.benchmark;
+  ok('A 공용 벤치마크 비교 요약 = 10M 원값 그대로 (fee_guard 9,986,704 · 수익률 -0.13% · grams 30)', aBench && aBench.base_seed === 10000000 && aBench.accounts.length === 4 && aBench.accounts.find((x) => x.strategy_id === 'fee_guard').equity === 9986704 && aBench.accounts.find((x) => x.strategy_id === 'fee_guard').cum_return_pct === baseFeeReturn && aBench.accounts.find((x) => x.strategy_id === 'fee_guard').grams === 30, JSON.stringify(aBench && aBench.accounts));
+  ok('A buy_criteria = 내 계좌 기준 3봇(보유 0g · balanced 임계값 +30/+35)', fA.j.buy_criteria && fA.j.buy_criteria.profile === 'balanced' && fA.j.buy_criteria.bots.length === 3 && fA.j.buy_criteria.bots.every((b) => b.holding === null) && fA.j.auto_settings.thresholds.ai_buy_score === 30 && fA.j.auto_settings.thresholds.fee_guard_score === 30 && fA.j.auto_settings.thresholds.dca_strong_score === 35, JSON.stringify(fA.j.buy_criteria && fA.j.buy_criteria.bots.map((b) => [b.strategy_id, b.state, b.met])));
+  const dA = await getDash(A.cookie);
+  ok('A dashboard account_scope user · seed_scale 1 · display_seed 50,000,000 · auto_settings balanced', dA.status === 200 && dA.j.account_scope === 'user' && dA.j.seed_scale === 1 && dA.j.display_seed === 50000000 && dA.j.auto_settings && dA.j.auto_settings.risk_profile === 'balanced', JSON.stringify({ scope: dA.j.account_scope, d: dA.j.display_seed }));
+  ok('A dashboard 봇 보드 = 내 실제 계좌 4봇 (각 50,000,000 · equity 50,000,000 · grams 0)', dA.j.bots.length === 4 && dA.j.bots.every((b) => b.initial_capital === 50000000 && b.equity === 50000000 && b.grams === 0), JSON.stringify(dA.j.bots.map((b) => [b.strategy_id, b.initial_capital, b.equity, b.grams])));
+  ok('A dashboard 위험 요약 3봇 = 내 계좌(equity 50,000,000 · 정지선 여유 5%p · 최근 이벤트 [])', dA.j.risk_summary.bots.length === 3 && dA.j.risk_summary.bots.every((b) => b.status === 'NORMAL' && b.to_circuit_loss_pp === 5) && dA.j.risk_summary.recent_events.length === 0 && dA.j.forward.recent_trades.length === 0, JSON.stringify(dA.j.risk_summary));
   const riskA = await getRisk(A.cookie);
-  ok('A GET /api/risk 환산 state + display_seed 50,000,000', riskA.status === 200 && riskA.j.display_seed === 50000000 && riskA.j.seed_scale === 5 && riskA.j.states.find((s) => s.strategy_id === 'fee_guard').equity === 49933520, JSON.stringify({ d: riskA.j.display_seed, s: riskA.j.seed_scale }));
+  ok('A GET /api/risk = 내 계좌 기준 3봇(equity 50,000,000) · display_seed 50,000,000 · seed_scale 1', riskA.status === 200 && riskA.j.account_scope === 'user' && riskA.j.states.length === 3 && riskA.j.states.every((s) => s.equity === 50000000 && s.fee_threshold === 750000) && riskA.j.display_seed === 50000000 && riskA.j.seed_scale === 1 && riskA.j.auto_settings.risk_profile === 'balanced', JSON.stringify({ st: riskA.j.states && riskA.j.states.map((s) => s.equity), d: riskA.j.display_seed }));
 
-  // 3) 계정 B — 초기 시드 20,000,000원 (scale 2) · A 와 완전 격리
+  // 3) 계정 B — 초기 시드 20,000,000원 · A 와 완전 격리
   const B = await regSeed('qa_scale_b', 20000000);
   const dB = await getDash(B.cookie), fB = await getFwd(B.cookie);
-  ok('B dashboard seed_scale 2 · display_seed 20,000,000 · fee_guard equity 19,973,408 · grams 60', dB.status === 200 && dB.j.seed_scale === 2 && dB.j.display_seed === 20000000 && dB.j.bots.every((b) => b.initial_capital === 20000000) && botOf(dB.j, 'fee_guard').equity === 19973408 && botOf(dB.j, 'fee_guard').grams === 60, JSON.stringify({ s: dB.j.seed_scale, b: botOf(dB.j, 'fee_guard') }));
-  const bFg = acctOf(fB.j, 'fee_guard');
-  ok('B forward seed_scale 2 · display_seed 20,000,000 · initial 20,000,000 · cash 10,619,408 · grams 60 · equity 19,973,408', fB.status === 200 && fB.j.seed_scale === 2 && fB.j.display_seed === 20000000 && bFg.initial_capital === 20000000 && bFg.cash_krw === 10619408 && bFg.grams === 60 && bFg.equity === 19973408, JSON.stringify({ s: fB.j.seed_scale, a: bFg }));
-  ok('B forward 체결 이력 환산 (grams 60 · gross 9,360,000 · fee 20,592 · net 9,380,592)', fB.j.trades[0].grams === 60 && fB.j.trades[0].gross_krw === 9360000 && fB.j.trades[0].fee_krw === 20592 && fB.j.trades[0].net_krw === 9380592 && fB.j.trades[0].grams_after === 60 && fB.j.trades[0].fill_price === 156000, JSON.stringify(fB.j.trades[0]));
-  ok('B forward risk state 환산 (fees 20,592 / 300,000)', riskOf(fB.j, 'fee_guard').fees_last_window === 20592 && riskOf(fB.j, 'fee_guard').fee_threshold === 300000 && riskOf(fB.j, 'fee_guard').peak_equity === 20000000, JSON.stringify(riskOf(fB.j, 'fee_guard')));
-  // A 조회 후에도 B 는 20M, B 조회 후에도 A 는 50M — 서로 섞이지 않음
+  ok('B forward scope user · display_seed 20,000,000 · 내 계좌 4봇 각 20,000,000', fB.j.account_scope === 'user' && fB.j.display_seed === 20000000 && fB.j.accounts.every((a) => a.initial_capital === 20000000 && a.equity === 20000000), JSON.stringify({ d: fB.j.display_seed }));
+  ok('B dashboard 내 계좌 4봇 각 20,000,000 · display_seed 20,000,000', dB.j.account_scope === 'user' && dB.j.display_seed === 20000000 && dB.j.bots.every((b) => b.initial_capital === 20000000 && b.equity === 20000000));
   const fA2 = await getFwd(A.cookie), fB2 = await getFwd(B.cookie);
-  ok('교차 격리: A 재조회 50,000,000 유지 · B 재조회 20,000,000 유지', acctOf(fA2.j, 'fee_guard').equity === 49933520 && fA2.j.display_seed === 50000000 && acctOf(fB2.j, 'fee_guard').equity === 19973408 && fB2.j.display_seed === 20000000, JSON.stringify({ a: acctOf(fA2.j, 'fee_guard').equity, b: acctOf(fB2.j, 'fee_guard').equity }));
-  const dA2 = await getDash(A.cookie), dB2 = await getDash(B.cookie);
-  ok('교차 격리 dashboard: A 49,933,520 · B 19,973,408', botOf(dA2.j, 'fee_guard').equity === 49933520 && botOf(dB2.j, 'fee_guard').equity === 19973408);
-  // 공용 벤치마크 DB 는 절대 덮어쓰지 않는다
-  const benchFg = db.prepare("SELECT initial_capital, cash_krw, grams, total_fees_krw, avg_cost FROM forward_accounts WHERE strategy_id='fee_guard'").get();
-  const benchSnap = db.prepare("SELECT equity_krw, cash_krw, grams FROM forward_daily_snapshots WHERE strategy_id='fee_guard' AND trade_date='2026-12-22'").get();
-  const benchTrade = db.prepare("SELECT grams, gross_krw, fee_krw, cash_after, grams_after FROM forward_trades WHERE strategy_id='fee_guard' ORDER BY id DESC LIMIT 1").get();
-  ok('공용 DB forward_accounts·snapshot·trade 원값 그대로 (10M 기준)', Number(benchFg.initial_capital) === 10000000 && Number(benchFg.cash_krw) === 5309704 && Number(benchFg.grams) === 30 && Number(benchFg.total_fees_krw) === 10296 && Number(benchFg.avg_cost) === 150000 && Number(benchSnap.equity_krw) === 9986704 && Number(benchTrade.gross_krw) === 4680000 && Number(benchTrade.grams) === 30, JSON.stringify({ benchFg, benchSnap, benchTrade }));
+  ok('교차 격리: A 재조회 50,000,000 유지 · B 재조회 20,000,000 유지', acctOf(fA2.j, 'fee_guard').initial_capital === 50000000 && acctOf(fB2.j, 'fee_guard').initial_capital === 20000000 && fA2.j.display_seed === 50000000 && fB2.j.display_seed === 20000000);
+  ok('공용 벤치마크 DB 는 절대 덮어쓰지 않는다 (10M · 30g · 9,986,704 그대로)', (() => {
+    const benchFg = db.prepare("SELECT initial_capital, cash_krw, grams, total_fees_krw, avg_cost FROM forward_accounts WHERE strategy_id='fee_guard'").get();
+    const benchSnap = db.prepare("SELECT equity_krw, cash_krw, grams FROM forward_daily_snapshots WHERE strategy_id='fee_guard' AND trade_date='2026-12-22'").get();
+    const benchTrade = db.prepare("SELECT grams, gross_krw, fee_krw, cash_after, grams_after FROM forward_trades WHERE strategy_id='fee_guard' ORDER BY id DESC LIMIT 1").get();
+    return Number(benchFg.initial_capital) === 10000000 && Number(benchFg.cash_krw) === 5309704 && Number(benchFg.grams) === 30 && Number(benchFg.total_fees_krw) === 10296 && Number(benchFg.avg_cost) === 150000 && Number(benchSnap.equity_krw) === 9986704 && Number(benchTrade.gross_krw) === 4680000 && Number(benchTrade.grams) === 30;
+  })());
 
-  // 4) A 초기 시드 변경 50M → 30M (수동매매 set_seed) → 자동매매·데스크도 즉시 3배 기준
+  // 4) A 초기 시드 변경 50M → 30M (수동매매 set_seed) → 내 자동매매 계좌도 새 시드로 초기화 · 성향 유지
   const seedChange = await jsonOf(await portfolio.onRequestPost({ env, request: req('/api/portfolio', { body: { action: 'set_seed', seed_krw: 30000000 }, cookie: A.cookie }) }));
   ok('A set_seed 30,000,000 → 200', seedChange.status === 200 && seedChange.j.account.seed_krw === 30000000);
   const fA3 = await getFwd(A.cookie), dA3 = await getDash(A.cookie);
-  ok('A 시드 변경 후 forward 3배 환산 (display_seed 30,000,000 · equity 29,960,112 · grams 90 · cash 15,929,112)', fA3.j.seed_scale === 3 && fA3.j.display_seed === 30000000 && acctOf(fA3.j, 'fee_guard').equity === 29960112 && acctOf(fA3.j, 'fee_guard').grams === 90 && acctOf(fA3.j, 'fee_guard').cash_krw === 15929112 && acctOf(fA3.j, 'fee_guard').initial_capital === 30000000 && fA3.j.trades[0].gross_krw === 14040000 && riskOf(fA3.j, 'fee_guard').fee_threshold === 450000, JSON.stringify({ d: fA3.j.display_seed, a: acctOf(fA3.j, 'fee_guard') }));
-  ok('A 시드 변경 후 dashboard 3배 환산 (29,960,112 · grams 90)', dA3.j.seed_scale === 3 && dA3.j.display_seed === 30000000 && botOf(dA3.j, 'fee_guard').equity === 29960112 && botOf(dA3.j, 'fee_guard').grams === 90);
-  ok('A 시드 변경이 B(20M)·벤치마크(10M)에 영향 없음', (await getFwd(B.cookie)).j.seed_scale === 2 && (await getFwd(null)).j.seed_scale === 1 && Number(db.prepare("SELECT initial_capital FROM forward_accounts WHERE strategy_id='fee_guard'").get().initial_capital) === 10000000);
+  ok('A 시드 변경 후 내 자동매매 계좌 4봇 30,000,000 으로 초기화 (cash 30M · 수익률 0% · 성향 balanced 유지)', fA3.j.account_scope === 'user' && fA3.j.display_seed === 30000000 && fA3.j.accounts.every((a) => a.initial_capital === 30000000 && a.cash_krw === 30000000 && a.equity === 30000000 && a.cum_return_pct === 0) && fA3.j.auto_settings.seed_krw === 30000000 && fA3.j.auto_settings.risk_profile === 'balanced' && dA3.j.bots.every((b) => b.initial_capital === 30000000 && b.equity === 30000000), JSON.stringify(fA3.j.accounts.map((a) => [a.strategy_id, a.initial_capital, a.equity])));
+  ok('A 시드 변경이 B(20M)·벤치마크(10M)에 영향 없음', acctOf((await getFwd(B.cookie)).j, 'fee_guard').initial_capital === 20000000 && Number(db.prepare("SELECT initial_capital FROM forward_accounts WHERE strategy_id='fee_guard'").get().initial_capital) === 10000000 && (await getFwd(null)).j.seed_scale === 1);
 
-  // 5) 아주 작은 보유량·축소 배율(1,000,000원 = 0.1배) 에서도 0g 으로 뭉개지지 않는다
+  // 5) 아주 작은 시드(1,000,000원)도 내 계좌로 실제 반영
   const C = await regSeed('qa_scale_c', 1000000);
   const fC = await getFwd(C.cookie);
-  const cBh = acctOf(fC.j, 'buy_hold');
-  ok('C(1,000,000 = 0.1배): buy_hold 1g → 최소 1g 유지 · cash 900,000 · equity 915,590 · ai_signal 0g → 0g', fC.j.seed_scale === 0.1 && fC.j.display_seed === 1000000 && cBh.grams === 1 && cBh.cash_krw === 900000 && cBh.equity === 915590 && acctOf(fC.j, 'ai_signal').grams === 0 && acctOf(fC.j, 'fee_guard').grams === 3, JSON.stringify({ s: fC.j.seed_scale, bh: cBh, fg: acctOf(fC.j, 'fee_guard').grams }));
+  ok('C(1,000,000): 내 자동매매 계좌 4봇 initial 1,000,000 · equity 1,000,000 · display_seed 1,000,000', fC.j.account_scope === 'user' && fC.j.display_seed === 1000000 && fC.j.accounts.every((a) => a.initial_capital === 1000000 && a.equity === 1000000 && a.grams === 0), JSON.stringify(fC.j.accounts.map((a) => [a.strategy_id, a.initial_capital])));
 }
 
 // ---------------------------------------------------------------------------
@@ -1286,9 +1276,9 @@ section('버전 · health');
 {
   const health = await import('../functions/api/health.js');
   const h = await jsonOf(await health.onRequestGet({ env: {} }));
-  ok('/api/health version 2.3.0', h.status === 200 && h.j.version === '2.3.0', JSON.stringify(h.j));
+  ok('/api/health version 2.4.0', h.status === 200 && h.j.version === '2.4.0', JSON.stringify(h.j));
   const idxHtml = readFileSync(join(root, 'public/index.html'), 'utf8');
-  ok('index.html 푸터·정적 자산 ?v=2.3.0', idxHtml.includes('GOLD SIGNAL DESK v2.3.0') && idxHtml.includes('/app.js?v=2.3.0') && idxHtml.includes('/styles.css?v=2.3.0') && !idxHtml.includes('?v=2.2.6') && !idxHtml.includes('GOLD SIGNAL DESK v2.2.6'), 'footer/version mismatch');
+  ok('index.html 푸터·정적 자산 ?v=2.4.0', idxHtml.includes('GOLD SIGNAL DESK v2.4.0') && idxHtml.includes('/app.js?v=2.4.0') && idxHtml.includes('/styles.css?v=2.4.0') && !idxHtml.includes('?v=2.3.0') && !idxHtml.includes('GOLD SIGNAL DESK v2.3.0'), 'footer/version mismatch');
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,7 +1417,7 @@ section('v2.3.0 접속 시 소급 보정(Catch-up) · 멱등 잠금 · 시세 �
     d5.exec("INSERT INTO latest_quote (id, price_krw, gold_usd, usdkrw, quote_time, source, source_label, fetched_at, updated_at) VALUES (1, 153790, 3600, 1338, '2026-12-30T15:30:00+09:00', 'close_snapshot', 'KRX 장마감 종가 스냅샷', '2026-12-30T15:45:00+09:00', '2026-12-30T15:45:00+09:00')");
     globalThis.fetch = downFetch;
     const dres = await jsonOf(await dashboard.onRequestGet({ env: e5, request: req('/api/dashboard', { method: 'GET' }) }));
-    ok('GET /api/dashboard 200 · version 2.3.0 · catchup 필드 존재', dres.status === 200 && dres.j.version === '2.3.0' && dres.j.catchup && Array.isArray(dres.j.catchup.ran), JSON.stringify(dres.j && dres.j.catchup).slice(0, 200));
+    ok('GET /api/dashboard 200 · version 2.4.0 · catchup 필드 존재', dres.status === 200 && dres.j.version === '2.4.0' && dres.j.catchup && Array.isArray(dres.j.catchup.ran), JSON.stringify(dres.j && dres.j.catchup).slice(0, 200));
     ok('GET /api/dashboard 응답에 step_triggers · catchup_recent 포함', dres.j.forward && dres.j.forward.today && typeof dres.j.forward.today.step_triggers === 'object' && Array.isArray(dres.j.catchup_recent) && dres.j.catchup_recent.length > 0, JSON.stringify(dres.j.forward && dres.j.forward.today && dres.j.forward.today.step_triggers));
     const fres = await jsonOf(await forward.onRequestGet({ env: e5, request: req('/api/forward', { method: 'GET' }) }));
     ok('GET /api/forward 200 · catchup · catchup_recent · today.step_triggers', fres.status === 200 && fres.j.catchup && Array.isArray(fres.j.catchup_recent) && typeof fres.j.today.step_triggers === 'object', JSON.stringify(fres.j && fres.j.catchup_recent).slice(0, 120));
@@ -1473,6 +1463,232 @@ section('v2.3.0 접속 시 소급 보정(Catch-up) · 멱등 잠금 · 시세 �
   const appSrc = readFileSync(join(root, 'public/app.js'), 'utf8');
   ok('app.js: timingLabel(catchup → 소급 보정 · delayed → 지연 체결) · 타임라인 단계 detail 소급 보정 표시', appSrc.includes("if (timing === 'catchup') return '소급 보정';") && appSrc.includes("if (trig[k] === 'catchup' && detail[k]) detail[k] = `${detail[k]} · 소급 보정`;") && appSrc.includes("if (trig[k] === 'catchup' && details[k]) details[k] = `${details[k]} · 소급 보정`;"), 'v2.3.0 ui');
   ok('app.js: todayObj 가 step_triggers 전달(데스크·자동매매 공통)', appSrc.includes('step_triggers: f.today.step_triggers || {}') && appSrc.includes('step_triggers: d.today.step_triggers || {}'));
+}
+
+// ---------------------------------------------------------------------------
+section('v2.4.0 사용자별 실제 자동매매 계좌 — 소급 보정 처리·멱등·격리·성향별 매수·목표 익절·매수 기준');
+{
+  const { runCatchUp } = await import('../functions/_lib/catchup.js');
+  const dom = await import('../functions/_lib/domain.js');
+  const ua = await import('../functions/_lib/user_auto.js');
+  const eng = await import('../public/engine.js');
+  const downFetch = async () => new Response('down', { status: 503 });
+
+  async function regSeed(env, username, seed, displayName = username) {
+    const res = await register.onRequestPost({ env, request: req('/api/auth/register', { body: { username, password: 'pass1234', display_name: displayName, initial_seed: seed } }) });
+    const j = await res.json().catch(() => null);
+    const sc = res.headers.get('Set-Cookie') || '';
+    return { status: res.status, j, cookie: sc.split(';')[0], user: j && j.user };
+  }
+  const getFwd = async (env, cookie) => jsonOf(await forward.onRequestGet({ env, request: req('/api/forward', { method: 'GET', cookie }) }));
+  const getRisk = async (env, cookie) => jsonOf(await risk.onRequestGet({ env, request: req('/api/risk', { method: 'GET', cookie }) }));
+  const postRisk = async (env, body, cookie) => jsonOf(await risk.onRequestPost({ env, request: req('/api/risk', { body, cookie }) }));
+  const userTrades = (db, uid, date = null) => (date
+    ? db.prepare('SELECT * FROM user_auto_trades WHERE user_id = ? AND trade_date = ? ORDER BY id').all(uid, date)
+    : db.prepare('SELECT * FROM user_auto_trades WHERE user_id = ? ORDER BY id').all(uid));
+
+  // ---- 1) 성향별 임계값 (엔진 decideAction · domain 상수)
+  {
+    const risk = { paused: false, blocked_buy: false, defensive: false, fee_brake: false, liquidate: false, cooldown_active: false };
+    const rules = eng.mergeRiskRules();
+    const mk = () => eng.newAccount(10000000);
+    const buyAi = (profile, score) => eng.decideAction('ai_signal', mk(), { score, expected_move_pct: 1, price: 150000 }, dom.riskProfileParams(profile), rules, risk);
+    ok('성향 상수: RISK_PROFILES conservative/balanced/aggressive · 기본 balanced · 임계값(보수 35/균형 30/적극 15)', JSON.stringify(dom.RISK_PROFILES) === JSON.stringify(['conservative', 'balanced', 'aggressive']) && dom.DEFAULT_RISK_PROFILE === 'balanced' && dom.RISK_PROFILE_THRESHOLDS.conservative.ai_buy_score === 35 && dom.RISK_PROFILE_THRESHOLDS.balanced.ai_buy_score === 30 && dom.RISK_PROFILE_THRESHOLDS.aggressive.ai_buy_score === 15, JSON.stringify(dom.RISK_PROFILE_THRESHOLDS));
+    ok('ai_signal 매수 경계: 균형 30.1 매수·30.0 안 함 / 보수 35.1 매수·35.0 안 함 / 적극 15.1 매수·15.0 안 함', !!buyAi('balanced', 30.1) && buyAi('balanced', 30.0) === null && !!buyAi('conservative', 35.1) && buyAi('conservative', 35.0) === null && !!buyAi('aggressive', 15.1) && buyAi('aggressive', 15.0) === null);
+    const buyFg = (profile, score, em) => eng.decideAction('fee_guard', mk(), { score, expected_move_pct: em, price: 150000 }, dom.riskProfileParams(profile), rules, risk);
+    ok('fee_guard 경계: 균형 +30 & 기대변동 1.34% / 보수 +35 & 1.44% / 적극 +25 & 1.44%', !!buyFg('balanced', 30, 1.34) && buyFg('balanced', 30, 1.33) === null && buyFg('balanced', 29.9, 2.0) === null && !!buyFg('conservative', 35, 1.44) && buyFg('conservative', 35, 1.43) === null && !!buyFg('aggressive', 25, 1.44) && buyFg('aggressive', 25, 1.43) === null, JSON.stringify([!!buyFg('balanced', 30, 1.34), !!buyFg('balanced', 30, 1.33)]));
+    const buyDca = (profile, score, dayRet, sma20) => eng.decideAction('momentum_dca', mk(), { score, expected_move_pct: 1, price: 150000, day_ret_pct: dayRet, sma20 }, dom.riskProfileParams(profile), rules, risk);
+    ok('momentum_dca 경계: 균형 +5 & 눌림 / 보수 +10 & 눌림, +35 모멘텀 / 적극 +0 & +25 모멘텀', !!buyDca('balanced', 5, -1.2, null) && buyDca('balanced', 5, 0, null) === null && !!buyDca('balanced', 35, 0, null) && buyDca('balanced', 34.9, 0, null) === null && !!buyDca('conservative', 10, -1.2, null) && buyDca('conservative', 9.9, -1.2, null) === null && !!buyDca('conservative', 35, 0, null) && buyDca('conservative', 34.9, 0, null) === null && !!buyDca('aggressive', 0, -1.2, null) && !!buyDca('aggressive', 25, 0, null) && buyDca('aggressive', 24.9, 0, null) === null);
+    ok('normalizeRiskProfile: 알 수 없는 값 → balanced', dom.normalizeRiskProfile('nope') === 'balanced' && dom.normalizeRiskProfile(null) === 'balanced' && dom.normalizeRiskProfile(' CONSERVATIVE ') === 'conservative');
+  }
+
+  // ---- 2) ensureUserAutoAccounts — 첫 운용 거래일 규칙 · 시드 불일치 초기화
+  {
+    const { env, db } = makeEnv();
+    const u1 = await regSeed(env, 'qa_auto_s1', 10000000);
+    await ua.ensureUserAutoAccounts(env, u1.user, new Date('2026-12-30T15:31:00+09:00'));
+    let st = db.prepare('SELECT * FROM user_auto_settings WHERE user_id = ?').get(u1.user.id);
+    let accts = db.prepare('SELECT * FROM user_auto_accounts WHERE user_id = ? ORDER BY bot_id').all(u1.user.id);
+    ok('ensure(12-30 15:31 장후): start_date = 다음 거래일 2027-01-04 (연말휴장·신정·주말 건너뜀) · balanced · 4봇 10,000,000', st.start_date === '2027-01-04' && st.risk_profile === 'balanced' && accts.length === 4 && accts.every((a) => Number(a.initial_capital) === 10000000 && Number(a.cash_krw) === 10000000 && Number(a.grams) === 0 && a.start_date === '2027-01-04' && a.status === 'NORMAL'), JSON.stringify({ st, accts: accts.map((a) => [a.bot_id, a.initial_capital, a.start_date]) }));
+    const u2 = await regSeed(env, 'qa_auto_s2', 50000000);
+    await ua.ensureUserAutoAccounts(env, u2.user, new Date('2026-12-30T10:00:00+09:00'));
+    const st2 = db.prepare('SELECT * FROM user_auto_settings WHERE user_id = ?').get(u2.user.id);
+    ok('ensure(12-30 10:00 장중): start_date = 오늘 2026-12-30 · 시드 50,000,000', st2.start_date === '2026-12-30' && db.prepare("SELECT initial_capital FROM user_auto_accounts WHERE user_id = ? AND bot_id = 'ai_signal'").get(u2.user.id).initial_capital === 50000000);
+    // 시드가 바뀌면(수동매매 set_seed 등) 새 시드·새 시작 거래일로 초기화
+    db.prepare('UPDATE user_manual_accounts SET initial_seed = 30000000 WHERE user_id = ?').run(u2.user.id);
+    await ua.ensureUserAutoAccounts(env, u2.user, new Date('2026-12-30T11:00:00+09:00'));
+    const accts3 = db.prepare('SELECT * FROM user_auto_accounts WHERE user_id = ?').all(u2.user.id);
+    ok('시드 불일치(50M→30M) → ensure 가 계좌를 30,000,000 으로 재초기화', accts3.length === 4 && accts3.every((a) => Number(a.initial_capital) === 30000000 && Number(a.cash_krw) === 30000000));
+  }
+
+  // ---- 3) 접속 시 소급 보정 — 로그인 사용자 계좌도 같은 거래일에 대해 처리(멱등 · 격리)
+  {
+    const { env, db } = makeEnv();
+    db.exec(`INSERT OR REPLACE INTO daily_prices (trade_date, gold_usd, usdkrw, gold_krw, gold_krw_krx, gold_krw_theory, premium_pct, price_source, is_trading_day, updated_at) VALUES
+      ('2026-12-28', 3600, 1338, 155770, 155770, 155700, 0.03, 'krx', 1, '2026-12-28T15:45:00+09:00'),
+      ('2026-12-29', 3600, 1338, 155380, 155380, 155300, 0.05, 'krx', 1, '2026-12-29T15:45:00+09:00')`);
+    db.exec(`INSERT INTO forward_predictions (predict_date, generated_at, price_basis, price_basis_source, composite_score, quant_score, news_score, signal, signal_label, expected_move_pct, expected_signed_pct, expected_low_pct, expected_high_pct, fee_edge_pct, friction_pct, passes_fee, passes_friction, confidence, vol20_pct, reason1, reason2, reason3) VALUES
+      ('2026-12-28','2026-12-28T08:24:00+09:00',155770,'krx',32.0,30.0,35.0,'buy','매수',2.0,2.0,0,0,0,0.55,1,1,50,2.0,'r1','r2','r3'),
+      ('2026-12-29','2026-12-29T08:24:00+09:00',155770,'krx',32.0,30.0,35.0,'buy','매수',2.0,2.0,0,0,0,0.55,1,1,50,2.0,'r1','r2','r3')`);
+    const A = await regSeed(env, 'qa_auto_a', 10000000);
+    const B = await regSeed(env, 'qa_auto_b', 20000000);
+    await ua.ensureUserAutoAccounts(env, A.user, new Date('2026-12-28T08:00:00+09:00'));
+    await ua.ensureUserAutoAccounts(env, B.user, new Date('2026-12-28T08:00:00+09:00'));
+    db.prepare("UPDATE user_auto_settings SET risk_profile = 'conservative' WHERE user_id = ?").run(B.user.id);
+    const now = new Date('2026-12-29T22:40:00+09:00');
+    const c1 = await runCatchUp(env, { now, fetchImpl: downFetch, userId: A.user.id });
+    const ukeys = (c1.user && c1.user.ran || []).map((x) => `${x.date}:${x.job}`);
+    ok('사용자 소급 보정: 12-28 체결·정산 · 12-29 체결·정산 4건 (A 로그인)', JSON.stringify(ukeys) === JSON.stringify(['2026-12-28:trade', '2026-12-28:settle', '2026-12-29:trade', '2026-12-29:settle']), JSON.stringify(ukeys));
+    const a28 = userTrades(db, A.user.id, '2026-12-28');
+    ok('A(균형 · +32): 12-28 buy_hold·ai_signal·fee_guard 매수 3건 · DCA 없음 (스코어 32 < +35, 눌림 없음)', a28.length === 3 && JSON.stringify(a28.map((t) => t.bot_id).sort()) === JSON.stringify(['ai_signal', 'buy_hold', 'fee_guard']) && a28.every((t) => t.side === 'buy' && t.timing === 'catchup' && t.risk_profile === 'balanced' && t.price_source === 'daily_prices'), JSON.stringify(a28.map((t) => [t.bot_id, t.side, t.grams, t.fill_price])));
+    const aAi = a28.find((t) => t.bot_id === 'ai_signal');
+    ok('A ai_signal 체결 금액 = 엔진 규칙(10,000,000 전량 · 슬리피지 0.05% → 155,850 · 수수료 0.22%)', aAi.ref_price === 155770 && aAi.fill_price === 155850 && aAi.grams === eng.maxBuyGrams(10000000, 155850) && aAi.fee_krw === eng.calcFee(aAi.gross_krw) && aAi.cash_after === 10000000 - aAi.net_krw && aAi.grams === 64, JSON.stringify({ fill: aAi.fill_price, grams: aAi.grams, fee: aAi.fee_krw, cash: aAi.cash_after }));
+    const a29 = userTrades(db, A.user.id, '2026-12-29');
+    ok('A 12-29 체결 0건 (보유 중 · 매도 신호 아님 · 목표 미달)', a29.length === 0, JSON.stringify(a29));
+    // B 는 아직 로그인(소급 보정) 전 — 접속 시 자기 계좌만 처리된다
+    ok('B 는 로그인 전까지 자기 소급 보정을 받지 않는다 (A 접속이 B 계좌를 건드리지 않음 — 격리)', userTrades(db, B.user.id).length === 0);
+    const nA = userTrades(db, A.user.id).length;
+    await runCatchUp(env, { now, fetchImpl: downFetch, userId: B.user.id });
+    const bTrades = userTrades(db, B.user.id, '2026-12-28');
+    ok('B(보수적 · +32 < +35) 로그인 소급 보정 → 12-28 buy_hold 만 매수 · 관리 봇 3종 0건 · risk_profile conservative', bTrades.length === 1 && bTrades[0].bot_id === 'buy_hold' && bTrades[0].risk_profile === 'conservative' && userTrades(db, B.user.id, '2026-12-29').length === 0, JSON.stringify(bTrades.map((t) => t.bot_id)));
+    ok('B 로그인 보정 후에도 A 계좌 체결 수 불변 (격리)', userTrades(db, A.user.id).length === nA && db.prepare('SELECT COUNT(*) AS n FROM user_auto_snapshots WHERE user_id = ?').get(B.user.id).n === 8);
+    const snapsA = db.prepare("SELECT bot_id, trade_date, price_krw, equity_krw FROM user_auto_snapshots WHERE user_id = ? ORDER BY trade_date, bot_id").all(A.user.id);
+    ok('A 스냅샷 12-28(155,770)·12-29(155,380) × 4봇 = 8행', snapsA.length === 8 && snapsA.filter((s) => s.trade_date === '2026-12-28').length === 4 && snapsA.filter((s) => s.trade_date === '2026-12-29').length === 4 && snapsA.find((s) => s.trade_date === '2026-12-28' && s.bot_id === 'ai_signal').price_krw === 155770, JSON.stringify(snapsA.slice(0, 4)));
+    const runsA = db.prepare("SELECT job, trade_date, status, trigger FROM user_auto_runs WHERE user_id = ? ORDER BY trade_date, job").all(A.user.id);
+    ok('A user_auto_runs 4건 ok · trigger catchup', runsA.length === 4 && runsA.every((r) => r.status === 'ok' && r.trigger === 'catchup'), JSON.stringify(runsA));
+    ok('pipeline_claims 잠금 누수 0 (utrade/usettle 해제)', db.prepare("SELECT COUNT(*) AS n FROM pipeline_claims WHERE job LIKE 'utrade:%' OR job LIKE 'usettle:%'").get().n === 0);
+    const fwdCols = db.prepare('PRAGMA table_info(forward_trades)').all().map((c) => c.name);
+    const uatCols = db.prepare('PRAGMA table_info(user_auto_trades)').all().map((c) => c.name);
+    ok('사용자 체결은 user_auto_trades 에만 (공용 forward_trades 에 user_id 컬럼 없음) · 12-28 벤치마크 4건과 별도로 A 3건·B 1건', !fwdCols.includes('user_id') && uatCols.includes('user_id') && db.prepare("SELECT COUNT(*) AS n FROM forward_trades WHERE trade_date='2026-12-28'").get().n === 4 && userTrades(db, A.user.id).length === 3 && userTrades(db, B.user.id).length === 1, JSON.stringify({ f: db.prepare("SELECT COUNT(*) AS n FROM forward_trades WHERE trade_date='2026-12-28'").get().n, a: userTrades(db, A.user.id).length, b: userTrades(db, B.user.id).length }));
+
+    // 멱등 — 다시 접속해도 사용자 계좌는 추가 체결·정산 0
+    const nT = userTrades(db, A.user.id).length, nS = db.prepare('SELECT COUNT(*) AS n FROM user_auto_snapshots WHERE user_id = ?').get(A.user.id).n;
+    const c2 = await runCatchUp(env, { now: new Date('2026-12-29T22:45:00+09:00'), fetchImpl: downFetch, userId: A.user.id });
+    ok('재접속 멱등: 사용자 ran 0건 · 체결·스냅샷 수 불변', (c2.user ? c2.user.ran.length : 0) === 0 && userTrades(db, A.user.id).length === nT && db.prepare('SELECT COUNT(*) AS n FROM user_auto_snapshots WHERE user_id = ?').get(A.user.id).n === nS, JSON.stringify(c2.user));
+
+    // API 페이로드 — 로그인 사용자는 내 실제 계좌
+    const fA = await getFwd(env, A.cookie);
+    const acctAi = fA.j.accounts.find((a) => a.strategy_id === 'ai_signal');
+    const acctBh = fA.j.accounts.find((a) => a.strategy_id === 'buy_hold');
+    ok('GET /api/forward (A): account_scope user · 내 계좌 4봇 실제 금액 · 거래 3건 · 스냅샷 2일', fA.status === 200 && fA.j.account_scope === 'user' && fA.j.accounts.length === 4 && acctAi.grams === aAi.grams && acctAi.cash_krw === aAi.cash_after && acctAi.trade_count === 1 && acctBh.trade_count === 1 && fA.j.trades.length === 3 && fA.j.trades.every((t) => t.strategy_id !== undefined && t.strategy_name && t.timing === 'catchup') && fA.j.equity_series.length === 2 && fA.j.progress.trading_days_completed === 1 && fA.j.progress.day_label === 'D+1' && fA.j.progress.start_date === '2026-12-28', JSON.stringify({ g: acctAi.grams, c: acctAi.cash_krw, t: fA.j.trades.length, eq: fA.j.equity_series.length, p: fA.j.progress }));
+    ok('GET /api/forward (A): 거래 이력은 내 계좌(user_auto_trades) — buy_hold·ai_signal·fee_guard 3건', JSON.stringify(fA.j.trades.map((t) => t.strategy_id).sort()) === JSON.stringify(['ai_signal', 'buy_hold', 'fee_guard']) && fA.j.trades.every((t) => t.grams === userTrades(db, A.user.id).find((x) => x.id === t.id).grams));
+    ok('GET /api/forward (A): 공용 벤치마크 비교 요약(10M 원값 · 4전략) · 리스크 상태 3봇 내 계좌 기준', fA.j.benchmark && fA.j.benchmark.base_seed === 10000000 && fA.j.benchmark.accounts.length === 4 && fA.j.risk.states.length === 3 && fA.j.risk.states.every((s) => s.equity === fA.j.accounts.find((a) => a.strategy_id === s.strategy_id).equity), JSON.stringify(fA.j.benchmark && fA.j.benchmark.accounts.map((b) => [b.strategy_id, b.equity])));
+    const dA = await jsonOf(await dashboard.onRequestGet({ env, request: req('/api/dashboard', { method: 'GET', cookie: A.cookie }) }));
+    ok('GET /api/dashboard (A): account_scope user · 봇 보드 = 내 계좌 · 최근 자동매매 = 내 체결 3건', dA.status === 200 && dA.j.account_scope === 'user' && dA.j.bots.length === 4 && dA.j.bots.find((b) => b.strategy_id === 'ai_signal').grams === aAi.grams && dA.j.forward.recent_trades.length === 3 && dA.j.forward.recent_trades.every((t) => t.trade_date === '2026-12-28') && dA.j.risk_summary.bots.length === 3 && dA.j.risk_summary.recent_events.length === 0, JSON.stringify({ bots: dA.j.bots.map((b) => [b.strategy_id, b.grams]), rt: dA.j.forward.recent_trades.length }));
+  }
+
+  // ---- 4) 목표 익절률(내 설정) · 아침 급등 신호 · 일시정지 — processUserTrade 직접
+  {
+    const { env, db } = makeEnv();
+    const U1 = await regSeed(env, 'qa_auto_tp1', 10000000);
+    const U2 = await regSeed(env, 'qa_auto_tp2', 10000000);
+    const U0 = await regSeed(env, 'qa_auto_tp0', 10000000);   // 시작 거래일 가드용 (12-29 시작)
+    await ua.ensureUserAutoAccounts(env, U1.user, new Date('2026-12-28T08:00:00+09:00'));
+    await ua.ensureUserAutoAccounts(env, U2.user, new Date('2026-12-28T08:00:00+09:00'));
+    await ua.ensureUserAutoAccounts(env, U0.user, new Date('2026-12-29T08:00:00+09:00'));
+    // U1: ai_signal 목표 +2.0% · U2: 기본 +3.0% · U1 fee_guard 일시정지
+    db.prepare("INSERT INTO user_bot_states (user_id, bot_id, paused, morning_tp_enabled, morning_tp_pct, updated_at) VALUES (?, 'ai_signal', 0, 1, 2.0, '2026-12-28T09:00:00+09:00')").run(U1.user.id);
+    db.prepare("INSERT INTO user_bot_states (user_id, bot_id, paused, morning_tp_enabled, morning_tp_pct, updated_at) VALUES (?, 'fee_guard', 1, 1, 3.0, '2026-12-28T09:00:00+09:00')").run(U1.user.id);
+    const commonRules = dom.normalizeRules({});
+    const ruleBySid = { ai_signal: commonRules, fee_guard: commonRules, momentum_dca: commonRules };
+    const ctxBase = (date, refPrice, score, eMove, extra = {}) => ({
+      nowMs: new Date(`${date}T15:10:00+09:00`).getTime(), refPrice, priceSource: 'daily_prices', timing: 'catchup', timingNote: 'test',
+      pred: { composite_score: score, expected_move_pct: eMove, price_basis: refPrice, signal: 'buy' },
+      settings: { slippage_enabled: true, slippage_pct: 0.05, slippage_min_krw: 10, open_check_gap_pct: 1.5 },
+      oc: null, openOverheat: false, sma20: null, dayRet: 0, ruleBySid, commonRules, trigger: 'catchup', ...extra,
+    });
+    const row1 = { user_id: U1.user.id, risk_profile: 'balanced', start_date: '2026-12-28' };
+    const row2 = { user_id: U2.user.id, risk_profile: 'balanced', start_date: '2026-12-28' };
+    const row0 = { user_id: U0.user.id, risk_profile: 'balanced', start_date: '2026-12-29' };
+    // start_date 이전 날짜는 처리하지 않는다 (U0 는 12-29 시작 → 12-28 무시)
+    const skip = await ua.processUserTrade(env, row0, '2026-12-28', ctxBase('2026-12-28', 150000, 32, 2.0));
+    ok('start_date 이전 날짜는 처리하지 않는다 (U0 12-29 시작 · 12-28 요청 → null · 체결 0 · 기록 0)', skip === null && userTrades(db, U0.user.id).length === 0 && db.prepare('SELECT COUNT(*) AS n FROM user_auto_runs WHERE user_id = ?').get(U0.user.id).n === 0);
+    // U1 12-28: ai_signal 매수(균형 32>30) · fee_guard 는 일시정지로 0 · buy_hold 매수
+    const s1 = await ua.processUserTrade(env, row1, '2026-12-28', ctxBase('2026-12-28', 150000, 32, 2.0));
+    const bots1 = s1.actions.map((a) => a.bot).sort();
+    ok('U1 12-28: 일시정지된 fee_guard 제외 · ai_signal·buy_hold 매수 · ai_signal 상태 PAUSED? (아니: ai_signal 은 정상)', JSON.stringify(bots1) === JSON.stringify(['ai_signal', 'buy_hold']) && db.prepare("SELECT status FROM user_auto_accounts WHERE user_id = ? AND bot_id = 'fee_guard'").get(U1.user.id).status === 'PAUSED' && Number(db.prepare("SELECT grams FROM user_auto_accounts WHERE user_id = ? AND bot_id = 'fee_guard'").get(U1.user.id).grams) === 0, JSON.stringify(bots1));
+    const avg1 = Number(db.prepare("SELECT avg_cost FROM user_auto_accounts WHERE user_id = ? AND bot_id = 'ai_signal'").get(U1.user.id).avg_cost);
+    // U2 12-28: 같은 날 같은 가격으로 구매 · 기본 목표 +3.0%
+    const s2a = await ua.processUserTrade(env, row2, '2026-12-28', ctxBase('2026-12-28', 150000, 32, 2.0));
+    ok('U2 12-28: 기본 설정 · fee_guard 포함 3봇 매수(buy_hold·ai_signal·fee_guard) — U1 과 평단 동일', s2a && JSON.stringify(s2a.actions.map((a) => a.bot).sort()) === JSON.stringify(['ai_signal', 'buy_hold', 'fee_guard']) && Number(db.prepare("SELECT avg_cost FROM user_auto_accounts WHERE user_id = ? AND bot_id = 'ai_signal'").get(U2.user.id).avg_cost) === avg1, JSON.stringify(s2a && s2a.actions.map((a) => a.bot)));
+    // 12-29 시세를 평단 +2.5% 로 — U1(+2.0%)은 익절, U2(+3.0%)는 보유
+    const px = Math.round(avg1 * 1.025);
+    const s1b = await ua.processUserTrade(env, row1, '2026-12-29', ctxBase('2026-12-29', px, 5, 0.5));
+    const s2b = await ua.processUserTrade(env, row2, '2026-12-29', ctxBase('2026-12-29', px, 5, 0.5));
+    const a1 = s1b.actions.find((a) => a.bot === 'ai_signal');
+    ok('U1(목표 +2.0%) 은 +2.5% 시세에서 morning_gap_tp 전량 익절 · U2(기본 +3.0%)는 보유', !!a1 && a1.side === 'sell' && a1.reason === 'morning_gap_tp' && Number(db.prepare("SELECT grams FROM user_auto_accounts WHERE user_id = ? AND bot_id = 'ai_signal'").get(U1.user.id).grams) === 0 && !s2b.actions.some((a) => a.bot === 'ai_signal') && Number(db.prepare("SELECT grams FROM user_auto_accounts WHERE user_id = ? AND bot_id = 'ai_signal'").get(U2.user.id).grams) > 0, JSON.stringify({ a1, s2: s2b.actions.map((a) => a.bot) }));
+    const sellRow = db.prepare("SELECT * FROM user_auto_trades WHERE user_id = ? AND bot_id = 'ai_signal' AND side = 'sell'").get(U1.user.id);
+    ok('U1 익절 체결: realized_pnl_krw > 0 · grams_after 0', !!sellRow && Number(sellRow.realized_pnl_krw) > 0 && Number(sellRow.grams_after) === 0, JSON.stringify(sellRow && [sellRow.realized_pnl_krw, sellRow.grams_after]));
+
+    // 아침 급등 신호(09:40 개장 체크) — 09:40 체크면 목표 아래 15:10 시세여도 익절 · 15:10 체크는 신호 아님
+    const U3 = await regSeed(env, 'qa_auto_tp3', 10000000);
+    await ua.ensureUserAutoAccounts(env, U3.user, new Date('2026-12-28T08:00:00+09:00'));
+    const row3 = { user_id: U3.user.id, risk_profile: 'balanced', start_date: '2026-12-28' };
+    await ua.processUserTrade(env, row3, '2026-12-28', ctxBase('2026-12-28', 150000, 32, 2.0));
+    const avg3 = Number(db.prepare("SELECT avg_cost FROM user_auto_accounts WHERE user_id = ? AND bot_id = 'ai_signal'").get(U3.user.id).avg_cost);
+    const ocPrice = Math.round(avg3 * 1.031);
+    const ocMorning = { status: 'normal', check_price: ocPrice, checked_at: '2026-12-29T09:40:05+09:00' };
+    const s3 = await ua.processUserTrade(env, row3, '2026-12-29', ctxBase('2026-12-29', Math.round(avg3 * 1.001), 5, 0.5, { oc: ocMorning }));
+    ok('09:40 개장 체크에서 목표 도달(morning_tp_signal) → 15:10 시세가 목표 아래여도 morning_gap_tp 익절', s3.actions.some((a) => a.bot === 'ai_signal' && a.reason === 'morning_gap_tp'), JSON.stringify(s3.actions));
+    const U4 = await regSeed(env, 'qa_auto_tp4', 10000000);
+    await ua.ensureUserAutoAccounts(env, U4.user, new Date('2026-12-28T08:00:00+09:00'));
+    const row4 = { user_id: U4.user.id, risk_profile: 'balanced', start_date: '2026-12-28' };
+    await ua.processUserTrade(env, row4, '2026-12-28', ctxBase('2026-12-28', 150000, 32, 2.0));
+    const ocLate = { status: 'normal', check_price: ocPrice, checked_at: '2026-12-29T15:10:05+09:00' };
+    const s4 = await ua.processUserTrade(env, row4, '2026-12-29', ctxBase('2026-12-29', Math.round(avg3 * 1.001), 5, 0.5, { oc: ocLate }));
+    ok('15:10 시각의 개장 체크(소급 보정)는 아침 급등 신호로 쓰지 않는다 → 익절 안 함', !s4.actions.some((a) => a.bot === 'ai_signal'), JSON.stringify(s4.actions));
+  }
+
+  // ---- 5) 매매 성향 API · 목표 익절 별칭 · 오늘 매수 기준(buy_criteria) · 공용 벤치마크
+  {
+    const { env, db } = makeEnv();
+    const { kstDateStr } = await import('../functions/_lib/domain.js');
+    const today = kstDateStr();
+    db.exec(`INSERT OR REPLACE INTO forward_predictions (predict_date, generated_at, price_basis, price_basis_source, composite_score, quant_score, news_score, signal, signal_label, expected_move_pct, expected_signed_pct, expected_low_pct, expected_high_pct, fee_edge_pct, friction_pct, passes_fee, passes_friction, confidence, vol20_pct, reason1, reason2, reason3) VALUES
+      ('${today}','${today}T08:24:00+09:00',155900,'krx',-18.57,-24.0,-8.4,'sell','매도',0.40,0,0,0,0,0.55,0,0,18.6,1.1979,'r1','r2','r3')`);
+    const U = await regSeed(env, 'qa_auto_crit', 10000000);
+    let f = await getFwd(env, U.cookie);
+    let c = f.j.buy_criteria;
+    ok('buy_criteria (오늘 -18.57 매도 신호 · 균형): 3봇 모두 미충족 · 요약 "관망" · 각 봇 조건 숫자(+30 / +30·1.34% / +5·+35)', c && c.has_prediction && c.profile === 'balanced' && c.met_count === 0 && c.bots.length === 3 && c.bots.every((b) => b.met === false && b.state === 'hold') && c.summary.includes('관망') && c.bots[0].condition.includes('+30') && c.bots[1].condition.includes('+30') && c.bots[1].condition.includes('1.34%') && c.bots[2].condition.includes('+5') && c.bots[2].condition.includes('+35') && c.bots[0].checks[0].ok === false && c.bots[0].checks[0].value === '-18.6', JSON.stringify(c));
+    // 성향 변경 API — 미로그인 401 · 잘못된 값 400 · 정상 200
+    let r = await postRisk(env, { action: 'set_risk_profile', risk_profile: 'balanced' });
+    ok('set_risk_profile 미로그인 → 401 UNAUTHENTICATED', r.status === 401 && r.j.code === 'UNAUTHENTICATED', `${r.status}/${r.j && r.j.code}`);
+    r = await postRisk(env, { action: 'set_risk_profile', risk_profile: 'yolo' }, U.cookie);
+    ok('set_risk_profile 잘못된 성향 → 400 INVALID_PROFILE', r.status === 400 && r.j.code === 'INVALID_PROFILE', `${r.status}/${r.j && r.j.code}`);
+    r = await postRisk(env, { action: 'set_risk_profile', risk_profile: 'conservative' }, U.cookie);
+    ok('set_risk_profile → 200 · 보수적 저장 · 응답 data.auto_settings.risk_profile conservative', r.status === 200 && r.j.ok === true && r.j.risk_profile === 'conservative' && r.j.data.auto_settings.risk_profile === 'conservative' && db.prepare('SELECT risk_profile FROM user_auto_settings WHERE user_id = ?').get(U.user.id).risk_profile === 'conservative', JSON.stringify(r.j && r.j.message));
+    // 스코어 +32 · 기대변동 2.0% 로 갱신 → 성향별 충족 봇 수가 달라진다
+    db.prepare("UPDATE forward_predictions SET composite_score = 32.0, expected_move_pct = 2.0, signal = 'buy' WHERE predict_date = ?").run(today);
+    f = await getFwd(env, U.cookie);
+    ok('보수적(+32): 충족 0봇 (매수 > +35 미달)', f.j.buy_criteria.profile === 'conservative' && f.j.buy_criteria.met_count === 0 && f.j.buy_criteria.bots.every((b) => !b.met), JSON.stringify(f.j.buy_criteria.bots.map((b) => [b.strategy_id, b.met, b.state])));
+    let sw = await postRisk(env, { action: 'set_risk_profile', risk_profile: 'balanced' }, U.cookie);
+    f = await getFwd(env, U.cookie);
+    ok('균형(+32): ai_signal·fee_guard 충족 2봇 · momentum_dca 미충족(눌림 없음 · +32 < +35)', sw.status === 200 && f.j.buy_criteria.profile === 'balanced' && f.j.buy_criteria.met_count === 2 && f.j.buy_criteria.bots.find((b) => b.strategy_id === 'ai_signal').met === true && f.j.buy_criteria.bots.find((b) => b.strategy_id === 'fee_guard').met === true && f.j.buy_criteria.bots.find((b) => b.strategy_id === 'momentum_dca').met === false && f.j.buy_criteria.summary.includes('충족한 봇 2개'), JSON.stringify(f.j.buy_criteria.bots.map((b) => [b.strategy_id, b.met, b.state])));
+    sw = await postRisk(env, { action: 'set_risk_profile', risk_profile: 'aggressive' }, U.cookie);
+    f = await getFwd(env, U.cookie);
+    ok('적극적(+32): 3봇 모두 충족 (+32 ≥ +25 모멘텀)', sw.status === 200 && f.j.buy_criteria.profile === 'aggressive' && f.j.buy_criteria.met_count === 3 && f.j.buy_criteria.bots.every((b) => b.met === true), JSON.stringify(f.j.buy_criteria.bots.map((b) => [b.strategy_id, b.met, b.state])));
+    ok('buy_criteria 는 로그인 사용자의 내 계좌(보유 0g · 현금 10,000,000) 기준 · benchmark 비교 필드 포함', f.j.buy_criteria.bots.every((b) => b.holding === null) && f.j.benchmark && f.j.benchmark.base_seed === 10000000);
+
+    // 목표 익절 별칭(target_gain_enabled · target_gain_pct) — class 0008 자동매매 관점 이름
+    r = await postRisk(env, { action: 'set_morning_tp', bot_id: 'all', target_gain_enabled: 0, target_gain_pct: 4.5 }, U.cookie);
+    const bs = db.prepare("SELECT bot_id, morning_tp_enabled, morning_tp_pct FROM user_bot_states WHERE user_id = ? ORDER BY bot_id").all(U.user.id);
+    ok('set_morning_tp 별칭 target_gain_enabled=0 · target_gain_pct=4.5 → 3봇 저장', r.status === 200 && bs.length === 3 && bs.every((x) => Number(x.morning_tp_enabled) === 0 && Number(x.morning_tp_pct) === 4.5), JSON.stringify(bs));
+    f = await getFwd(env, U.cookie);
+    ok('auto_settings.target_gain_pct 4.5 · target_gain_enabled false · morning_tp 도 OFF 4.5', f.j.auto_settings.target_gain_pct === 4.5 && f.j.auto_settings.target_gain_enabled === false && f.j.morning_tp.enabled === false && f.j.morning_tp.pct === 4.5, JSON.stringify(f.j.auto_settings));
+    r = await postRisk(env, { action: 'set_morning_tp', target_gain_pct: 0.4 }, U.cookie);
+    ok('target_gain_pct 범위 밖(0.4) → 400 INVALID_MORNING_TP', r.status === 400 && r.j.code === 'INVALID_MORNING_TP');
+    // 미로그인 forward: buy_criteria(기준 balanced, 공용 벤치마크 기준) · benchmark null
+    const g = await getFwd(env, null);
+    ok('미로그인 forward: account_scope benchmark · buy_criteria.profile balanced · benchmark null · auto_settings null', g.j.account_scope === 'benchmark' && g.j.buy_criteria && g.j.buy_criteria.profile === 'balanced' && g.j.benchmark === null && g.j.auto_settings === null, JSON.stringify({ s: g.j.account_scope, b: g.j.benchmark }));
+  }
+
+  // ---- 6) UI 정적 검사 — 내 자동매매 계좌 화면 · 매매 성향/매수 기준 카드 · 벤치마크 비교
+  const appSrc = readFileSync(join(root, 'public/app.js'), 'utf8');
+  const cssSrc = readFileSync(join(root, 'public/styles.css'), 'utf8');
+  ok('app.js: 성향/매수기준 카드(profileCriteriaHTML) · 벤치마크 비교(benchmarkCompareHTML) · 성향 와이어링(wireProfilePanel → set_risk_profile)', appSrc.includes('function profileCriteriaHTML(d)') && appSrc.includes('function benchmarkCompareHTML(d)') && appSrc.includes('function wireProfilePanel(root = document)') && appSrc.includes("data-risk-profile=\"${esc(o.id)}\"") && appSrc.includes("action: 'set_risk_profile', risk_profile: profile") && appSrc.includes('wireProfilePanel(view);'));
+  ok('app.js: 로그인=내 자동매매 계좌 표기(내 자동매매 현황 · 내 시드 · 내 4대 봇 현재 성과) / 비로그인=기존', appSrc.includes("isUserScope ? '내 자동매매 현황' : '자동매매 현황'") && appSrc.includes("isUserScope ? '내 시드' : '봇 시드'") && appSrc.includes("isUserScope ? '내 4대 봇 현재 성과' : '4대 봇 현재 성과'") && appSrc.includes('${profileCriteriaHTML(d)}') && appSrc.includes('${benchmarkCompareHTML(d)}'));
+  ok('app.js: 백테스트도 내 매매 성향으로 재계산(btRun → profile)', appSrc.includes("profile: (data.defaults && data.defaults.profile) || 'balanced'"));
+  ok('styles.css: 매매 성향 카드(.pf-opt / .pc-bot / .pc-check) · 모바일 1열', cssSrc.includes('#profile-criteria .pf-opts') && cssSrc.includes('.pf-opt.is-selected') && cssSrc.includes('.pc-bots') && cssSrc.includes('.pc-check.is-ok') && cssSrc.includes('@media (max-width: 900px)'));
 }
 
 console.log(`\n${passed} assertions passed${process.exitCode ? ' (with failures)' : ''}`);

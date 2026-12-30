@@ -9,6 +9,8 @@ import {
 import { loadReferencePrice, prevCloseFor, changeFromPrevClose } from '../_lib/price.js';
 import { getSessionUser } from '../_lib/auth.js';
 import { runCatchUp } from '../_lib/catchup.js';
+import { buildMorningTp } from '../_lib/forward.js';
+import { ensureUserAutoAccounts, loadUserBotStatesUser, buildUserAutoCore } from '../_lib/user_auto.js';
 
 function pctChange(v, prev) {
   if (v === null || v === undefined || !prev) return null;
@@ -21,17 +23,22 @@ export async function onRequestGet(context) {
   const { env, request } = context;
   try {
     // v2.3.0 — 접속 시 미처리 거래일 단계를 소급 보정(멱등·실패해도 화면은 정상 응답)
+    let user = null;
+    try { user = await getSessionUser(env, request); } catch (e) { user = null; }
+    // v2.4.0 — 로그인 사용자: 내 자동매매 계좌 활성화(없으면 생성) 후 소급 보정 대상에 포함
+    if (user) {
+      try { await ensureUserAutoAccounts(env, user); } catch (e) {
+        try { console.error('[USER_AUTO_ENSURE_SKIPPED]', e && e.message ? e.message : e); } catch (_) { /* ignore */ }
+      }
+    }
     let catchup = null;
-    try { catchup = await runCatchUp(env); } catch (e) {
+    try { catchup = await runCatchUp(env, { userId: user ? user.id : null }); } catch (e) {
       catchup = null;
       try { console.error('[CATCHUP_SKIPPED]', e && e.message ? e.message : e); } catch (_) { /* ignore */ }
     }
     const today = kstDateStr();
     const ms = marketStatus();
     const settings = await readSettings(env);
-    // v2.1.2 — 로그인 사용자의 initial_seed 기준 환산(미로그인·기본 시드는 10,000,000원 그대로)
-    let user = null;
-    try { user = await getSessionUser(env, request); } catch (e) { user = null; }
     const userSeed = await loadUserInitialSeed(env, user);
     const stmts = [
       env.DB.prepare('SELECT * FROM daily_prices WHERE is_trading_day = 1 ORDER BY trade_date DESC LIMIT 1'),
@@ -99,7 +106,7 @@ export async function onRequestGet(context) {
     const riskEvents = r(15);
     const snapshotToday = r(16).length > 0;
     const tradeRun = r(17)[0] || null;
-    const recentTrades = (r(18) || []).map((t) => {
+    const recentTradesBench = (r(18) || []).map((t) => {
       const sc = scaleFor(acctBySid[t.strategy_id]);
       return scaleTradeRow({
         id: t.id, strategy_id: t.strategy_id, trade_date: t.trade_date, executed_at: t.executed_at,
@@ -153,9 +160,39 @@ export async function onRequestGet(context) {
     const friction = frictionPct(settings.slippage_pct, settings.slippage_enabled);
     const be = roundTripBreakEven(goldKrw, settings);
 
+    // v2.4.0 — 로그인 사용자: 내 실제 자동매매 계좌(user_auto_*)로 데스크 봇 보드·리스크·최근 자동매매를 구성(×배율 환산 제거)
+    let userCore = null;
+    if (user) {
+      try {
+        const myBotStates = await loadUserBotStatesUser(env, user.id);
+        const morningTp = buildMorningTp(myBotStates, settings, goldKrw, user);
+        userCore = await buildUserAutoCore(env, user, {
+          now: new Date(), today, price: goldKrw, latestDailyPrice: latest ? Number(latest.gold_krw) : null,
+          ref, settings, ruleBySid, commonRules, myBotStates, morningTp, nextPredictionDate: nextPredictionDate(),
+        });
+      } catch (e) {
+        userCore = null;
+        try { console.error('[USER_AUTO_CORE_SKIPPED]', e && e.message ? e.message : e); } catch (_) { /* ignore */ }
+      }
+    }
+
     // 데스크 '전략 봇 보드' 요약 — 4대 봇 현재 자산·수익률·상태 (계좌 + 실시간 기준가 평가)
     //  v2.1.2 — 로그인 사용자 initial_seed 기준으로 금액(원)·보유 g 만 환산, 수익률은 벤치마크 기준 그대로
-    const deskBots = STRATEGY_IDS.map((sid) => {
+    const deskBots = userCore ? userCore.accounts.map((a) => {
+      const meta = STRATEGY_META[a.strategy_id] || {};
+      let st = 'NORMAL';
+      if (Number(a.paused)) st = 'PAUSED';
+      else if (Number(a.cooldown_days_left) > 0) st = 'COOLDOWN';
+      else if (Number(a.defensive)) st = 'DEFENSIVE';
+      return {
+        strategy_id: a.strategy_id, name: a.name || meta.name || a.strategy_id, badge: meta.badge || '',
+        risk_managed: !!meta.riskManaged,
+        initial_capital: a.initial_capital, equity: a.equity, cum_return_pct: a.cum_return_pct,
+        grams: a.grams, trade_count: a.trade_count,
+        paused: Number(a.paused || 0), status: st, status_label: STATUS_LABELS[st] || st,
+        cooldown_days_left: Number(a.cooldown_days_left || 0), fee_brake: Number(a.fee_brake || 0),
+      };
+    }) : STRATEGY_IDS.map((sid) => {
       const a = acctBySid[sid];
       if (!a) return null;
       const sc = scaleFor(a);
@@ -220,15 +257,32 @@ export async function onRequestGet(context) {
 
     // 오늘 4단계 진행 상태 (trade 단계는 성공한 trade 실행이 있을 때만 'no_trade')
     const tradeRunOk = !!tradeRun && tradeRun.status === 'ok';
+    const scopeTradeRunOk = userCore ? (!!(userCore.user_auto_runs_today && userCore.user_auto_runs_today.trade_ok) || tradeRunOk) : tradeRunOk;
+    const scopeTradesToday = userCore ? Number(userCore.user_auto_trades_today || 0) : tradesToday;
+    const scopeSnapshotToday = userCore ? !!userCore.equity_series.find((x) => x.date === today) : snapshotToday;
     const phases = {
       premarket: todayPred ? 'done' : 'pending',
       open_check: todayCheck ? (todayCheck.status === 'overheated' ? 'overheated' : 'done') : 'pending',
-      trade: tradesToday > 0 ? 'done' : (tradeRunOk && todayPred ? 'no_trade' : 'pending'),
-      settle: snapshotToday ? 'done' : 'pending',
+      trade: scopeTradesToday > 0 ? 'done' : (scopeTradeRunOk && todayPred ? 'no_trade' : 'pending'),
+      settle: scopeSnapshotToday ? 'done' : 'pending',
     };
+    const recentTrades = userCore
+      ? (userCore.user_auto_trades_all || []).slice().sort((a, b) => Number(b.id) - Number(a.id)).slice(0, 6).map((t) => ({
+        id: t.id, strategy_id: t.bot_id, trade_date: t.trade_date, executed_at: t.executed_at,
+        timing: t.timing, side: t.side, grams: Number(t.grams), ref_price: Number(t.ref_price),
+        fill_price: Number(t.fill_price), slippage_krw: Number(t.slippage_krw || 0),
+        gross_krw: Number(t.gross_krw), fee_krw: Number(t.fee_krw), net_krw: Number(t.net_krw),
+        realized_pnl_krw: t.realized_pnl_krw === null || t.realized_pnl_krw === undefined ? null : Number(t.realized_pnl_krw),
+        reason: t.reason, note: t.note, signal: t.signal,
+      })) : recentTradesBench;
 
     // 리스크 요약
-    const riskBots = MANAGED_IDS.map((sid) => {
+    const riskBots = userCore ? userCore.risk_states.map((s) => ({
+      strategy_id: s.strategy_id, name: s.name, status: s.status, status_label: s.statusLabel,
+      pause_reason: s.pause_reason || null, paused_at: s.paused_at || null,
+      cooldown_days_left: Number(s.cooldown_days_left || 0), fee_brake: Number(s.fee_brake || 0),
+      to_circuit_loss_pp: s.to_circuit_loss_pp, to_circuit_mdd_pp: s.to_circuit_mdd_pp, to_defensive_pp: s.to_defensive_pp,
+    })) : MANAGED_IDS.map((sid) => {
       const a = acctBySid[sid];
       if (!a) return null;
       const rules = ruleBySid[sid] || commonRules;
@@ -257,12 +311,14 @@ export async function onRequestGet(context) {
 
     const payload = {
       ok: true, version: VERSION, kstNow: ms.kstNow, market_status: ms,
+      account_scope: userCore ? 'user' : 'benchmark',
+      auto_settings: userCore ? userCore.auto_settings : null,
       catchup,
       catchup_recent: catchupRecent,
-      seed_scale: globalScale,
-      display_seed: seedInfo.displaySeed,
-      base_seed: seedInfo.baseSeed,
-      user_seed: seedInfo.userSeed,
+      seed_scale: userCore ? 1 : globalScale,
+      display_seed: userCore ? userCore.display_seed : seedInfo.displaySeed,
+      base_seed: userCore ? userCore.base_seed : seedInfo.baseSeed,
+      user_seed: userCore ? userCore.user_seed : seedInfo.userSeed,
       user: user ? { id: user.id, username: user.username, display_name: user.display_name } : null,
       price: {
         gold_krw: goldKrw, prev_gold_krw: prevKrw,
@@ -332,11 +388,11 @@ export async function onRequestGet(context) {
         unit_note: '거래 단위 1g 정수 · 호가 단위 10원 · 장 운영 평일 09:00~15:30 KST',
       },
       forward: {
-        start_date: startDate,
-        trading_days_completed: tradingDays,
-        day_label: `D+${tradingDays}`,
-        status: tradingDays === 0 ? 'waiting' : 'running',
-        snapshot_today: snapshotToday,
+        start_date: userCore ? userCore.start_date : startDate,
+        trading_days_completed: userCore ? userCore.trading_days_completed : tradingDays,
+        day_label: userCore ? userCore.day_label : `D+${tradingDays}`,
+        status: (userCore ? userCore.trading_days_completed : tradingDays) === 0 ? 'waiting' : 'running',
+        snapshot_today: scopeSnapshotToday,
         first_prediction_pending: Number(predCount.total || 0) === 0,
         next_prediction_date: nextPred,
         prediction_stats: {
@@ -347,7 +403,7 @@ export async function onRequestGet(context) {
         },
         today: {
           date: today, prediction: todayPred ? { signal: todayPred.signal, signal_label: todayPred.signal_label, composite_score: Number(todayPred.composite_score), generated_at: todayPred.generated_at } : null,
-          open_check: todayCheckOut, trades_today: tradesToday,
+          open_check: todayCheckOut, trades_today: scopeTradesToday,
           trade_run_status: tradeRun ? tradeRun.status : null,
           phases,
           step_triggers: stepTriggers,
@@ -366,7 +422,7 @@ export async function onRequestGet(context) {
       risk_summary: {
         bots: riskBots,
         paused_count: riskBots.filter((b) => b.status === 'PAUSED').length,
-        recent_events: riskEvents.map((e) => ({ id: e.id, strategy_id: e.strategy_id, event_at: e.event_at, code: e.code, message: e.message })),
+        recent_events: userCore ? [] : riskEvents.map((e) => ({ id: e.id, strategy_id: e.strategy_id, event_at: e.event_at, code: e.code, message: e.message })),
       },
       news_preview: {
         count: Number(newsAgg.c || 0), collected_at: newsAgg.last || null,

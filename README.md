@@ -1,7 +1,7 @@
 # GOLD SIGNAL DESK
 
 케이뱅크(NH투자증권 제휴) **KRX 금시장 1g 현물 투자**를 위한 가상 모의투자 · **실전 포워드 테스트** · 거시/뉴스 리서치 데스크.
-Cloudflare Pages + Pages Functions + D1 + Cloudflare Worker Cron Trigger + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v2.3.0** (정각 실행 Cloudflare Worker Cron + 지연 거래일 역산 + 접속 시 소급 보정(Catch-up) — 파이프라인 멱등 잠금·소급 보정 표기)
+Cloudflare Pages + Pages Functions + D1 + Cloudflare Worker Cron Trigger + GitHub Actions 만으로 동작하는 무료 스택입니다. **화면 표기 버전 v2.4.0** (로그인 사용자별 실제 자동매매 계좌(user_auto_*) + 매매 성향 conservative/balanced/aggressive + 오늘 매수 기준 표시 — 공용 ×배율 환산 제거, 공용 1,000만 원 벤치마크는 비교용으로 보존)
 
 > ⚠️ 실제 케이뱅크·NH투자증권 계좌 자동 주문 기능은 없습니다. 가상 모의투자·전략 검증용이며 투자 조언이 아닙니다.
 
@@ -51,6 +51,8 @@ Cloudflare Pages + Pages Functions + D1 + Cloudflare Worker Cron Trigger + GitHu
 | 3. 최종 판단·체결 | **15:10** (마감 20분 전) | `8 6 * * 1-5` (15:08 KST) | 하루 최대 1회 · 애매하면 매매 없음. **슬리피지 반영 체결가**로 4대 봇 가상 체결 (`forward_trades`). cron 지연으로 15:30 이후 실행되면 `timing='delayed'` + **"지연 체결(장외)"** 배지 |
 | 4. 장마감 종가 정산 | **15:45** | `43 6 * * 1-5` (15:43 KST) | 종가 기준 일별 자산 스냅샷(`forward_daily_snapshots`), 08:30 예측의 적중 여부 정산(`actual_close`, `actual_return_pct`, `hit`) |
 
+- **내 자동매매 계좌(v2.4.0)**: 로그인 사용자의 `자동매매` 화면은 공용 벤치마크를 ×배율로 환산 표시하지 않고, **사용자 본인 시드(`user_manual_accounts.initial_seed`)로 실제로 운용·체결·정산하는 계좌**를 보여 줍니다 — D1 `0008_user_auto_trading.sql` 의 `user_auto_settings` · `user_auto_accounts`(봇 4종) · `user_auto_trades` · `user_auto_snapshots` · `user_auto_runs`. 첫 운용 거래일은 활성화 시점 기준(오늘이 KRX 거래일이고 15:30 KST 이전이면 오늘, 아니면 다음 거래일)이며 **과거 매매를 날조하지 않습니다**. 활성 사용자 전원은 파이프라인(`cmd_trade` · `cmd_settle`, `scripts/user_auto.py`)이 같은 거래일에 대해 처리하고, 로그인 접속 시에는 `functions/_lib/user_auto.js` 가 그 사용자의 미처리 거래일만 소급 보정합니다(`pipeline_claims` job `utrade:{user_id}` / `usettle:{user_id}` + `user_auto_runs` 완료 기록으로 멱등). 목표 익절률은 사용자별 `user_bot_states.morning_tp_*` 를 그대로 쓰고(UI 별칭 `target_gain_pct` · `target_gain_enabled`), 시드 변경(`set_seed` · 초기화) 시 내 자동매매 계좌도 새 시드·새 시작 거래일로 초기화됩니다. 비로그인 방문자는 기존 공용 1,000만 원 벤치마크를 그대로 봅니다.
+- **매매 성향 · 매수 기준(v2.4.0)**: 오버나이트 갭 컨셉("전날 장을 예상해 사 두고 다음 날 아침 급등 시 목표가에 익절")에 맞춰 과거 1년 KRX 금 1g 일별 데이터 백테스트(`scripts/backtest_profiles.py`, 2025-12-30~2026-12-29 238거래일 · 아침 목표 익절 +3.0% ON)로 고른 3가지 성향 — **보수적(conservative)** AI > +35 · 수수료방어 ≥ +35 & 기대변동 ≥ 1.44% · 분할 ≥ +10 & (눌림 또는 ≥ +35) / **균형(balanced, 기본)** AI > +30 · 수수료방어 ≥ +30 & ≥ 1.34% · 분할 ≥ +5 & (눌림 또는 ≥ +35) / **적극적(aggressive, 기존 v2.3.0)** AI > +15 · 수수료방어 ≥ +25 & ≥ 1.44% · 분할 ≥ 0 & (눌림 또는 ≥ +25). 백테스트 요약(평균 수익률 · MDD): 보수적 +4.26% · 8.75% (매수 21회) / 균형 −0.53% · 13.44% (25회) / 적극적 −8.86% · 17.23% (32회), 단순 보유 −24.66% · 43.34%. 공용 벤치마크 실전 체결은 기존 v2.3.0 임계값 그대로이며, 4중 안전장치(수수료 브레이크 · 방어 모드 · 쿨다운 · 서킷브레이커)와 개장 급변 보호(±1.5%)는 모든 성향에 그대로 적용됩니다. 자동매매 화면의 **매매 성향 · 오늘 매수 기준** 카드는 현재 성향과 봇별 조건 숫자(충족/미충족·보유 중·보류)를 서버(`buy_criteria`, 엔진 `decideAction` 판정)에서 계산해 "왜 오늘은 안 샀는지"를 한눈에 보여 주고, 성향은 `POST /api/risk {action:'set_risk_profile', risk_profile}` 로 본인 계좌만 바꿉니다. 백테스트 탭도 내 성향 기준으로 계산합니다.
 - **스케줄러 이중화(v2.3.0)**: 1차는 **Cloudflare Worker Cron Trigger**(`workers/cron`)로 KST 08:23 · 09:40 · 15:08 · 15:43 정각에 깨어나 GitHub Actions `workflow_dispatch`(job · date · trigger=`worker`)를 호출합니다(dispatch 는 즉시 시작). GitHub `schedule` 은 백업으로 남기며, 실측 4~10시간 지연 실행돼도 **실행 시점이 아니라 크론 슬롯 예정 시각으로 KST 거래일을 역산**합니다(`resolve_scheduled_target` — 자정을 넘겨 실행돼도 원래 거래일에 기록).
 - **접속 시 소급 보정(Catch-up, v2.3.0)**: 데스크/자동매매 API(GET `/api/dashboard` · `/api/forward`)를 열 때 미처리 거래일 단계(개장 체크 · 체결 · 정산)를 감지해 `functions/_lib/catchup.js` 가 즉시 보정합니다. 지금 시세가 아니라 **그 거래일의 확정 가격**(장중 접속은 실시간 KRX 체결가, 장외·지난 거래일은 `daily_prices` → 네이버 증권 금현물 일별 종가)을 쓰고, `pipeline_claims(job, trade_date)` 잠금 + `pipeline_runs.ok` 확인으로 **같은 날 두 번 체결·정산하지 않습니다**(Python 파이프라인과 같은 잠금 공유). 보정한 단계는 `pipeline_runs.trigger='catchup'` · `forward_trades.timing='catchup'`(UI **소급 보정** 표시)으로 남습니다. 장전 예측이 없던 거래일은 사후에 예측을 만들지 않으며(거래 없음), 휴장일·주말·미래 날짜는 건너뜁니다.
 - **장외 체결 방지(v2.3.0)**: `trade` 는 당일 09:00~15:30 KST 장중에만 실시간 시세로 체결(`intraday`)하고, 시간대를 벗어나면 그 거래일 확정 종가로 소급 보정(`catchup`)하거나 종가가 없으면 체결하지 않습니다. 09:40 시간대를 벗어난 `open_check` 는 종가로 오기하지 않고 `late_skipped` 로 기록합니다(15:10 재평가 가드가 대신).
@@ -241,6 +243,7 @@ wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0004_multi
 wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0005_morning_tp_target.sql  # v2.1.0 아침 급등 목표가 익절
 wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0006_news_title_ko.sql  # v2.2.0 뉴스 한글 제목
 wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0007_pipeline_cron_catchup.sql  # v2.3.0 트리거 구분·소급 보정 잠금
+wrangler d1 execute gold-signal-desk-db --remote --file db/migrations/0008_user_auto_trading.sql  # v2.4.0 사용자별 실제 자동매매 계좌(user_auto_*)
 wrangler pages deploy public --project-name gold-signal-desk --branch main
 ```
 
@@ -248,6 +251,9 @@ wrangler pages deploy public --project-name gold-signal-desk --branch main
 `0004_multi_user_auth.sql` 은 `users`·`sessions`·`user_manual_accounts`·`user_manual_trades`·`user_bot_states` 를 멱등(`CREATE TABLE IF NOT EXISTS`)으로 추가하며 기존 `manual_account`·`manual_trades` 와 공용 `forward_*` 기록은 건드리지 않습니다.
 `0005_morning_tp_target.sql` 은 `user_bot_states` 에 `morning_tp_enabled`(기본 1)·`morning_tp_pct`(기본 3.0) 컬럼과 `forward_morning_tp_signals` 테이블을 추가합니다(이미 적용된 DB 는 `apply_d1_migration.py` 가 PRAGMA 로 확인해 건너뜁니다).
 `0006_news_title_ko.sql` 은 `news` 에 `title_ko TEXT` 컬럼을 추가합니다(`apply_d1_migration.py` 가 PRAGMA table_info(news) 로 존재를 확인해 1회만 적용). v2.2.3 부터 영문 제목은 배치 번역으로 이 컬럼에 저장하고(기존 값 보존), 번역 실패 항목만 NULL(원제 표시)입니다.
+`0007_pipeline_cron_catchup.sql` 은 `pipeline_runs.trigger` · `pipeline_claims` 잠금 테이블을 추가합니다.
+`0008_user_auto_trading.sql` 은 `user_auto_settings`(매매 성향 · 시작 거래일) · `user_auto_accounts`(사용자 × 봇 4종) · `user_auto_trades` · `user_auto_snapshots` · `user_auto_runs`(단계 완료 기록)을 멱등으로 추가하며, 공용 `forward_*` 벤치마크와 `user_manual_*` 수동매매 계좌는 건드리지 않습니다(`apply_d1_migration.py` 가 테이블 존재를 확인해 1회만 적용).
+
 `wrangler.toml` 에 `DB` → `gold-signal-desk-db` 바인딩이 들어 있습니다.
 
 ---

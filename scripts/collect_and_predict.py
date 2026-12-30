@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import gold_core as gc  # noqa: E402
 import krx_calendar as krx  # noqa: E402
+import user_auto  # noqa: E402 — v2.4.0 사용자별 자동매매 계좌
 from db import Store  # noqa: E402
 
 KST = ZoneInfo("Asia/Seoul")
@@ -1857,11 +1858,20 @@ def cmd_trade(store: Store, date: str, trigger: str = "cron") -> dict:
         acct["updated_at"] = ts
         save_account(store, acct)
 
+    # v2.4.0 — 로그인 사용자별 자동매매 계좌(활성 사용자 전원)도 같은 거래일에 대해 멱등하게 함께 처리한다.
+    user_actions_summary: list[dict] = []
+    try:
+        user_actions_summary = user_auto.process_all_active_trade(
+            store, date, ref_price, live["source"], timing, timing_note, pred, settings, sma20, day_ret, ts, trigger)
+    except Exception as e:  # noqa: BLE001 — 사용자 계좌 처리 실패가 공용 벤치마크 기록을 막지 않게
+        print(f"[user_auto] trade 처리 건너뜀: {type(e).__name__}: {e}", file=sys.stderr)
+
     summary = {"date": date, "ref_price": ref_price, "price_source": live["source"], "timing": timing,
                "timing_note": timing_note, "signal": pred["signal"], "open_overheat": open_overheat,
                "guard": guard, "actions": actions_summary,
                "morning_tp": {"enabled": bool(mtp["enabled"]), "pct": mtp["pct"], "source": mtp["source"],
-                              "signals": sorted(mtp_signal_sids)}}
+                              "signals": sorted(mtp_signal_sids)},
+               "users": user_actions_summary}
     log_pipeline_run(store, "trade", date, "ok", summary, trigger)
     release_job(store, "trade", date, tok)
     return summary
@@ -1950,8 +1960,15 @@ def cmd_settle(store: Store, date: str, trigger: str = "cron") -> dict:
         save_account(store, acct)
         snap_summary.append({"strategy": sid, "equity": equity, "cum_return_pct": cum_ret})
 
+    # v2.4.0 — 로그인 사용자별 자동매매 계좌도 같은 종가로 함께 정산한다(멱등).
+    user_snap_summary: list[dict] = []
+    try:
+        user_snap_summary = user_auto.process_all_active_settle(store, date, close_price, close_source, ts, trigger)
+    except Exception as e:  # noqa: BLE001
+        print(f"[user_auto] settle 처리 건너뜀: {type(e).__name__}: {e}", file=sys.stderr)
+
     summary = {"date": date, "close_price": close_price, "close_source": close_source,
-               "evaluation": eval_summary, "snapshots": snap_summary}
+               "evaluation": eval_summary, "snapshots": snap_summary, "users": user_snap_summary}
     log_pipeline_run(store, "settle", date, "ok", summary, trigger)
     release_job(store, "settle", date, tok)
     return summary

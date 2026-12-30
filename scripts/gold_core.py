@@ -74,6 +74,43 @@ EXPECTED_HORIZON_DAYS = 5             # 향후 5거래일 기준 기대 변동�
 #   매수: score > +15 (+ 보수 모드 상향) / 청산: score < -15
 AI_SIGNAL_BAND = 15.0
 
+# v2.4.0 — 사용자별 매매 성향(risk profile): 오버나이트 갭 컨셉(전날 매수 → 다음 아침 목표가 익절)에 맞춘 매수 기준선.
+#   balanced = 기존 v2.3.0 임계값 그대로(15 / 25·마진 1.0 / DCA 0·25). conservative 는 더 엄격, aggressive 는 더 적극적.
+#   값은 과거 KRX 금 1g 일별 데이터 백테스트(2025-12-30~2026-12-29, 238거래일 · scripts/backtest_profiles.py)로 비교해 정했다.
+RISK_PROFILES = ("conservative", "balanced", "aggressive")
+DEFAULT_RISK_PROFILE = "balanced"
+RISK_PROFILE_LABELS = {"conservative": "보수적", "balanced": "균형", "aggressive": "적극적"}
+RISK_PROFILE_THRESHOLDS = {
+    # 보수적 — 가장 강한 신호에만 진입(1년 매수 21회 · 백테스트 평균 +4.26% · MDD 8.75%)
+    "conservative": {"ai_buy_score": 35.0, "ai_sell_score": 15.0, "fee_guard_score": 35.0,
+                     "fee_guard_margin_pct": 1.0, "dca_min_score": 10.0, "dca_strong_score": 35.0},
+    # 균형(기본) — 강한 신호에만 진입(1년 매수 25회 · 평균 -0.53% · MDD 13.44%)
+    "balanced": {"ai_buy_score": 30.0, "ai_sell_score": 15.0, "fee_guard_score": 30.0,
+                 "fee_guard_margin_pct": 0.9, "dca_min_score": 5.0, "dca_strong_score": 35.0},
+    # 적극적 — 기존 v2.3.0 임계값 그대로(1년 매수 32회 · 평균 -8.86% · MDD 17.23%).
+    #   더 느슨한 후보(스코어 +10/+15 · 마진 0.7~0.8 · DCA +20)는 백테스트에서 더 나빴져 채택하지 않았다.
+    "aggressive": {"ai_buy_score": 15.0, "ai_sell_score": 15.0, "fee_guard_score": 25.0,
+                   "fee_guard_margin_pct": 1.0, "dca_min_score": 0.0, "dca_strong_score": 25.0},
+}
+
+
+def normalize_risk_profile(v) -> str:
+    s = str(v or "").strip().lower()
+    return s if s in RISK_PROFILES else DEFAULT_RISK_PROFILE
+
+
+def risk_profile_thresholds(profile: str | None = None) -> dict:
+    """성향별 매수·매도 기준선 사본 (알 수 없는 값은 balanced)."""
+    return dict(RISK_PROFILE_THRESHOLDS[normalize_risk_profile(profile)])
+
+
+def risk_profile_params(profile: str | None = None) -> dict:
+    """decide_action 에 넘기는 params — 성향 기준선 + 기본 익절/손절."""
+    p = risk_profile_thresholds(profile)
+    p.update({"take_profit_pct": DEFAULT_TAKE_PROFIT_PCT, "stop_loss_pct": DEFAULT_STOP_LOSS_PCT,
+              "profile": normalize_risk_profile(profile)})
+    return p
+
 SIGNAL_BANDS = [
     ("strong_buy", "강력 매수", 35.0),
     ("buy", "매수", 15.0),
@@ -771,7 +808,9 @@ def decide_action(strategy_id: str, acct: dict, ctx: dict, params: dict, rules: 
         return None
 
     if strategy_id == "ai_signal":
-        buy_thr = AI_SIGNAL_BAND + boost
+        ai_buy_base = float(params.get("ai_buy_score", AI_SIGNAL_BAND))
+        ai_sell_base = float(params.get("ai_sell_score", AI_SIGNAL_BAND))
+        buy_thr = ai_buy_base + boost
         if grams == 0:
             if (not blocked_buy) and score > buy_thr and cash > 0:
                 budget = int(cash * size_mult)
@@ -780,15 +819,15 @@ def decide_action(strategy_id: str, acct: dict, ctx: dict, params: dict, rules: 
                                 + (" (방어 모드 50% 축소)" if defensive else ""),
                         "is_stop_loss": False}
         else:
-            if score < -AI_SIGNAL_BAND:
+            if score < -ai_sell_base:
                 return {"side": "sell", "grams": grams, "reason": "signal_sell",
-                        "note": f"복합 스코어 {score:+.1f} < -{AI_SIGNAL_BAND:.0f} → 매도", "is_stop_loss": False}
+                        "note": f"복합 스코어 {score:+.1f} < -{ai_sell_base:.0f} → 매도", "is_stop_loss": False}
         return None
 
     if strategy_id == "fee_guard":
         margin = float(params.get("fee_guard_margin_pct", DEFAULT_FEE_GUARD_MARGIN_PCT))
         threshold = FEE_ROUNDTRIP_PCT + margin          # 0.44% + 안전마진
-        score_thr = 25.0 + boost
+        score_thr = float(params.get("fee_guard_score", 25.0)) + boost
         if grams == 0:
             if (not blocked_buy) and score >= score_thr and e_move >= threshold and cash > 0:
                 budget = int(cash * size_mult)
@@ -821,13 +860,15 @@ def decide_action(strategy_id: str, acct: dict, ctx: dict, params: dict, rules: 
                         "is_stop_loss": True}
         tranche_budget = int(initial / 4.0 * size_mult)
         if grams == 0:
-            # 하락 구간 분할 매수 시작: 20일선 아래 또는 -1% 급락, 또는 강한 상승 모멘텀(≥25)
-            score_min = 10.0 if boost > 0 else 0.0
+            # 하락 구간 분할 매수 시작: 20일선 아래 또는 -1% 급락, 또는 강한 상승 모멘텀(≥strong)
+            dca_min_base = float(params.get("dca_min_score", 0.0))
+            dca_strong = float(params.get("dca_strong_score", 25.0))
+            score_min = dca_min_base + (10.0 if boost > 0 else 0.0)
             pullback = (sma20 is not None and price <= sma20 * 0.995) or day_ret <= -1.0
-            if (not blocked_buy) and score >= max(score_min, 0.0) and (pullback or score >= 25.0) and cash > 0:
+            if (not blocked_buy) and score >= score_min and (pullback or score >= dca_strong) and cash > 0:
                 budget = min(tranche_budget, cash)
                 return {"side": "buy", "budget_krw": budget, "reason": "dca_initial",
-                        "note": f"분할 매수 1/4: {'20일선 -0.5% 이하' if pullback else '모멘텀 ≥25'} · 스코어 {score:+.1f}",
+                        "note": f"분할 매수 1/4: {'20일선 -0.5% 이하' if pullback else f'모멘텀 ≥{dca_strong:.0f}'} · 스코어 {score:+.1f}",
                         "is_stop_loss": False}
         else:
             last_buy = acct.get("last_buy_price")
@@ -1259,7 +1300,7 @@ def _sma(values, idx, window=20):
 
 
 def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITAL,
-                 fee_guard_margin_pct: float = DEFAULT_FEE_GUARD_MARGIN_PCT,
+                 fee_guard_margin_pct: float | None = None,
                  take_profit_pct: float = DEFAULT_TAKE_PROFIT_PCT,
                  stop_loss_pct: float = DEFAULT_STOP_LOSS_PCT,
                  slippage_enabled: bool = True,
@@ -1269,7 +1310,9 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
                  pause_resume_days: int = 10,
                  morning_tp_enabled: bool = False,
                  morning_tp_pct: float = DEFAULT_MORNING_TP_PCT,
-                 trace: bool = False):
+                 trace: bool = False,
+                 profile: str | None = None,
+                 profile_params: dict | None = None):
     """days: 날짜 오름차순 리스트 [{date, price, quant_score, vol20_pct}, ...].
 
     룩어헤드 제거: t일 체결은 t-1일 마감까지의 지표(quant_score·vol20_pct·20일선·전일 수익률)로
@@ -1280,11 +1323,28 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
     rules = merge_risk_rules(rules)
     tp = _clamp_or(take_profit_pct, TAKE_PROFIT_MIN_PCT, TAKE_PROFIT_MAX_PCT, DEFAULT_TAKE_PROFIT_PCT)
     sl = _clamp_or(stop_loss_pct, STOP_LOSS_MIN_PCT, STOP_LOSS_MAX_PCT, DEFAULT_STOP_LOSS_PCT)
+    prof_id = normalize_risk_profile(profile)
+    prof = risk_profile_thresholds(prof_id)
+    # fee_guard 안전마진: 명시 인자 → 성향 마진(기본 성향 balanced 0.9%) (JS engine.js runBacktest 와 동일 규칙)
+    if fee_guard_margin_pct is not None:
+        margin = float(fee_guard_margin_pct)
+    else:
+        margin = float(prof["fee_guard_margin_pct"])
     params = {
-        "fee_guard_margin_pct": float(fee_guard_margin_pct),
+        "fee_guard_margin_pct": margin,
         "take_profit_pct": tp,
         "stop_loss_pct": sl,
+        "ai_buy_score": prof["ai_buy_score"], "ai_sell_score": prof["ai_sell_score"],
+        "fee_guard_score": prof["fee_guard_score"],
+        "dca_min_score": prof["dca_min_score"], "dca_strong_score": prof["dca_strong_score"],
+        "profile": prof_id,
     }
+    if profile_params:
+        for _k in ("ai_buy_score", "ai_sell_score", "fee_guard_score", "fee_guard_margin_pct",
+                   "dca_min_score", "dca_strong_score"):
+            if profile_params.get(_k) is not None:
+                params[_k] = float(profile_params[_k])
+    fee_guard_margin_pct = params["fee_guard_margin_pct"]
     dates = [str(d["date"]) for d in days]
     prices = [float(d["price"]) for d in days]
     results = {}
@@ -1463,6 +1523,10 @@ def run_backtest(days: list[dict], initial_capital: int = DEFAULT_INITIAL_CAPITA
             "pause_resume_days": resume_days,
             "morning_tp_enabled": bool(morning_tp_enabled),
             "morning_tp_pct": float(morning_tp_pct),
+            "profile": prof_id,
+            "ai_buy_score": params["ai_buy_score"], "ai_sell_score": params["ai_sell_score"],
+            "fee_guard_score": params["fee_guard_score"],
+            "dca_min_score": params["dca_min_score"], "dca_strong_score": params["dca_strong_score"],
         },
         "start_date": days[0]["date"] if days else None,
         "end_date": days[-1]["date"] if days else None,

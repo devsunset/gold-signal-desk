@@ -5,14 +5,17 @@ import {
   VERSION, MANAGED_IDS, DEFAULT_RISK_RULES, SCHEDULE, normalizeRules, kstIso,
   jsonResponse, errorResponse, serverError, readSettings,
   DEFAULT_MORNING_TP_ENABLED, DEFAULT_MORNING_TP_PCT, MORNING_TP_MIN_PCT, MORNING_TP_MAX_PCT,
+  RISK_PROFILES, normalizeRiskProfile,
 } from '../_lib/domain.js';
 import { loadCore } from '../_lib/forward.js';
+import { profileOptions, ensureUserAutoAccounts } from '../_lib/user_auto.js';
 import { guardUserWrite, getSessionUser, logAdminAudit } from '../_lib/auth.js';
 
 async function buildPayload(env, user = null) {
   const core = await loadCore(env, user);
   return {
     ok: true, version: VERSION, kstNow: kstIso(),
+    account_scope: core.account_scope || 'benchmark',
     // v2.1.2 — 로그인 사용자 initial_seed 기준 환산 정보(risk states 의 금액도 같이 환산됨)
     seed_scale: core.seed_scale,
     display_seed: core.display_seed,
@@ -28,6 +31,8 @@ async function buildPayload(env, user = null) {
     user: user ? { id: user.id, username: user.username, display_name: user.display_name } : null,
     my_bot_states: core.my_bot_states,
     morning_tp: core.morning_tp,
+    auto_settings: core.auto_settings || null,
+    profile_options: profileOptions(),
   };
 }
 
@@ -241,23 +246,26 @@ export async function onRequestPost(context) {
 
     if (action === 'set_morning_tp' || action === 'SET_MORNING_TP') {
       // v2.1.0 — 아침 급등 목표가 익절 설정. 반드시 로그인한 본인(session.user.id)의 user_bot_states 행만 변경한다.
+      // v2.4.0 — 자동매매 관점 이름 target_gain_enabled / target_gain_pct 도 같은 설정의 별칭으로 받는다.
       const rawTarget = body.bot_id !== undefined ? body.bot_id : body.strategy_id;
       let targets;
       if (rawTarget === undefined || rawTarget === null || rawTarget === 'all') targets = MANAGED_IDS.slice();
       else if (typeof rawTarget === 'string' && MANAGED_IDS.includes(rawTarget)) targets = [rawTarget];
       else return errorResponse('INVALID_BOT', '대상은 all, ai_signal, fee_guard, momentum_dca 중 하나여야 합니다.', 400);
 
+      const rawEnabled = body.morning_tp_enabled !== undefined ? body.morning_tp_enabled : body.target_gain_enabled;
+      const rawPct = body.morning_tp_pct !== undefined ? body.morning_tp_pct : body.target_gain_pct;
       let enabled = null;
-      if (body.morning_tp_enabled !== undefined) {
-        const ev = body.morning_tp_enabled;
+      if (rawEnabled !== undefined) {
+        const ev = rawEnabled;
         if (!(typeof ev === 'boolean' || ev === 0 || ev === 1)) {
           return errorResponse('INVALID_MORNING_TP', 'morning_tp_enabled 는 true/false 또는 0/1 이어야 합니다.', 400);
         }
         enabled = ev ? 1 : 0;
       }
       let pct = null;
-      if (body.morning_tp_pct !== undefined) {
-        const v = clampNum(body.morning_tp_pct, MORNING_TP_MIN_PCT, MORNING_TP_MAX_PCT);
+      if (rawPct !== undefined) {
+        const v = clampNum(rawPct, MORNING_TP_MIN_PCT, MORNING_TP_MAX_PCT);
         if (v === null) {
           return errorResponse('INVALID_MORNING_TP', `아침 급등 목표가는 ${MORNING_TP_MIN_PCT}~${MORNING_TP_MAX_PCT}% 범위여야 합니다.`, 400);
         }
@@ -296,6 +304,20 @@ export async function onRequestPost(context) {
         ? `${who}아침 급등 목표가를 +${head.morning_tp_pct}%로 저장했습니다.`
         : `${who}아침 급등 목표 익절을 꺼 두었습니다.`;
       return jsonResponse({ ok: true, message, updated: saved, data: await buildPayload(env, user) });
+    }
+
+    if (action === 'set_risk_profile' || action === 'SET_RISK_PROFILE') {
+      // v2.4.0 — 내 자동매매 매매 성향(conservative | balanced | aggressive). 본인(user_id)의 user_auto_settings 만 변경한다.
+      const raw = body.risk_profile !== undefined ? body.risk_profile : body.profile;
+      if (typeof raw !== 'string' || !RISK_PROFILES.includes(raw.trim().toLowerCase())) {
+        return errorResponse('INVALID_PROFILE', '매매 성향은 conservative(보수적) · balanced(균형) · aggressive(적극적) 중 하나여야 합니다.', 400);
+      }
+      const profile = normalizeRiskProfile(raw);
+      await ensureUserAutoAccounts(env, user);
+      await env.DB.prepare('UPDATE user_auto_settings SET risk_profile = ?, updated_at = ? WHERE user_id = ?').bind(profile, now, user.id).run();
+      await logAdminAudit(env, request, 'USER_RISK_PROFILE', `user=${user.username} profile=${profile}`);
+      const label = { conservative: '보수적', balanced: '균형', aggressive: '적극적' }[profile];
+      return jsonResponse({ ok: true, risk_profile: profile, message: `매매 성향을 '${label}'으로 저장했습니다. 내 자동매매 봇 3종의 매수 기준이 이 성향으로 바뀝니다.`, data: await buildPayload(env, user) });
     }
 
     return errorResponse('UNKNOWN_ACTION', `알 수 없는 action: ${typeof action === 'string' ? action.slice(0, 40) : typeof action}`, 400);

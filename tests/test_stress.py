@@ -113,13 +113,13 @@ class TestStressScenarios(unittest.TestCase):
     def test_crash_scenario_really_triggers_circuit_for_fully_invested_bots(self):
         # ai_signal·fee_guard는 전량 매수 후 보유 → -20% 급락에서 서킷 정지·10거래일 뒤 자동 재개
         for sid in ("ai_signal", "fee_guard"):
-            bt = gc.run_backtest(self.sets["crash_20"], trace=True)
+            bt = gc.run_backtest(self.sets["crash_20"], trace=True, profile="aggressive")  # v2.4.0: 레거시 v2.3.0 임계값
             self.assertTrue(bt["results"][sid]["paused_during_test"], sid)
             codes = [e["code"] for row in bt["trace"][sid] for e in row["events"]]
             self.assertTrue(any(c.startswith("CIRCUIT") for c in codes), f"{sid}: {codes}")
             self.assertIn("AUTO_RESUME", codes, sid)
         # 분할·모멘텀 봇은 1/4 비중만 보유하므로 -20% 급락에서도 전 손실은 -5% 미만(서킷 미발동 가능) — 음수 잔고 없음만 확인
-        bt_dca = gc.run_backtest(self.sets["crash_20"], trace=True)
+        bt_dca = gc.run_backtest(self.sets["crash_20"], trace=True, profile="aggressive")
         self.assertGreater(min(x["equity"] for x in bt_dca["trace"]["momentum_dca"]), 0)
 
 

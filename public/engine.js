@@ -9,6 +9,27 @@ export const EXPECTED_MOVE_MULT = 0.8;
 export const EXPECTED_HORIZON_DAYS = 5;
 // 단순 AI 신호 봇: 관망 구간(±15) 안의 미세 신호로는 거래하지 않는다(횡보장 수수료 촐사 방지).
 export const AI_SIGNAL_BAND = 15.0;
+// v2.4.0 — 사용자별 매매 성향(risk profile): 오버나이트 갭 컨셉(전날 매수 → 다음 아침 목표가 익절)에 맞춘 매수 기준선.
+//   scripts/gold_core.py 와 같은 값. balanced = 기본값(30 / 30·마진 0.9 / DCA 5·35), conservative 더 엄격, aggressive = 기존 v2.3.0.
+export const RISK_PROFILES = ['conservative', 'balanced', 'aggressive'];
+export const DEFAULT_RISK_PROFILE = 'balanced';
+export const RISK_PROFILE_LABELS = { conservative: '보수적', balanced: '균형', aggressive: '적극적' };
+export const RISK_PROFILE_THRESHOLDS = {
+  conservative: { ai_buy_score: 35, ai_sell_score: 15, fee_guard_score: 35, fee_guard_margin_pct: 1.0, dca_min_score: 10, dca_strong_score: 35 },
+  balanced: { ai_buy_score: 30, ai_sell_score: 15, fee_guard_score: 30, fee_guard_margin_pct: 0.9, dca_min_score: 5, dca_strong_score: 35 },
+  aggressive: { ai_buy_score: 15, ai_sell_score: 15, fee_guard_score: 25, fee_guard_margin_pct: 1.0, dca_min_score: 0, dca_strong_score: 25 },
+};
+export function normalizeRiskProfile(v) {
+  const s = String(v === null || v === undefined ? '' : v).trim().toLowerCase();
+  return RISK_PROFILES.includes(s) ? s : DEFAULT_RISK_PROFILE;
+}
+export function riskProfileThresholds(profile) {
+  return { ...RISK_PROFILE_THRESHOLDS[normalizeRiskProfile(profile)] };
+}
+export function riskProfileParams(profile) {
+  const p = riskProfileThresholds(profile);
+  return { ...p, take_profit_pct: DEFAULT_TAKE_PROFIT_PCT, stop_loss_pct: DEFAULT_STOP_LOSS_PCT, profile: normalizeRiskProfile(profile) };
+}
 export const DEFAULT_INITIAL_CAPITAL = 10000000;
 export const DEFAULT_FEE_GUARD_MARGIN_PCT = 1.0;
 export const DEFAULT_TAKE_PROFIT_PCT = 5.0;
@@ -366,20 +387,22 @@ export function decideAction(strategyId, acct, ctx, params, rules, risk) {
     return null;
   }
   if (strategyId === 'ai_signal') {
-    const buyThr = AI_SIGNAL_BAND + boost;
+    const aiBuyBase = params.ai_buy_score === undefined ? AI_SIGNAL_BAND : Number(params.ai_buy_score);
+    const aiSellBase = params.ai_sell_score === undefined ? AI_SIGNAL_BAND : Number(params.ai_sell_score);
+    const buyThr = aiBuyBase + boost;
     if (grams === 0) {
       if (!blockedBuy && score > buyThr && cash > 0) {
         return { side: 'buy', budget_krw: Math.trunc(cash * sizeMult), reason: 'signal_buy', note: `복합 스코어 ${score.toFixed(1)} → 매수`, is_stop_loss: false };
       }
-    } else if (score < -AI_SIGNAL_BAND) {
-      return { side: 'sell', grams, reason: 'signal_sell', note: `복합 스코어 ${score.toFixed(1)} < -15 → 매도`, is_stop_loss: false };
+    } else if (score < -aiSellBase) {
+      return { side: 'sell', grams, reason: 'signal_sell', note: `복합 스코어 ${score.toFixed(1)} < -${aiSellBase.toFixed(0)} → 매도`, is_stop_loss: false };
     }
     return null;
   }
   if (strategyId === 'fee_guard') {
     const margin = Number(params.fee_guard_margin_pct === undefined ? DEFAULT_FEE_GUARD_MARGIN_PCT : params.fee_guard_margin_pct);
     const threshold = ROUNDTRIP_PCT + margin;
-    const scoreThr = 25 + boost;
+    const scoreThr = (params.fee_guard_score === undefined ? 25 : Number(params.fee_guard_score)) + boost;
     if (grams === 0) {
       if (!blockedBuy && score >= scoreThr && eMove >= threshold && cash > 0) {
         return { side: 'buy', budget_krw: Math.trunc(cash * sizeMult), reason: 'fee_guard_buy', note: `기대 변동폭 ${eMove.toFixed(2)}% ≥ ${threshold.toFixed(2)}% (스코어 ${score.toFixed(1)})`, is_stop_loss: false };
@@ -404,9 +427,11 @@ export function decideAction(strategyId, acct, ctx, params, rules, risk) {
     }
     const trancheBudget = Math.trunc(initial / 4 * sizeMult);
     if (grams === 0) {
-      const scoreMin = boost > 0 ? 10 : 0;
+      const dcaMinBase = params.dca_min_score === undefined ? 0 : Number(params.dca_min_score);
+      const dcaStrong = params.dca_strong_score === undefined ? 25 : Number(params.dca_strong_score);
+      const scoreMin = dcaMinBase + (boost > 0 ? 10 : 0);
       const pullback = (sma20 !== null && price <= sma20 * 0.995) || dayRet <= -1.0;
-      if (!blockedBuy && score >= Math.max(scoreMin, 0) && (pullback || score >= 25) && cash > 0) {
+      if (!blockedBuy && score >= scoreMin && (pullback || score >= dcaStrong) && cash > 0) {
         return { side: 'buy', budget_krw: Math.min(trancheBudget, cash), reason: 'dca_initial', note: `분할 매수 1/4 · 스코어 ${score.toFixed(1)}`, is_stop_loss: false };
       }
     } else if (tranches < 4 && acct.last_buy_price && price <= Number(acct.last_buy_price) * 0.98 && score > -25 && !blockedBuy && cash > 0) {
@@ -455,11 +480,21 @@ function sma(values, idx, window = 20) {
 /** 과거 1년 참고 백테스트 (Python run_backtest 와 동일 규칙 — t-1 신호로 t일 체결, 룩어헤드 없음) */
 export function runBacktest(days, opts = {}) {
   const initialCapital = Math.trunc(opts.initial_capital === undefined ? DEFAULT_INITIAL_CAPITAL : opts.initial_capital);
+  const profId = normalizeRiskProfile(opts.profile);
+  const prof = riskProfileThresholds(profId);
   const params = {
-    fee_guard_margin_pct: opts.fee_guard_margin_pct === undefined ? DEFAULT_FEE_GUARD_MARGIN_PCT : Number(opts.fee_guard_margin_pct),
+    fee_guard_margin_pct: opts.fee_guard_margin_pct === undefined ? Number(prof.fee_guard_margin_pct) : Number(opts.fee_guard_margin_pct),
     take_profit_pct: clampTakeProfitPct(opts.take_profit_pct === undefined ? DEFAULT_TAKE_PROFIT_PCT : opts.take_profit_pct),
     stop_loss_pct: clampStopLossPct(opts.stop_loss_pct === undefined ? DEFAULT_STOP_LOSS_PCT : opts.stop_loss_pct),
+    ai_buy_score: prof.ai_buy_score, ai_sell_score: prof.ai_sell_score,
+    fee_guard_score: prof.fee_guard_score, dca_min_score: prof.dca_min_score, dca_strong_score: prof.dca_strong_score,
+    profile: profId,
   };
+  if (opts.profile_params && typeof opts.profile_params === 'object') {
+    for (const k of ['ai_buy_score', 'ai_sell_score', 'fee_guard_score', 'fee_guard_margin_pct', 'dca_min_score', 'dca_strong_score']) {
+      if (opts.profile_params[k] !== undefined && opts.profile_params[k] !== null) params[k] = Number(opts.profile_params[k]);
+    }
+  }
   const slippageEnabled = opts.slippage_enabled === undefined ? DEFAULT_SLIPPAGE_ENABLED : Boolean(opts.slippage_enabled);
   const slippagePct = opts.slippage_pct === undefined ? DEFAULT_SLIPPAGE_PCT : Number(opts.slippage_pct);
   const slippageMinKrw = opts.slippage_min_krw === undefined ? DEFAULT_SLIPPAGE_MIN_KRW : Math.trunc(opts.slippage_min_krw);

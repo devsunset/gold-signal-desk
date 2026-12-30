@@ -1951,8 +1951,101 @@ function morningTpHtml(mtp, user) {
   </section>`;
 }
 
+// ---------------------------------------------------------------------------
+// v2.4.0 — 매매 성향(risk profile) · 오늘 매수 기준 · 공용 벤치마크 비교 카드
+// ---------------------------------------------------------------------------
+function profileBacktestTxt(p) {
+  const b = p && p.backtest;
+  if (!b) return '';
+  const avg = Number(b.avg_return_pct);
+  return `1년 백테스트 · 매수 ${b.buys}회 · 평균 ${avg >= 0 ? '+' : ''}${avg.toFixed(2)}% · MDD ${Number(b.avg_mdd_pct).toFixed(1)}%`;
+}
+
+function profileCriteriaHTML(d) {
+  const c = d.buy_criteria;
+  const opts = Array.isArray(d.profile_options) ? d.profile_options : [];
+  const cur = c && c.profile ? c.profile : (d.auto_settings ? d.auto_settings.risk_profile : 'balanced');
+  const curLabel = (opts.find((o) => o.id === cur) || {}).label || '균형';
+  const logged = !!((state.auth && state.auth.user) || d.user);
+  const isUserScope = d.account_scope === 'user';
+  const profileBtns = opts.map((o) => {
+    const sel = o.id === cur;
+    return `<button class="pf-opt${sel ? ' is-selected' : ''}" type="button" data-risk-profile="${esc(o.id)}" aria-pressed="${sel}">
+      <span class="pf-opt-top"><span class="pf-opt-name">${esc(o.label)}</span>${sel ? '<span class="pf-opt-now">현재</span>' : ''}</span>
+      <span class="pf-opt-desc num">${esc(profileBacktestTxt(o))}</span>
+    </button>`;
+  }).join('');
+  const bots = (c && Array.isArray(c.bots) ? c.bots : []).map((b) => {
+    const checks = (b.checks || []).map((chk) => `<span class="pc-check ${chk.ok ? 'is-ok' : 'is-no'}"><span class="pc-check-l">${esc(chk.label)}</span><span class="pc-check-v num">${esc(chk.value)}</span><span class="pc-check-m" aria-hidden="true">${chk.ok ? '✓' : '✗'}</span></span>`).join('');
+    const hold = b.holding ? `<div class="pc-holding num">보유 ${fmtNum(b.holding.grams)}g · 평단 ${fmtNum(b.holding.avg_cost)}원${b.holding.target_enabled ? ` → 목표 +${Number(b.holding.target_pct).toFixed(1)}% ${fmtNum(b.holding.target_price)}원` : ' · 목표 익절 OFF'}${b.holding.gain_pct === null ? '' : ` · 현재 ${fmtPct(b.holding.gain_pct, 2)}`}${b.holding.target_met ? ' · <b>목표 도달</b>' : ''}</div>` : '';
+    return `<article class="pc-bot pc-${esc(b.state)}">
+      <div class="pc-bot-top"><span class="pc-bot-name">${esc(b.name)}</span><span class="pc-state">${esc(b.state_label)}</span></div>
+      <div class="pc-cond">${esc(b.condition)}</div>
+      <div class="pc-checks">${checks}</div>
+      ${hold}
+    </article>`;
+  }).join('');
+  const sigLine = c && c.signal
+    ? `오늘 복합 스코어 <b class="num">${c.signal.score === null ? '—' : fmtSigned(c.signal.score, 1)}</b>점 · 기대 변동폭 <b class="num">${Number(c.signal.expected_move_pct).toFixed(2)}%</b> · 기준가 대비 <b class="num">${fmtSigned(c.signal.gap_vs_basis_pct, 2)}%</b>${c.signal.open_overheat ? ' <span class="pc-warn">· 개장 급변 보호(±' + Number(c.signal.gap_threshold_pct).toFixed(1) + '%)로 신규 매수 보류</span>' : ''}`
+    : '오늘 장전 예측이 아직 없습니다.';
+  return `<section class="card" id="profile-criteria">
+    <div class="card-head">
+      <h2 class="card-title">매매 성향 · 오늘 매수 기준</h2>
+      <span class="card-meta">현재 성향 <b>${esc(curLabel)}</b>${isUserScope ? ' · 내 계좌 기준' : ' · 공용 벤치마크 기준'}</span>
+    </div>
+    <div class="pf-opts" role="group" aria-label="매매 성향 선택">${profileBtns}</div>
+    ${logged ? '' : '<div class="inline-note">매매 성향은 로그인 후 내 자동매매 계좌에 적용됩니다. <button class="text-link" type="button" data-open-auth="login">로그인</button></div>'}
+    <div class="pc-signal">${sigLine}</div>
+    <div class="pc-bots">${bots}</div>
+    <div class="pc-summary">${esc((c && c.summary) || '')}</div>
+    <div class="inline-note">매수 기준은 과거 1년 KRX 금 1g 일별 데이터 백테스트로 고른 성향별 임계값입니다(위 숫자). 안전장치(수수료 브레이크·방어 모드·쿨다운·서킷브레이커·개장 급변 보호)는 모든 성향에 그대로 적용됩니다.</div>
+  </section>`;
+}
+
+function benchmarkCompareHTML(d) {
+  const b = d.benchmark;
+  if (!b || d.account_scope !== 'user') return '';
+  const mine = Object.fromEntries((d.accounts || []).map((a) => [a.strategy_id, a]));
+  const rows = (b.accounts || []).map((ba) => {
+    const m = mine[ba.strategy_id];
+    const diff = m ? Math.round((m.cum_return_pct - ba.cum_return_pct) * 100) / 100 : null;
+    return `<tr>
+      <td>${esc(ba.name || SID_NAME[ba.strategy_id] || ba.strategy_id)}</td>
+      <td class="r num">${m ? fmtPct(m.cum_return_pct, 2) : '—'}</td>
+      <td class="r num">${fmtPct(ba.cum_return_pct, 2)}</td>
+      <td class="r num ${diff === null ? '' : retCls(diff)}">${diff === null ? '—' : `${diff >= 0 ? '+' : ''}${diff.toFixed(2)}%p`}</td>
+    </tr>`;
+  }).join('');
+  return `<section class="card compact" id="benchmark-compare">
+    <div class="card-head"><h2 class="card-title">공용 벤치마크 비교</h2><span class="card-meta">공용 1,000만 원 계좌 · ${esc(b.day_label || `D+${b.trading_days_completed}`)} · ${esc(b.start_date || '')} 개시</span></div>
+    <div class="table-wrap scroll-x" tabindex="0" role="region" aria-label="공용 벤치마크 비교 표"><table class="tbl">
+      <thead><tr><th>전략</th><th class="r">내 수익률</th><th class="r">공용 벤치마크</th><th class="r">차이</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+    <div class="inline-note">공용 벤치마크는 누구나 같은 1,000만 원 기준으로 운용되는 비교용 계좌입니다 — 내 계좌와 섞이지 않습니다.</div>
+  </section>`;
+}
+
+function wireProfilePanel(root = document) {
+  $$('[data-risk-profile]', root).forEach((btn) => {
+    btn.onclick = async () => {
+      const profile = btn.dataset.riskProfile;
+      if (!(await ensureLogin('매매 성향 변경은 로그인 후 가능합니다.'))) return;
+      if (btn.getAttribute('aria-pressed') === 'true') return;
+      $$('[data-risk-profile]', root).forEach((b) => { b.disabled = true; });
+      try {
+        const res = await api('/api/risk', { method: 'POST', body: JSON.stringify({ action: 'set_risk_profile', risk_profile: profile }) });
+        toast(res.message || '매매 성향을 저장했습니다.', 'ok');
+        state.forward = null;
+        await refreshCurrent();
+      } catch (e) { await onWriteError(e); $$('[data-risk-profile]', root).forEach((b) => { b.disabled = false; }); }
+    };
+  });
+}
+
 function renderForward(d) {
   const p = d.progress;
+  const isUserScope = d.account_scope === 'user';
   const accounts = d.accounts.slice().sort((a, b) => b.cum_return_pct - a.cum_return_pct);
   const byId = Object.fromEntries(d.accounts.map((a) => [a.strategy_id, a]));
   const predStats = d.prediction_stats;
@@ -1981,9 +2074,11 @@ function renderForward(d) {
   return `<section class="page">
     <header class="page-head">
       <div>
-        <div class="page-eyebrow">매일 자동 운용</div>
-        <h1>자동매매 현황</h1>
-        <p class="page-desc">${esc(p.start_date)} 개시 · 4개 전략 봇이 매일 자동으로 예측·체결·정산합니다.</p>
+        <div class="page-eyebrow">${isUserScope ? '내 자동매매 계좌' : '매일 자동 운용'}</div>
+        <h1>${isUserScope ? '내 자동매매 현황' : '자동매매 현황'}</h1>
+        <p class="page-desc">${isUserScope
+          ? `내 시드 ${fmtNum(displaySeedOf(d))}원 · ${esc(p.start_date)} 개시 · 4개 전략 봇이 내 계좌로 매일 자동으로 예측·체결·정산합니다.`
+          : `${esc(p.start_date)} 개시 · 4개 전략 봇이 매일 자동으로 예측·체결·정산합니다.`}</p>
       </div>
     </header>
 
@@ -1999,9 +2094,9 @@ function renderForward(d) {
         <div class="s">${priceMeta ? esc(priceMeta) : '실제 체결가 기준'}</div>
       </div>
       <div class="stat-card">
-        <div class="k">봇 시드</div>
+        <div class="k">${isUserScope ? '내 시드' : '봇 시드'}</div>
         <div class="v num">각 ${fmtNum(seedWon)}<span class="unit">원</span></div>
-        <div class="s">4개 전략 봇 · 동일 시드</div>
+        <div class="s">${isUserScope ? '내 실제 자동매매 계좌 · 4개 전략 봇' : '4개 전략 봇 · 동일 시드'}</div>
       </div>
       <div class="stat-card fwd-run-card">
         <div class="k">운용 상태</div>
@@ -2015,8 +2110,10 @@ function renderForward(d) {
       ${timelineHTML(todayObj)}
     </section>
 
+    ${profileCriteriaHTML(d)}
+
     <section class="card">
-      <div class="card-head"><h2 class="card-title">4대 봇 현재 성과</h2><span class="card-meta">수익률 순 · 동일 시드 ${fmtNum(seedWon)}원</span></div>
+      <div class="card-head"><h2 class="card-title">${isUserScope ? '내 4대 봇 현재 성과' : '4대 봇 현재 성과'}</h2><span class="card-meta">수익률 순 · ${isUserScope ? '내 시드' : '동일 시드'} ${fmtNum(seedWon)}원</span></div>
       <div class="bot-list">${accounts.map((a, i) => forwardBotCardHTML(a, i)).join('')}</div>
     </section>
 
@@ -2035,8 +2132,10 @@ function renderForward(d) {
       ${predictionRowsHTML(d.predictions, 10)}
     </section>
 
+    ${benchmarkCompareHTML(d)}
+
     <section class="card" id="auto-history">
-      <div class="card-head hist-head"><h2 class="card-title">자동매매 이력</h2><span class="card-meta">체결 ${d.trades.length}건 · 관망·보류·정지 포함</span></div>
+      <div class="card-head hist-head"><h2 class="card-title">자동매매 이력</h2><span class="card-meta">체결 ${d.trades.length}건 · 관망·보류·정지 포함${isUserScope ? ' · 내 계좌' : ''}</span></div>
       <div id="auto-history-filters" class="filter-bar">${fwdHistAll.length ? historyFilterBarHTML(state.fwdFilter, fwdHistAll, 'fwd') : ''}</div>
       <div id="auto-history-body">${historyBodyHTML(fwdHistAll, state.fwdFilter, { ariaLabel: '자동매매 이력 표' })}</div>
       ${d.trades.some((t) => t.timing === 'catchup') ? '<div class="inline-note">일부 체결에 <b>소급 보정</b> 표시 — 접속 시 누락된 거래일을 그날의 확정 종가로 보정한 체결입니다.</div>' : ''}
@@ -2595,6 +2694,8 @@ function btRun(data, params) {
   const days = data.prices.map((p) => ({ date: p.d, price: p.p, quant_score: p.q, vol20_pct: p.v }));
   return E.runBacktest(days, {
     ...params,
+    // v2.4.0 — 내 매매 성향(미로그인·미설정은 균형)으로 백테스트
+    profile: (data.defaults && data.defaults.profile) || 'balanced',
     slippage_enabled: data.defaults.slippage_enabled,
     slippage_pct: data.defaults.slippage_pct,
     slippage_min_krw: data.defaults.slippage_min_krw,
@@ -3147,6 +3248,7 @@ function renderTab(tab, data) {
     view.innerHTML = renderForward(data);
     wireRiskControls(view);
     wireMorningTpPanel(view);
+    wireProfilePanel(view);
     wireHistoryFilters();
   } else if (tab === 'portfolio') {
     view.innerHTML = renderPortfolio(data);

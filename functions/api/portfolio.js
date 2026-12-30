@@ -12,6 +12,7 @@ import {
 import { loadReferencePrice, prevCloseFor, changeFromPrevClose } from '../_lib/price.js';
 import { buildQuote, quoteToReference } from './quote.js';
 import { guardUserWrite, getSessionUser, logAdminAudit } from '../_lib/auth.js';
+import { resetUserAutoAccounts } from '../_lib/user_auto.js';
 
 
 function round2(n) { return Math.round(Number(n || 0) * 100) / 100; }
@@ -263,6 +264,10 @@ export async function onRequestPost(context) {
         ).bind(seed, seed, keepFree, now, opId, userId),
         env.DB.prepare('DELETE FROM user_manual_trades WHERE user_id = ?').bind(userId),
       ]);
+      // v2.4.0 — 내 자동매매 계좌(user_auto_*)도 새 시드·새 시작 거래일로 함께 초기화한다(성향은 유지).
+      try { await resetUserAutoAccounts(env, userId, seed, new Date()); } catch (e) {
+        try { console.error('[USER_AUTO_RESET_SKIPPED]', e && e.message ? e.message : e); } catch (_) { /* ignore */ }
+      }
       await logAdminAudit(env, request, action === 'set_seed' ? 'PORTFOLIO_SET_SEED' : 'PORTFOLIO_RESET', `user=${user.username} seed=${seed}`);
       return jsonResponse({
         ...(await postPayload()), ...refMeta(),

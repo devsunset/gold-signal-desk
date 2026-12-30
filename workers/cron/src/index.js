@@ -12,11 +12,12 @@ const REPO = 'devsunset/gold-signal-desk';
 const WORKFLOW_FILE = 'daily-gold-pipeline.yml';
 const KST_OFFSET_MS = 9 * 3600 * 1000;
 
+// Cloudflare Cron Trigger 는 요일 범위(0-4·1-5)를 거부하므로(code 10100) 요일 이름 목록(UTC)으로 정의한다.
 export const CRON_JOBS = Object.freeze({
-  '23 23 * * 0-4': 'premarket',
-  '40 0 * * 1-5': 'open_check',
-  '8 6 * * 1-5': 'trade',
-  '43 6 * * 1-5': 'settle',
+  '23 23 * * SUN,MON,TUE,WED,THU': 'premarket',
+  '40 0 * * MON,TUE,WED,THU,FRI': 'open_check',
+  '8 6 * * MON,TUE,WED,THU,FRI': 'trade',
+  '43 6 * * MON,TUE,WED,THU,FRI': 'settle',
 });
 
 /** 예약 시각(ms, UTC epoch) → KST 날짜 YYYY-MM-DD */
@@ -26,7 +27,7 @@ export function kstDateAt(ms) {
 
 /** cron 문자열 → 단계 이름 (모르면 null) */
 export function jobForCron(cron) {
-  const key = String(cron || '').trim().replace(/\s+/g, ' ');
+  const key = String(cron || '').trim().replace(/\s+/g, ' ').toUpperCase();
   return Object.prototype.hasOwnProperty.call(CRON_JOBS, key) ? CRON_JOBS[key] : null;
 }
 

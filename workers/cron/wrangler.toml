@@ -10,11 +10,12 @@ account_id = "a7cd439be88426f1740276d189c61b0c"
 workers_dev = true
 
 [triggers]
+# Cloudflare Cron Trigger 는 요일 범위(0-4/1-5)를 거부하므로(code 10100) 요일을 이름 목록으로 적는다(UTC).
 crons = [
-  "23 23 * * 0-4",   # 월~금 08:23 KST — premarket (장전 예측)
-  "40 0 * * 1-5",    # 월~금 09:40 KST — open_check (개장 체크)
-  "8 6 * * 1-5",     # 월~금 15:08 KST — trade (최종 판단·체결)
-  "43 6 * * 1-5",    # 월~금 15:43 KST — settle (종가 정산)
+  "23 23 * * SUN,MON,TUE,WED,THU",   # 월~금 08:23 KST — premarket (장전 예측)  [UTC 일~목 23:23]
+  "40 0 * * MON,TUE,WED,THU,FRI",    # 월~금 09:40 KST — open_check (개장 체크)
+  "8 6 * * MON,TUE,WED,THU,FRI",     # 월~금 15:08 KST — trade (최종 판단·체결)
+  "43 6 * * MON,TUE,WED,THU,FRI",    # 월~금 15:43 KST — settle (종가 정산)
 ]
 
 # 실행 로그(pipeline_runs job='dispatch')를 남길 D1 — Pages 와 같은 gold-signal-desk-db

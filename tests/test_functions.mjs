@@ -1437,7 +1437,7 @@ section('v2.3.0 접속 시 소급 보정(Catch-up) · 멱등 잠금 · 시세 �
   }
 
   // ---- 6) Cloudflare Worker Cron Trigger → GitHub workflow_dispatch
-  ok('worker: cron → job 매핑 4종', worker.jobForCron('23 23 * * 0-4') === 'premarket' && worker.jobForCron('40 0 * * 1-5') === 'open_check' && worker.jobForCron('8 6 * * 1-5') === 'trade' && worker.jobForCron('43 6 * * 1-5') === 'settle' && worker.jobForCron('0 0 * * *') === null);
+  ok('worker: cron → job 매핑 4종 (요일 이름 목록 · 대소문자 무관)', worker.jobForCron('23 23 * * SUN,MON,TUE,WED,THU') === 'premarket' && worker.jobForCron('40 0 * * MON,TUE,WED,THU,FRI') === 'open_check' && worker.jobForCron('8 6 * * mon,tue,wed,thu,fri') === 'trade' && worker.jobForCron('43 6 * * MON,TUE,WED,THU,FRI') === 'settle' && worker.jobForCron('0 0 * * *') === null);
   ok('worker: kstDateAt(23:23 UTC) = 다음 날 KST / 00:40 UTC = 같은 날 KST', worker.kstDateAt(Date.UTC(2026, 11, 29, 23, 23)) === '2026-12-30' && worker.kstDateAt(Date.UTC(2026, 11, 30, 0, 40)) === '2026-12-30');
   {
     const { env: e6, db: d6 } = makeEnv();
@@ -1445,7 +1445,7 @@ section('v2.3.0 접속 시 소급 보정(Catch-up) · 멱등 잠금 · 시세 �
     const mockFetch = async (url, init) => { calls.push({ url, init }); return new Response(null, { status: 204 }); };
     const origFetch = globalThis.fetch;
     globalThis.fetch = mockFetch;
-    await worker.default.scheduled({ cron: '8 6 * * 1-5', scheduledTime: Date.UTC(2026, 11, 30, 6, 8) }, { ...e6, GITHUB_TOKEN: 'test-token' }, null);
+    await worker.default.scheduled({ cron: '8 6 * * MON,TUE,WED,THU,FRI', scheduledTime: Date.UTC(2026, 11, 30, 6, 8) }, { ...e6, GITHUB_TOKEN: 'test-token' }, null);
     globalThis.fetch = origFetch;
     const body = JSON.parse(calls[0].init.body);
     ok('worker scheduled: GitHub dispatch URL·ref main·inputs(job=trade,date=2026-12-30,trigger=worker)', calls.length === 1 && calls[0].url === 'https://api.github.com/repos/devsunset/gold-signal-desk/actions/workflows/daily-gold-pipeline.yml/dispatches' && body.ref === 'main' && body.inputs.job === 'trade' && body.inputs.date === '2026-12-30' && body.inputs.trigger === 'worker', JSON.stringify(body));
@@ -1454,7 +1454,7 @@ section('v2.3.0 접속 시 소급 보정(Catch-up) · 멱등 잠금 · 시세 �
     // 실패 시 재시도 2회 · error 기록
     let failCalls = 0;
     globalThis.fetch = async () => { failCalls += 1; return new Response('bad', { status: 500 }); };
-    await worker.default.scheduled({ cron: '43 6 * * 1-5', scheduledTime: Date.UTC(2026, 11, 30, 6, 43) }, { ...e6, GITHUB_TOKEN: 'test-token' }, null);
+    await worker.default.scheduled({ cron: '43 6 * * MON,TUE,WED,THU,FRI', scheduledTime: Date.UTC(2026, 11, 30, 6, 43) }, { ...e6, GITHUB_TOKEN: 'test-token' }, null);
     globalThis.fetch = origFetch;
     const errRow = d6.prepare("SELECT * FROM pipeline_runs WHERE job='dispatch' AND status='error'").get();
     ok('worker scheduled 실패: 2회 재시도 후 error 기록(http 500)', failCalls === 2 && errRow && JSON.parse(errRow.summary).http_status === 500, JSON.stringify(errRow));
